@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="0 0 1200 1200" role="img" aria-label="Z.ai Chat Recovery: check, save, reopen, read">
+  <rect width="1200" height="1200" fill="#F5F5F7"/>
+  <g font-family="Segoe UI, system-ui, -apple-system, sans-serif">
+    <text x="600" y="110" fill="#1D1D1F" font-size="52" font-weight="700" text-anchor="middle">Z.ai Chat Recovery</text>
+    <text x="600" y="168" fill="#6E6E73" font-size="26" text-anchor="middle">Checks, saves and reopens your chats &#8212; even while the list looks empty.</text>
+
+    <!-- card 1: check -->
+    <rect x="80" y="230" width="500" height="330" rx="18" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <circle cx="150" cy="310" r="36" fill="#007AFF"/>
+    <path d="M136 310 l10 10 18 -20" stroke="#FFFFFF" stroke-width="5.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="210" y="321" fill="#1D1D1F" font-size="32" font-weight="700">Check</text>
+    <text x="116" y="400" fill="#6E6E73" font-size="25">Finds your saved sign-in and</text>
+    <text x="116" y="440" fill="#6E6E73" font-size="25">confirms your chats are still</text>
+    <text x="116" y="480" fill="#6E6E73" font-size="25">there. About ten seconds.</text>
+
+    <!-- card 2: save -->
+    <rect x="620" y="230" width="500" height="330" rx="18" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <circle cx="690" cy="310" r="36" fill="#007AFF"/>
+    <path d="M690 296 v18 M682 306 l8 8 8 -8 M676 324 h28" stroke="#FFFFFF" stroke-width="5.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="750" y="321" fill="#1D1D1F" font-size="32" font-weight="700">Save</text>
+    <text x="656" y="400" fill="#6E6E73" font-size="25">Every conversation, photo and</text>
+    <text x="656" y="440" fill="#6E6E73" font-size="25">file, into a new dated backup</text>
+    <text x="656" y="480" fill="#6E6E73" font-size="25">folder on your computer.</text>
+
+    <!-- card 3: reopen -->
+    <rect x="80" y="590" width="500" height="330" rx="18" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <circle cx="150" cy="670" r="36" fill="#007AFF"/>
+    <path d="M136 670 h22 M150 661 l9 9 -9 9" stroke="#FFFFFF" stroke-width="5.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="210" y="681" fill="#1D1D1F" font-size="32" font-weight="700">Reopen</text>
+    <text x="116" y="760" fill="#6E6E73" font-size="25">One click opens any chat in</text>
+    <text x="116" y="800" fill="#6E6E73" font-size="25">your browser &#8212; even while the</text>
+    <text x="116" y="840" fill="#6E6E73" font-size="25">site's list looks empty.</text>
+
+    <!-- card 4: read -->
+    <rect x="620" y="590" width="500" height="330" rx="18" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <circle cx="690" cy="670" r="36" fill="#007AFF"/>
+    <circle cx="686" cy="666" r="9" stroke="#FFFFFF" stroke-width="5" fill="none"/>
+    <path d="M694 674 l10 10" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+    <text x="750" y="681" fill="#1D1D1F" font-size="32" font-weight="700">Read</text>
+    <text x="656" y="760" fill="#6E6E73" font-size="25">Search every chat and read it</text>
+    <text x="656" y="800" fill="#6E6E73" font-size="25">like a chat, with photos and</text>
+    <text x="656" y="840" fill="#6E6E73" font-size="25">files shown in place.</text>
+
+    <!-- footer chips -->
+    <rect x="181" y="980" width="270" height="44" rx="22" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <text x="316" y="1008" fill="#1D1D1F" font-size="19" font-weight="600" text-anchor="middle">Windows &#183; macOS &#183; Linux</text>
+    <rect x="475" y="980" width="220" height="44" rx="22" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <text x="585" y="1008" fill="#1D1D1F" font-size="19" font-weight="600" text-anchor="middle">Free &amp; open source</text>
+    <rect x="719" y="980" width="300" height="44" rx="22" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <text x="869" y="1008" fill="#1D1D1F" font-size="19" font-weight="600" text-anchor="middle">Reads only &#8212; never deletes</text>
+
+    <text x="600" y="1130" fill="#007AFF" font-size="24" font-weight="600" text-anchor="middle">github.com/dparksports/zai-chat-recovery</text>
+  </g>
+</svg>

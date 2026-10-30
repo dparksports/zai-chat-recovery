@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1200" viewBox="0 0 1200 1200" role="img" aria-label="Your chat list looks empty. Your chats are almost never gone.">
+  <rect width="1200" height="1200" fill="#F5F5F7"/>
+  <g font-family="Segoe UI, system-ui, -apple-system, sans-serif">
+    <text x="600" y="105" fill="#1D1D1F" font-size="50" font-weight="700" text-anchor="middle">Your chat list looks empty.</text>
+    <text x="600" y="163" fill="#007AFF" font-size="50" font-weight="700" text-anchor="middle">Your chats are almost never gone.</text>
+    <text x="600" y="215" fill="#6E6E73" font-size="26" text-anchor="middle">Same account, same servers &#8212; the list just stopped rendering.</text>
+
+    <!-- what you see -->
+    <rect x="80" y="270" width="500" height="640" rx="18" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <text x="104" y="322" fill="#6E6E73" font-size="20" font-weight="700" letter-spacing="1.5">WHAT YOU SEE</text>
+    <rect x="104" y="350" width="452" height="520" rx="12" fill="#F5F5F7" stroke="#E5E5EA"/>
+    <text x="128" y="394" fill="#1D1D1F" font-size="22" font-weight="600">Chats</text>
+    <line x1="128" y1="412" x2="532" y2="412" stroke="#E5E5EA"/>
+    <rect x="128" y="436" width="380" height="36" rx="8" fill="#ECECF1"/>
+    <rect x="128" y="492" width="380" height="36" rx="8" fill="#ECECF1"/>
+    <rect x="128" y="548" width="380" height="36" rx="8" fill="#ECECF1"/>
+    <rect x="128" y="604" width="380" height="36" rx="8" fill="#ECECF1"/>
+    <rect x="128" y="660" width="380" height="36" rx="8" fill="#ECECF1"/>
+    <text x="330" y="790" fill="#6E6E73" font-size="24" text-anchor="middle">No conversations</text>
+
+    <!-- what's true -->
+    <rect x="620" y="270" width="500" height="640" rx="18" fill="#FFFFFF" stroke="#E5E5EA"/>
+    <text x="644" y="322" fill="#1E8E3E" font-size="20" font-weight="700" letter-spacing="1.5">WHAT'S TRUE</text>
+    <g>
+      <circle cx="676" cy="392" r="22" fill="#1E8E3E"/>
+      <path d="M666 392 l7 7 13 -15" stroke="#FFFFFF" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="716" y="401" fill="#1D1D1F" font-size="28" font-weight="600">Still on z.ai's servers</text>
+    </g>
+    <g>
+      <circle cx="676" cy="512" r="22" fill="#1E8E3E"/>
+      <path d="M666 512 l7 7 13 -15" stroke="#FFFFFF" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="716" y="521" fill="#1D1D1F" font-size="28" font-weight="600">Direct links still open</text>
+      <text x="716" y="556" fill="#007AFF" font-size="22" font-weight="600">chat.z.ai/c/&#8230;</text>
+    </g>
+    <g>
+      <circle cx="676" cy="632" r="22" fill="#1E8E3E"/>
+      <path d="M666 632 l7 7 13 -15" stroke="#FFFFFF" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="716" y="641" fill="#1D1D1F" font-size="28" font-weight="600">Every message can be saved</text>
+    </g>
+    <rect x="644" y="740" width="452" height="120" rx="12" fill="#E5F1FF" stroke="#A8CFFF"/>
+    <text x="870" y="790" fill="#1D1D1F" font-size="24" text-anchor="middle">The app checks this for you</text>
+    <text x="870" y="822" fill="#1D1D1F" font-size="24" text-anchor="middle">in about ten seconds.</text>
+
+    <rect x="80" y="960" width="1040" height="104" rx="16" fill="#E8F8EE"/>
+    <text x="600" y="1023" fill="#1E8E3E" font-size="32" font-weight="600" text-anchor="middle">A display bug, not data loss. Save first &#8212; fix later.</text>
+    <text x="600" y="1140" fill="#6E6E73" font-size="22" text-anchor="middle">Z.ai Chat Recovery &#183; free &#183; open source &#183; read-only</text>
+  </g>
+</svg>
