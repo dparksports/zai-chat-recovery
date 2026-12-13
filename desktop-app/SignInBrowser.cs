@@ -591,8 +591,13 @@ internal static class SignInBrowser
         int guests = 0, injected = 0, closed = 0, profilesBefore = ProfileCount();
         string? profileDir = null, portText = null;
         // the close-window case gets a real budget, so "noticed at once" can
-        // be told apart from "noticed when the time ran out"
-        TimeSpan limit = closeWindow ? TimeSpan.FromSeconds(40) : TimeSpan.FromSeconds(visible ? 6 : 25);
+        // be told apart from "noticed when the time ran out"; the headless
+        // standard case needs headroom for a slow site (2026-12-13: chat.z.ai
+        // served its first readable load in 15-25s during a slow spell, which
+        // false-failed the old 25s bound - users were never affected, their
+        // real limit is 15 minutes)
+        TimeSpan limit = closeWindow ? TimeSpan.FromSeconds(90)
+            : visible ? TimeSpan.FromSeconds(6) : TimeSpan.FromSeconds(60);
         var watch = Stopwatch.StartNew();
         var r = await CaptureSignInAsync(
             s => sb.AppendLine("  " + s),

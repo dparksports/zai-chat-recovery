@@ -401,6 +401,12 @@ internal sealed class MainWindow : Window
     private static readonly bool BrowserInstalled = SignInBrowser.FindBrowser() is not null;   // the smoke's report
     private bool CanSignIn => SignInBrowser.IsAvailable;
 
+    // did this launch follow an update? A small file in the app's own settings
+    // folder remembers the previous version, so the blocked screen can name
+    // the re-grant trap (each ad-hoc build needs its permission again, §14)
+    // instead of leaving the user to rediscover it with every release
+    private bool _updatedSinceLastRun;
+
     // Four tabs (2026-13 calm pass): Photos & files became the reader's repair
     // strip; Dos and don'ts became the rail's ? Help dialog.
     private enum Tab { Recover, Read, Backups, Settings }
@@ -445,6 +451,7 @@ internal sealed class MainWindow : Window
         };
         DetectExistingBackup();
         LoadLastChecked();
+        CheckUpdatedSinceLastRun();
         SetWelcome();
         Render();
     }
@@ -757,6 +764,22 @@ internal sealed class MainWindow : Window
         string welcomePrimary = _backupDir is not null ? "Check the website now" : "Recover my chats";
         await Expect("welcome", welcomePrimary);
 
+        // Whatever a check finds, the line under the hero must say that it
+        // ran - and what it hit (2026-12-13: with a stale macOS grant, the
+        // blocked screen re-rendered identically and the button read as dead).
+        CheckedJustNow("still blocked by macOS"); Render();
+        string stamp = _lastChecked.Text ?? "";
+        report.Add(stamp.Contains("checked ", StringComparison.Ordinal) && stamp.Contains("still blocked", StringComparison.Ordinal)
+            ? $"status line: ok [{stamp}]"
+            : $"status line: MISSING '{stamp}'");
+        // and the blocked screen must name the re-grant trap when this launch
+        // followed an update - shown only then, not permanently
+        _updatedSinceLastRun = true; ShowAccessBlocked(); Render();
+        bool nudged = (_heroBody.Text ?? "").Contains("needs it again", StringComparison.Ordinal);
+        _updatedSinceLastRun = false; ShowAccessBlocked(); Render();
+        bool quiet = !(_heroBody.Text ?? "").Contains("needs it again", StringComparison.Ordinal);
+        report.Add(nudged && quiet ? "update nudge: ok" : $"update nudge: MISSING (shown after update={nudged}, hidden otherwise={quiet})");
+
         // The reader's repair strip: after "no saved sign-in this app may
         // read" its button must BE Sign in, and that press must ask for a
         // sign-in - not start an update, and not be a dead end. An empty
@@ -909,6 +932,7 @@ internal sealed class MainWindow : Window
         catch (Exception ex)
         {
             SetHero("Couldn't check just now", Ui.PlainError(ex), Ui.Bad, "Try again", CheckAsync);
+            CheckedJustNow("error");
             Log("ERROR: " + ex.Message);
         }
         finally
@@ -937,6 +961,7 @@ internal sealed class MainWindow : Window
         catch (Exception ex)
         {
             SetHero("Couldn't check just now", Ui.PlainError(ex), Ui.Bad, "Try again", CheckAsync);
+            CheckedJustNow("error");
             Log("ERROR: " + ex.Message);
         }
         finally { _busy = false; }
@@ -964,6 +989,7 @@ internal sealed class MainWindow : Window
         catch (Exception ex)
         {
             SetHero("Couldn't check just now", Ui.PlainError(ex), Ui.Bad, "Try again", SignInAsync);
+            CheckedJustNow("error");
             Log("ERROR: " + ex.Message);
         }
         finally { _busy = false; }
@@ -1006,6 +1032,8 @@ internal sealed class MainWindow : Window
 
     private void ShowWhyNoSignIn()
     {
+        // whatever the outcome, say THAT a check ran and what it hit
+        CheckedJustNow(OutcomeNote(Recovery.Outcome));
         switch (Recovery.Outcome)
         {
             case Recovery.CheckOutcome.AccessBlocked:
@@ -1110,6 +1138,9 @@ internal sealed class MainWindow : Window
                 + (mac ? "macOS keeps browser data private from new apps, so this app cannot read the sign-in your browser already has."
                        : "The system would not let the app open your browser's data folder.")
                 + " The simplest way forward: sign in once in a browser window this app opens - nothing to change in Settings."
+                + (_updatedSinceLastRun
+                    ? " Allowed access for an earlier version? Every update needs it again - or just press Sign in once, which never does."
+                    : "")
                 + also,
                 Ui.Warn, "Sign in", SignInAsync,
                 secondary: ("Check again", CheckAsync),
@@ -1128,7 +1159,9 @@ internal sealed class MainWindow : Window
             "Nothing is wrong with your sign-in. "
             + (mac ? "macOS keeps browser data private from new apps - it is doing its job. Allow it once:"
                    : "The system would not let the app open your browser's data folder. Allow it once:")
-            + "\n\n" + how + also,
+            + "\n\n" + how
+            + (_updatedSinceLastRun ? "\n\nAllowed access for an earlier version? It must be granted again after every update." : "")
+            + also,
             Ui.Warn,
             mac ? "Open Privacy & Security" : "Open privacy settings", OpenPrivacySettingsAsync,
             secondary: ("Check again", CheckAsync),
@@ -1349,6 +1382,46 @@ internal sealed class MainWindow : Window
         try { Directory.CreateDirectory(SettingsDir); File.WriteAllText(LastCheckedFile, stamp); } catch { }
         _lastChecked.Text = "checked " + stamp;
     }
+
+    private static string LastVersionFile => Path.Combine(SettingsDir, "last-version.txt");
+
+    /// <summary>Called once at startup: was the previous run a different
+    /// version? (Also records this one, for the next comparison.)</summary>
+    private void CheckUpdatedSinceLastRun()
+    {
+        try
+        {
+            var current = typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "";
+            var prev = File.Exists(LastVersionFile) ? File.ReadAllText(LastVersionFile).Trim() : "";
+            _updatedSinceLastRun = prev.Length > 0 && prev != current;
+            Directory.CreateDirectory(SettingsDir);
+            File.WriteAllText(LastVersionFile, current);
+        }
+        catch { }
+    }
+
+    /// <summary>One short line under the hero, for a check that found
+    /// something worth saying: that it JUST ran, and what it hit. Success
+    /// keeps the plain persisted stamp (RememberChecked); every other outcome
+    /// gets an honest word - so a re-check that ends on an unchanged screen is
+    /// still visibly a check, never a dead button (2026-12-13: with a stale
+    /// macOS grant the blocked screen re-rendered identically and the user
+    /// read the button as broken).</summary>
+    private void CheckedJustNow(string note)
+    {
+        _lastChecked.Text = $"checked {DateTime.Now:HH:mm} · {note}";
+    }
+
+    /// <summary>The outcome in the stamp's own short words.</summary>
+    private static string OutcomeNote(Recovery.CheckOutcome o) => o switch
+    {
+        Recovery.CheckOutcome.AccessBlocked => "still blocked by macOS",
+        Recovery.CheckOutcome.RateLimited => "the site is limiting check-ins",
+        Recovery.CheckOutcome.Unreachable => "no answer from chat.z.ai",
+        Recovery.CheckOutcome.NoWorkingSignIn => "no working sign-in found",
+        Recovery.CheckOutcome.PastedSignInRejected => "sign-in not accepted",
+        _ => "no saved sign-in found",
+    };
 
     private void LoadLastChecked()
     {

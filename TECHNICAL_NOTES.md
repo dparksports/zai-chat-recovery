@@ -626,3 +626,38 @@ browser with a debugging port" — the same *shape* as infostealer behavior,
 though here on an empty temporary profile with nothing to steal. If that
 ever shows up as a false positive, the paste and Terminal routes are
 unaffected.
+
+## 16. The dead-looking check (2026-12-13, same day)
+
+With Full Disk Access granted to the previous build, the user pressed
+Check on v2026.12.20 - and read the button as broken. The check had in
+fact run and finished in under a second: the grant belongs to the exact
+build it was given to (§14), so the new build was refused, and the
+blocked card re-rendered itself bit for bit identical. A check that
+changes nothing must still be visibly a check:
+
+- **Every finished check stamps the line under the hero** with what it
+  hit: `checked 10:57 · still blocked by macOS`, `· the site is
+  limiting check-ins`, `· no answer from chat.z.ai`, `· no working
+  sign-in found`, `· error`. Success keeps the plain persisted stamp -
+  the persisted file still means "last success"; the in-session line is
+  for the here and now.
+- **The blocked screen names the re-grant trap after an update.** A
+  `last-version.txt` in the app's settings folder remembers the previous
+  version; when it differs from the running one, the blocked screen adds
+  one sentence: "Allowed access for an earlier version? Every update
+  needs it again - or just press Sign in once, which never does."
+- Both are asserted by `--ui-smoke` (now twelve states), and each was
+  mutation-checked **red** before release: a stamp that never sets →
+  "status line: MISSING"; a removed nudge → "update nudge: MISSING".
+
+Two test-robustness notes from the same day: chat.z.ai served its first
+readable page load anywhere between 4 s and >90 s during a slow spell,
+which false-failed the headless self-test's 25 s bound (users were never
+affected - their limit is 15 minutes); the bounds are now 60 s
+(standard) and 90 s (close-window). And a test-driver lesson, twice in
+one day: zsh does not word-split `$mode`, so `open --args $mode` handed
+the app the two flags as ONE argument, matched no flag, and quietly
+opened a normal window - the app did exactly what its argument contract
+says; the stack sample (idle in Avalonia's run loop, not in the
+self-test) was the tell.
