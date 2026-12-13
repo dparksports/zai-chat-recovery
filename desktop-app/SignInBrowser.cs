@@ -45,6 +45,8 @@ internal static class SignInBrowser
     public sealed record Result(string? Token, string Message, bool WindowOpened);
 
     private const string ChatZai = "https://chat.z.ai/";
+    /// <summary>What the app says when the sign-in window is gone.</summary>
+    internal const string ClosedMessage = "The browser window was closed before you signed in.";
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
 
     /// <summary>Only the site's own pages are ever evaluated: https, and the
@@ -236,7 +238,9 @@ internal static class SignInBrowser
             progress($"Waiting for you to sign in to chat.z.ai in the {browser.Name} window…");
 
             var deadline = openedAt + (limit ?? TimeSpan.FromMinutes(15));
-            int gone = 0;
+            // two separate "gone" counts: passes without a channel, and passes
+            // with a channel but no page. They must not reset each other.
+            int gone = 0, empty = 0;
             string lastShape = "!";
             bool saidGuest = false, fronted = false, everSawPage = false, openedPage = false;
             while (DateTime.UtcNow < deadline)
@@ -247,7 +251,10 @@ internal static class SignInBrowser
                 {
                     // the channel is gone: the browser quit (Windows, Linux)
                     if (++gone >= 3)
-                        return new Result(null, "The browser window was closed before you signed in.", true);
+                    {
+                        trace?.Invoke("noticed: the browser quit (its channel is gone)");
+                        return new Result(null, ClosedMessage, true);
+                    }
                     await Task.Delay(700, ct);
                     continue;
                 }
@@ -269,11 +276,17 @@ internal static class SignInBrowser
                 // is what a closed window looks like there.
                 if (pages.Count == 0)
                 {
-                    if (++gone >= 3 && DateTime.UtcNow > openedAt.AddSeconds(5))
-                        return new Result(null, "The browser window was closed before you signed in.", true);
+                    // counted on its own: this branch runs right after `gone`
+                    // was reset, and a shared counter could never reach 3
+                    if (++empty >= 3 && DateTime.UtcNow > openedAt.AddSeconds(5))
+                    {
+                        trace?.Invoke("noticed: no page left, so the window was closed");
+                        return new Result(null, ClosedMessage, true);
+                    }
                     await Task.Delay(700, ct);
                     continue;
                 }
+                empty = 0;
                 bool sawPage = false;
                 foreach (var target in pages)
                 {
@@ -350,7 +363,8 @@ internal static class SignInBrowser
         bool viaOpen = OperatingSystem.IsMacOS() && browser.AppBundle is not null;
         var psi = new ProcessStartInfo
         {
-            FileName = viaOpen ? "open" : browser.ExePath,
+            // absolute: an app launched from Finder has a minimal PATH
+            FileName = viaOpen ? "/usr/bin/open" : browser.ExePath,
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -557,8 +571,12 @@ internal static class SignInBrowser
     /// refuse its guest session, then (headless) stand in for the user's login
     /// and prove the transition is detected - and that the browser is closed
     /// and its temporary profile removed. `visible` opens a real window for a
-    /// few seconds and only proves it opens and closes by itself.</summary>
-    internal static async Task<string> SelfTestAsync(bool visible)
+    /// few seconds and only proves it opens and closes by itself.
+    /// `closeWindow` stands in for the user closing the browser window before
+    /// signing in: that must be noticed at once, not when the time runs out
+    /// (headless and visible both, because on macOS a closed window leaves the
+    /// browser running - see the capture loop).</summary>
+    internal static async Task<string> SelfTestAsync(bool visible, bool closeWindow = false)
     {
         var sb = new StringBuilder();
         var problems = BoundaryProblems();
@@ -568,18 +586,29 @@ internal static class SignInBrowser
         var browser = FindBrowser();
         if (browser is null)
             return sb.AppendLine("result: NO BROWSER - install Brave, Chrome, Edge or Chromium to run this test").ToString();
-        sb.AppendLine($"browser: {browser.Name}");
+        sb.AppendLine($"browser: {browser.Name}" + (closeWindow ? $", window will be closed on purpose ({(visible ? "visible" : "headless")})" : ""));
         string fake = FakeToken();
-        int guests = 0, injected = 0, profilesBefore = ProfileCount();
+        int guests = 0, injected = 0, closed = 0, profilesBefore = ProfileCount();
         string? profileDir = null, portText = null;
+        // the close-window case gets a real budget, so "noticed at once" can
+        // be told apart from "noticed when the time ran out"
+        TimeSpan limit = closeWindow ? TimeSpan.FromSeconds(40) : TimeSpan.FromSeconds(visible ? 6 : 25);
+        var watch = Stopwatch.StartNew();
         var r = await CaptureSignInAsync(
             s => sb.AppendLine("  " + s),
             CancellationToken.None,
             headless: !visible,
-            limit: TimeSpan.FromSeconds(visible ? 6 : 25),
+            limit,
             onGuestSeen: async ws =>
             {
                 guests++;
+                if (closeWindow)
+                {
+                    // stand in for the user closing the browser window
+                    await CallAsync(ws, "Page.close", "{}", CancellationToken.None);
+                    closed++;
+                    return;
+                }
                 if (visible) return;
                 await EvaluateAsync(ws, $"localStorage.token = {JsonSerializer.Serialize(fake)}; 'set'", CancellationToken.None);
                 injected++;
@@ -590,12 +619,23 @@ internal static class SignInBrowser
                 if (s.StartsWith("profile: ", StringComparison.Ordinal)) profileDir = s["profile: ".Length..];
                 if (s.StartsWith("channel up on ", StringComparison.Ordinal)) portText = s["channel up on ".Length..];
             });
-        sb.AppendLine(r.Token is null ? $"  captured: nothing ({r.Message})" : $"  captured: {Classify(r.Token, out var who)} {who}");
+        sb.AppendLine(r.Token is null ? $"  captured: nothing ({r.Message}) after {watch.Elapsed.TotalSeconds:0.#}s"
+            : $"  captured: {Classify(r.Token, out var who)} {who} after {watch.Elapsed.TotalSeconds:0.#}s");
         if (!r.WindowOpened) problems.Add("the browser never opened its channel");
         if (guests < 1) problems.Add("never read the real chat.z.ai page");
-        if (!visible && r.Token != fake) problems.Add("did not detect the change from guest to signed in");
-        if (!visible && injected < 1) problems.Add("the test value was never placed");
-        if (visible && r.Token is not null) problems.Add("the visible run should not have captured anything");
+        if (closeWindow)
+        {
+            if (closed < 1) problems.Add("the window was never closed");
+            if (r.Token is not null) problems.Add("a closed window still produced a sign-in");
+            if (r.Message != ClosedMessage) problems.Add($"a closed window was reported as \"{r.Message}\" - it was not noticed");
+            if (watch.Elapsed >= limit - TimeSpan.FromSeconds(5)) problems.Add("the closed window was only noticed when the time ran out");
+        }
+        else
+        {
+            if (!visible && r.Token != fake) problems.Add("did not detect the change from guest to signed in");
+            if (!visible && injected < 1) problems.Add("the test value was never placed");
+            if (visible && r.Token is not null) problems.Add("the visible run should not have captured anything");
+        }
         if (portText is not null && await GetJsonAsync($"http://{portText}/json/version") is not null)
             problems.Add("the browser's channel is still open");
         if (profileDir is not null && Directory.Exists(profileDir)) problems.Add("the temporary profile was left behind");

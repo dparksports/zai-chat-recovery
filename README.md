@@ -168,7 +168,7 @@ python recover_zai_chats.py --brief newest   # distill the newest chat into a
 
 How it all actually works — the session-token discovery, the API, the backup formats, the restore endpoint, the reopen page's popup-gesture rules, the sign-in window, and every engineering gotcha we hit — is documented in **[TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)**.
 
-The desktop app can check itself (nothing is saved by any of these): `--selftest`, `--brief-selftest`, `--ui-smoke`, or `--signin-selftest`, which opens a temporary *headless* browser and runs the sign-in machinery end to end (add `--visible` to watch the window). Launch it the way you normally launch the app, so the test sees what you see:
+The desktop app can check itself (nothing is saved by any of these): `--selftest`, `--brief-selftest`, `--ui-smoke`, or `--signin-selftest`, which opens a temporary *headless* browser and runs the sign-in machinery end to end (add `--visible` to watch the window, or `--close-window` to check that a closed window is noticed). Launch it the way you normally launch the app, so the test sees what you see:
 
 ```
 open -n -W -a ZaiChatRecovery --args --signin-selftest   # report: $TMPDIR/zai-signin-selftest.txt

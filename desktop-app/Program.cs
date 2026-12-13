@@ -78,8 +78,10 @@ internal static class Program
             return UiSmoke();
         if (args.Contains("--signin-selftest", StringComparer.OrdinalIgnoreCase))
             // starts a real browser (headless unless --visible) on a temporary
-            // profile: the sign-in window's machinery, end to end minus the login
-            return SignInSelfTest.Run(visible: args.Contains("--visible", StringComparer.OrdinalIgnoreCase));
+            // profile: the sign-in window's machinery, end to end minus the
+            // login. --close-window stands in for the user closing the window.
+            return SignInSelfTest.Run(visible: args.Contains("--visible", StringComparer.OrdinalIgnoreCase),
+                closeWindow: args.Contains("--close-window", StringComparer.OrdinalIgnoreCase));
         if (args.Contains("--signin-dialog-smoke", StringComparer.OrdinalIgnoreCase))
             return UiSmoke(signInDialog: true);
         for (int i = 0; i < args.Length - 1; i++)
@@ -1484,13 +1486,15 @@ internal static class SignInSelfTest
     /// <summary>Headless (or `--visible`): start a temporary browser instance
     /// on chat.z.ai, read the real page, refuse its guest session, stand in
     /// for the user's login, and prove the app notices - then prove the
-    /// browser is closed and its temporary profile removed. Nothing here is
-    /// sent to chat.z.ai and nothing of the user's everyday browser is
-    /// touched. Report lands in %TEMP%/zai-signin-selftest.txt.</summary>
-    public static int Run(bool visible)
+    /// browser is closed and its temporary profile removed. With
+    /// `closeWindow`, stand in for the user closing the window instead, and
+    /// require that it is noticed at once. Nothing here is sent to chat.z.ai
+    /// and nothing of the user's everyday browser is touched. Report lands in
+    /// %TEMP%/zai-signin-selftest.txt.</summary>
+    public static int Run(bool visible, bool closeWindow = false)
     {
         string report;
-        try { report = SignInBrowser.SelfTestAsync(visible).GetAwaiter().GetResult(); }
+        try { report = SignInBrowser.SelfTestAsync(visible, closeWindow).GetAwaiter().GetResult(); }
         catch (Exception ex) { report = "result: EXCEPTION " + ex.Message; }
         try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "zai-signin-selftest.txt"), report); } catch { }
         try { Console.Out.Write(report); } catch { /* WinExe may have no console */ }

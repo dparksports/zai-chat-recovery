@@ -258,7 +258,8 @@ instead** hands out; `--save --dry-run` checks and names the destination
 without writing; result also in `%TEMP%/zai-save.txt`), `--signin-selftest`
 (the sign-in window's machinery end to end against a temporary *headless*
 browser; `--visible` opens a real window for six seconds; report in
-`%TEMP%/zai-signin-selftest.txt` — see §15), `--ui-smoke` (renders every
+`%TEMP%/zai-signin-selftest.txt` — see §15; `--close-window` stands in for
+the user closing the window and requires that it is noticed at once), `--ui-smoke` (renders every
 tab, then checks every hero button by label — `%TEMP%/zai-uismoke.txt`),
 `--signin-dialog-smoke` (the real sign-in dialog against a real browser
 window, closed as Cancel does), `--open-reader
@@ -539,6 +540,16 @@ from that instance.
   keeps running with no windows, so "the channel disappeared" never fires. A
   closed sign-in window shows up as **zero page targets** instead; both are
   reported as "The browser window was closed before you signed in."
+- *A shared counter that could never reach its threshold.* v2026.12.19
+  counted both cases with one counter that the valid-list path reset on
+  every pass, so the zero-page check (`>= 3`) was unreachable: a closed
+  window would have been reported only when the 15 minutes ran out. Found by
+  a cold read *after* the tag was pushed, not by a test - the dialog smoke
+  closes the *dialog*, never the *browser window*. Fixed in v2026.12.20 with
+  a counter of its own, and `--signin-selftest --close-window` now stands in
+  for the user closing the window: confirmed **red** on the released logic
+  ("only noticed when the time ran out") and green after the fix, headless
+  and visible.
 - *Reply shape.* `Runtime.evaluate` answers
   `{"result":{"result":{"type":"string","value":"…"}}}` — a "remote object".
   The first version took `result.result` for the string itself, so every read
@@ -575,7 +586,9 @@ hints: that account was chosen, not found.
   sent to chat.z.ai), and require that the change is detected — then that the
   channel is closed and the profile is gone. `--signin-selftest --visible`
   opens a real window for six seconds and only proves it opens and closes by
-  itself.
+  itself. `--signin-selftest --close-window` stands in for the user closing
+  the window before signing in, and requires that this is noticed at once
+  (not when the time runs out) and that the browser still goes away.
 - `--signin-dialog-smoke` — the real dialog against a real browser window,
   closed programmatically exactly as Cancel does: needs the live status line,
   no token, and a removed profile. It is the only test of cancel-on-close.
