@@ -17,7 +17,8 @@ namespace ZaiChatRecovery.Desktop;
 
 internal sealed class BriefDialog : Window
 {
-    private readonly IReadOnlyList<BriefBuilder.ChatSource> _sources;
+    private readonly List<BriefBuilder.ChatSource> _sources;
+    private readonly Func<Window, Task<List<BriefBuilder.ChatSource>>>? _addMore;
     private readonly ComboBox _depth = new() { MinWidth = 190 };
     private readonly TextBox _preview = new()
     {
@@ -29,9 +30,11 @@ internal sealed class BriefDialog : Window
     private readonly TextBlock _stats = new() { FontSize = Ui.Meta, Foreground = Ui.Brush(Ui.Muted), TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _status = new() { FontSize = Ui.Meta, Foreground = Ui.Brush(Ui.Accent), TextWrapping = TextWrapping.Wrap };
 
-    public BriefDialog(IReadOnlyList<BriefBuilder.ChatSource> sources)
+    public BriefDialog(List<BriefBuilder.ChatSource> sources,
+        Func<Window, Task<List<BriefBuilder.ChatSource>>>? addMore = null)
     {
         _sources = sources;
+        _addMore = addMore;
         Title = "Handoff brief — start a new chat with a few thousand tokens, not the whole transcript";
         Width = 940; Height = 780;
         MinWidth = 720; MinHeight = 520;
@@ -67,6 +70,13 @@ internal sealed class BriefDialog : Window
         _depth.MinHeight = Ui.BtnHCompact;
         depthRow.Children.Add(_depth);
         headStack.Children.Add(depthRow);
+        if (_addMore is not null)
+        {
+            var addMoreBtn = new Button { Content = "Add another chat…" };
+            Ui.StyleQuiet(addMoreBtn);
+            addMoreBtn.Click += async (_, _) => await AddMoreAsync();
+            headStack.Children.Add(addMoreBtn);
+        }
         headStack.Children.Add(_stats);
         head.Child = headStack;
 
@@ -98,14 +108,33 @@ internal sealed class BriefDialog : Window
         _ => BriefDepth.Standard,
     };
 
+    private async Task AddMoreAsync()
+    {
+        if (_addMore is null) return;
+        try
+        {
+            var more = await _addMore(this);
+            if (more.Count > 0)
+            {
+                _sources.AddRange(more);
+                Rebuild();
+            }
+            _status.Text = more.Count == 0
+                ? "Nothing added."
+                : $"{_sources.Count} chat{(_sources.Count == 1 ? "" : "s")} in this brief.";
+        }
+        catch (Exception ex) { _status.Text = "Could not add: " + ex.Message; }
+    }
+
     private void Rebuild()
     {
         try
         {
             var text = BriefBuilder.Build(_sources, CurrentDepth);
             _preview.Text = text;
-            _stats.Text = $"≈ {BriefBuilder.EstimateTokens(text):N0} tokens · {text.Length:N0} chars · " +
-                          "a full 28k-char transcript would cost ~7x this in the new chat";
+            var chats = _sources.Count == 1 ? _sources[0].Title : $"{_sources.Count} chats merged";
+            _stats.Text = $"≈ {BriefBuilder.EstimateTokens(text):N0} tokens · {text.Length:N0} chars · {chats} · " +
+                          "editable - prune anything you don't need before copying";
         }
         catch (Exception ex)
         {

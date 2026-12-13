@@ -152,6 +152,32 @@ internal static class Ui
     public static Button Primary(string text) { var b = new Button { Content = text }; StylePrimary(b); return b; }
     public static Button Secondary(string text) { var b = new Button { Content = text }; StyleSecondary(b); return b; }
 
+    /// <summary>Accent action at toolbar size (the reader's "Brief") - primary
+    /// color, compact height, so a screen still has exactly ONE loud element.</summary>
+    public static void StyleAccentCompact(Button b)
+    {
+        b.FontSize = Meta; b.MinHeight = BtnHCompact;
+        b.Padding = new(14, 6);
+        b.Background = Brush(Accent); b.Foreground = Brushes.White;
+        b.CornerRadius = new CornerRadius(8);
+        b.FontWeight = FontWeight.SemiBold;
+    }
+
+    /// <summary>Small status chip: color + short fragment instead of a sentence.
+    /// The full explanation rides along as a tooltip for whoever wants it.</summary>
+    public static Border Chip(string text, Color fg, Color bg, string? tooltip = null)
+    {
+        var chip = new Border
+        {
+            Background = Brush(bg),
+            CornerRadius = new CornerRadius(999),
+            Padding = new(12, 5),
+            Child = new TextBlock { Text = text, FontSize = Meta, Foreground = Brush(fg) },
+        };
+        if (tooltip is not null) ToolTip.SetTip(chip, tooltip);
+        return chip;
+    }
+
     /// <summary>Window icon from the embedded app.ico. A missing icon is
     /// cosmetic - it must never take the app down.</summary>
     public static void TrySetIcon(Avalonia.Controls.Window w)
@@ -162,5 +188,52 @@ internal static class Ui
             w.Icon = new Avalonia.Controls.WindowIcon(s);
         }
         catch { }
+    }
+}
+
+/// <summary>The calm-screen rules (2026-12-13): hints explain ONCE, then the
+/// interface stands on its own. One flag, one file, shared by the reader hint
+/// and the Settings "show tips again" reset. The DO/DON'T reassurance list
+/// lives here too, so the Help dialog and any future surface share one copy.</summary>
+internal static class Tips
+{
+    public static readonly (bool Good, string Tip)[] List =
+    {
+        (true,  "Log in to chat.z.ai with your Google account first. Your chats live there."),
+        (true,  "Save your chat links first. They still open."),
+        (true,  "Press Save all my chats. Keep a copy on this computer."),
+        (true,  "Use the same login every time."),
+        (true,  "Check the email on the website. Right account?"),
+        (false, "Don't log out yet."),
+        (false, "Don't clear cookies or site data."),
+        (false, "Don't delete your chats in a panic."),
+        (false, "Don't keep chatting as a guest. Guest chats are not saved."),
+        (false, "Don't run cleaning apps yet. Wait for the backup."),
+    };
+
+    private static string SettingsDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZaiChatRecovery");
+
+    private static string TipsFile => Path.Combine(SettingsDir, "tips-seen.txt");
+
+    public static bool Seen { get; private set; } = Load();
+
+    public static void MarkSeen()
+    {
+        if (Seen) return;
+        Seen = true;
+        try { Directory.CreateDirectory(SettingsDir); File.WriteAllText(TipsFile, "seen"); } catch { }
+    }
+
+    public static void Reset()
+    {
+        Seen = false;
+        try { File.Delete(TipsFile); } catch { }
+    }
+
+    private static bool Load()
+    {
+        try { return File.Exists(Path.Combine(SettingsDir, "tips-seen.txt")); }
+        catch { return false; }
     }
 }

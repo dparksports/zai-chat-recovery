@@ -950,7 +950,8 @@ internal static class Recovery
 // backup reader - loads ANY existing backup folder (app or python CLI format)
 // ---------------------------------------------------------------------------
 
-internal sealed record ChatSummary(string Id, string Title, string UpdatedText, int Messages, string JsonPath);
+internal sealed record ChatSummary(string Id, string Title, string UpdatedText, int Messages, string JsonPath,
+    int SavedAtts = 0, int MissingAtts = 0);
 
 internal sealed record MessageView(string Role, string Stamp, string Text, string Thinking, string Tools,
     List<AttachmentView> Attachments);
@@ -979,15 +980,26 @@ internal static class BackupReader
                 long upd = r.TryGetProperty("updated_at", out var u) && u.ValueKind == JsonValueKind.Number
                     ? u.GetInt64() : 0;
                 int count = 0;
+                int savedAtts = 0, missingAtts = 0;
                 if (r.TryGetProperty("messages", out var ms))
                 {
-                    if (ms.ValueKind == JsonValueKind.Array) count = ms.GetArrayLength();
+                    if (ms.ValueKind == JsonValueKind.Array)
+                    {
+                        count = ms.GetArrayLength();
+                        // attachment health rides along with the same parse -
+                        // python-schema backups have no records and read as zero
+                        foreach (var m in ms.EnumerateArray())
+                            if (m.TryGetProperty("attachments", out var aa) && aa.ValueKind == JsonValueKind.Array)
+                                foreach (var a in aa.EnumerateArray())
+                                    if (a.TryGetProperty("missing", out var mi) && mi.ValueKind == JsonValueKind.True) missingAtts++;
+                                    else savedAtts++;
+                    }
                     else if (ms.ValueKind == JsonValueKind.Object) count = ms.EnumerateObject().Count();
                 }
                 else if (r.TryGetProperty("chat", out var ch) && ch.TryGetProperty("history", out var h)
                          && h.TryGetProperty("messages", out var m2) && m2.ValueKind == JsonValueKind.Object)
                     count = m2.EnumerateObject().Count();
-                list.Add(new ChatSummary(id, title, Recovery.PtTimeMs(upd), count, f));
+                list.Add(new ChatSummary(id, title, Recovery.PtTimeMs(upd), count, f, savedAtts, missingAtts));
             }
             catch (Exception) { /* not one of ours */ }
         }

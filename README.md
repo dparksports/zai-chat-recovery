@@ -20,16 +20,16 @@ This free, open-source app checks that for you, saves every conversation to your
 
 That's it. One big button at a time.
 
-Everything lives behind five plain-word tabs on the left:
+Everything lives behind four plain-word tabs on the left:
 
 | Tab | What it does |
 |---|---|
-| **Recover my chats** | Check, then save — one button at a time |
-| **Read my chats** | Every conversation, readable like a chat, with search |
-| **Photos & files** | Shows saved photos and files; re-downloads missing ones |
-| **Check my backups** | Proves every saved file is intact |
-| **Dos and don'ts** | Calm advice if the list goes empty again |
+| **Recover** | Check, then save — one button at a time |
+| **My chats** | Read, search, handoff briefs; missing files flagged and re-downloadable |
+| **Backups** | Proves every saved file is intact |
 | **Settings** | Bigger text, a monthly reminder, technical details |
+
+Calm advice for the bad day lives behind the **"? Dos and don'ts"** button at the bottom of the rail.
 
 > **One thing first:** make sure you've logged in to [chat.z.ai](https://chat.z.ai) in your browser at least once on this computer. Your chats live in that account — the app uses that saved sign-in to reach them.
 
@@ -77,9 +77,13 @@ The same page lives behind the **"Open chats in browser"** button in the reader 
 
 ![Viewer](assets/viewer.svg)
 
-Open the **"Read my chats"** tab and every conversation is there in a clean list. Search by name — or tick **"Search message text"** to find a chat by what was *said* in it — click one, and read it like a chat — with any photos or files shown right where they appeared.
+Open the **"My chats"** tab and every conversation is there in a clean list. Search finds chats by name *and* by what was said inside them — click one, and read it like a chat, with any photos or files shown right where they appeared.
 
-**To open a chat on the website, straight from this tab:** double-click it in the list (or use the "Open on chat.z.ai" button). It opens in your browser, on the chat itself — no extra steps.
+**To open a chat on the website, straight from this tab:** double-click it in the list (or use "Open ↗"). It opens in your browser, on the chat itself — no extra steps.
+
+## Photos & files
+
+Photos and files inside your chats are saved with your backups — but their links on the z.ai website **expire**, so files in a backup can go missing over time. In **"My chats"**, any chat with missing files carries a small **"⚠ N missing"** badge, and a quiet strip at the top of the tab names the problem with one button — **"Update from website"** — that re-downloads everything missing into your newest backup (older ones stay untouched) and re-checks its integrity list afterwards so "Backups" stays green.
 
 ## Starting fresh without losing the thread (handoff briefs)
 
@@ -90,20 +94,14 @@ Long conversations are expensive to continue: every new message re-reads the who
 - A **files table** that points at the copies already in your backup — reference them instead of re-uploading, and only drag in the few that still matter
 - **Still open** — questions you asked that never got an answer
 
-The preview shows the size before anything is copied (a 75,000-token transcript typically distills to ~3,000), the text stays editable so you can prune, and three depths — **Brief / Standard / Full** — trade size for completeness. Nothing is ever cut silently: the brief says so inline whenever it trims. Tick **"Pick several chats"** first to merge related conversations into one brief.
+The preview shows the size before anything is copied (a 75,000-token transcript typically distills to ~3,000), the text stays editable so you can prune, and three depths — **Brief / Standard / Full** — trade size for completeness. Nothing is ever cut silently: the brief says so inline whenever it trims. To merge related conversations, open the brief and use **"Add another chat…"**.
 
 Terminal version: `python recover_zai_chats.py --brief newest` (or an id prefix, with `--depth brief|standard|full`) writes `brief-<id>.md`.
 
-## Photos & files
-
-Photos and files inside your chats are saved with your backups — but their links on the z.ai website **expire**, so files in a backup can go missing over time.
-
-The **"Photos & files"** tab shows, in plain words, how many photos and files each chat has saved and flags the missing ones. One button — **"Update missing from website"** — re-downloads everything that's missing, with progress shown chat by chat. It only ever writes into your **newest** backup (older ones stay untouched), and it refreshes that backup's integrity list afterwards so "Check my backups" stays green.
-
 ## Bringing a chat back
 
-- **Create handoff brief** — the token-light way (see above): a local digest of the conversation for starting a new chat. Nothing is written to your account.
-- **Continue by paste** — copies the whole conversation so you can paste it into a new chat on the website and keep going. Nothing is written to your account. This is the complete-but-heavy path.
+- **Brief** — the token-light way (see above): a local digest of the conversation for starting a new chat. Nothing is written to your account.
+- **Continue by paste** (in the reader's ⋯ menu) — copies the whole conversation so you can paste it into a new chat on the website and keep going. Nothing is written to your account. This is the complete-but-heavy path.
 
 (Putting a chat back on the website as a new conversation will return soon — we've removed that button for now while we make it clearer.)
 

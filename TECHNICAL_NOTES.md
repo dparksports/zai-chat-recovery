@@ -183,11 +183,13 @@ Avalonia gotchas paid for in bug reports, so you don't have to:
   (`assets/app.icns`). Windows: `ApplicationIcon` + `WindowIcon` from the
   embedded AvaloniaResource; macOS/Linux get theirs wired in `release.yml`
   (CFBundleIconFile / ZaiChatRecovery.png + .desktop).
-- **Main window = tab rail** (Recover my chats / Read my chats / Check my
-  backups / Dos and don'ts / Settings). The reader is a `ReaderView`
-  `UserControl` shared by the Read tab and the `--open-reader` window; dialogs
-  launched from inside it get their owner via `TopLevel.GetTopLevel(this)`.
-  The Backups tab runs `--verify` automatically on first visit.
+- **Main window = tab rail** (Recover / My chats / Backups / Settings since
+  2026-12-13; Photos & files became the reader's repair strip and Dos and
+  don'ts became the rail's `?` Help dialog — see §13). The reader is a
+  `ReaderView` `UserControl` shared by the My chats tab and the
+  `--open-reader` window; dialogs launched from inside it get their owner
+  via `TopLevel.GetTopLevel(this)`. The Backups tab runs `--verify`
+  automatically on first visit.
 
 ## 7. Command-line reference
 
@@ -316,3 +318,34 @@ transcript. Implemented twice, byte-compatible in spirit: `BriefBuilder.cs`
   `.Length` on it whenever the folder was not one of several dated
   snapshots (single python backup, `--open-reader`) — any such launch
   crashed. Now guarded with `IsNullOrEmpty`.
+
+## 13. The calm screen (2026-12-13)
+
+The app had grown wordy: six tabs, five reader buttons, two mode checkboxes,
+and standing explanation copy on every screen. A screen that explains itself
+everywhere teaches nothing. Rules now enforced in code:
+
+- **One accent action per screen.** The reader's is `Brief`; `Open ↗` and `⋯`
+  are quiet. `⋯` (a `DropDownButton` + `MenuFlyout` of `MenuItem`s — Avalonia
+  has no `MenuFlyoutItem` type) absorbs paste / chat index / backup folder.
+- **Search IS full-text.** No "search message text" checkbox: titles filter
+  instantly, message text follows in a background scan (cached transcripts,
+  generation counter retires stale scans). Multi-select mode was deleted
+  too — merging chats happens where the decision belongs, via the brief
+  dialog's **"Add another chat…"** picker (`AddChatsDialog`).
+- **Hints explain once.** The reader's how-to line shows until the first
+  success (open on site, brief, paste — `Tips.MarkSeen()`), then never
+  again; Settings → Hints → "Show tips again" resets the flag file
+  (`tips-seen.txt` beside the other settings).
+- **State = chips, not sentences.** The 30-word privacy footer became a
+  `🛡 read-only · runs on this Mac` chip with the full sentence as its
+  tooltip; hero copy is verdict-first ("Your 23 chats are safe", one detail
+  line); status lines are ≤8-word fragments prefixed ✓/⚠/⟳.
+- **Repair surfaces where the problem is.** Photos & files tab was deleted;
+  chats with expired links carry a `⚠ N missing` badge (`ChatSummary.Saved/
+  MissingAtts`, counted during `ScanBackupFolder`'s existing parse) and the
+  reader shows a one-line strip with a single "Update from website" verb
+  that re-stamps the manifest, exactly as the old tab did.
+- Tab rail 6 → 4 (Recover / My chats / Backups / Settings); Dos and don'ts
+  lives in the `?` dialog (`TipsDialog`, tips list shared via `Tips.List`).
+  `--ui-smoke` updated to walk the new tabs in several orders.

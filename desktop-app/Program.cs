@@ -276,36 +276,14 @@ internal sealed class MainWindow : Window
     private bool _busy;
     private Func<Task>? _primaryAction;
 
-    private enum Tab { Recover, Read, Photos, Backups, Tips, Settings }
+    // Four tabs (2026-13 calm pass): Photos & files became the reader's repair
+    // strip; Dos and don'ts became the rail's ? Help dialog.
+    private enum Tab { Recover, Read, Backups, Settings }
     private ReaderView? _reader;
     private string? _readerDir;
     private readonly TextBlock _verifyOut = new() { FontSize = Ui.Body, TextWrapping = TextWrapping.Wrap, Foreground = Ui.Brush(Ui.Text) };
     private bool _verifyRan;
-
-    // Photos & files tab: attachment health of the newest backup
-    private sealed record ChatAtts(string Id, string Title, int Saved, int Missing);
-    private List<ChatAtts>? _atts;
-    private readonly TextBlock _attsSummary = new() { FontSize = Ui.BodyL, TextWrapping = TextWrapping.Wrap, Foreground = Ui.Brush(Ui.Text) };
-    private readonly TextBlock _attsStatus = new() { FontSize = Ui.Body, TextWrapping = TextWrapping.Wrap, Foreground = Ui.Brush(Ui.Muted) };
-    private readonly Button _attsBtn = new() { Content = "Update missing from website" };
-    private readonly StackPanel _attsList = new() { Spacing = 6 };
     private Tab _tab = Tab.Recover;
-
-    // panic-grade copy: short words, one idea per line. Shown from the
-    // "Dos and don'ts" button - reassurance on demand, never in the way.
-    private static readonly (bool Good, string Tip)[] Tips =
-    {
-        (true,  "Log in to chat.z.ai with your Google account first. Your chats live there."),
-        (true,  "Save your chat links first. They still open."),
-        (true,  "Press Save all my chats. Keep a copy on this computer."),
-        (true,  "Use the same login every time."),
-        (true,  "Check the email on the website. Right account?"),
-        (false, "Don't log out yet."),
-        (false, "Don't clear cookies or site data."),
-        (false, "Don't delete your chats in a panic."),
-        (false, "Don't keep chatting as a guest. Guest chats are not saved."),
-        (false, "Don't run cleaning apps yet. Wait for the backup."),
-    };
 
     public MainWindow()
     {
@@ -323,7 +301,6 @@ internal sealed class MainWindow : Window
         _primaryBtn.Click += async (_, _) => { if (_primaryAction is { } a && !_busy) await a(); };
         _openBtn.Click += (_, _) => OpenFolder();
         _verifyBtn.Click += async (_, _) => await VerifyBackupsAsync();
-        _attsBtn.Click += async (_, _) => await UpdateMissingAsync();
         _scaleBtn.Click += (_, _) => { Ui.CycleScale(); Render(); };
         _autoBox.IsChecked = Scheduler.IsScheduled();
         _autoBox.IsCheckedChanged += (_, _) =>
@@ -348,12 +325,13 @@ internal sealed class MainWindow : Window
     {
         // One flow, one button: first run checks and saves; with a backup on
         // disk the same button becomes an on-demand "what's new up there?".
+        // Verdict-first copy: the title IS the state; one line of detail.
         string title = Program.BackupReminder ? "Time for your monthly backup" : "Recover your chats";
-        var body = "Finds your saved chat.z.ai sign-in (log in once in your browser), then saves every chat to this computer. Read-only - and nothing is sent until you press a button.";
+        var body = "Checks your saved chat.z.ai sign-in and saves every chat here.";
         if (Program.BackupReminder)
-            body = "It's the first of the month - a good moment to save your newest chats. " + body;
+            body = "A good moment to save your newest chats. " + body;
         if (_backupDir is not null)
-            body += "\n\nEarlier backup found - \"Read my chats\" below is ready.";
+            body = $"Backup \"{Path.GetFileName(_backupDir)}\" found. " + body;
         SetHero(title, body, Ui.Text,
             _backupDir is not null ? "Check the website now" : "Recover my chats", CheckAsync);
     }
@@ -382,8 +360,7 @@ internal sealed class MainWindow : Window
         // Without this, any tab revisit crashed the app (found the hard way).
         foreach (var c in new Control[] { _heroTitle, _heroBody, _bar, _progressWords,
                                           _primaryBtn, _openBtn, _verifyBtn, _scaleBtn, _autoBox,
-                                          _folderLabel, _log, _verifyOut, _lastChecked,
-                                          _attsSummary, _attsBtn, _attsStatus, _attsList })
+                                          _folderLabel, _log, _verifyOut, _lastChecked })
             DetachHosted(c);
         if (_reader is { } r) DetachHosted(r);
 
@@ -395,12 +372,25 @@ internal sealed class MainWindow : Window
         var brand = Ui.SmallCaps("Z.AI CHAT RECOVERY");
         brand.Margin = new(10, 2, 8, 14);
         side.Children.Add(brand);
-        side.Children.Add(TabButton("Recover my chats", Tab.Recover));
-        side.Children.Add(TabButton("Read my chats", Tab.Read));
-        side.Children.Add(TabButton("Photos & files", Tab.Photos));
-        side.Children.Add(TabButton("Check my backups", Tab.Backups));
-        side.Children.Add(TabButton("Dos and don'ts", Tab.Tips));
+        side.Children.Add(TabButton("Recover", Tab.Recover));
+        side.Children.Add(TabButton("My chats", Tab.Read));
+        side.Children.Add(TabButton("Backups", Tab.Backups));
         side.Children.Add(TabButton("Settings", Tab.Settings));
+        // reassurance lives one click away, not on the rail
+        var help = new Button
+        {
+            Content = "?  Dos and don'ts",
+            FontSize = Ui.Meta, MinHeight = Ui.BtnHCompact,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+            Padding = new(14, 8), CornerRadius = new CornerRadius(10),
+            BorderThickness = new(0), Background = Brushes.Transparent,
+            Foreground = Ui.Brush(Ui.Muted),
+        };
+        ToolTip.SetTip(help, "Calm advice for the day the list looks empty again");
+        help.Click += (_, _) => _ = ShowTipsAsync();
+        side.Children.Add(new Spacer { Margin = new(0, 8, 0, 4) });
+        side.Children.Add(help);
 
         var sideCard = Ui.Card();
         sideCard.Padding = new(10);
@@ -410,9 +400,7 @@ internal sealed class MainWindow : Window
         Control page = _tab switch
         {
             Tab.Read => ReadTab(),
-            Tab.Photos => PhotosTab(),
             Tab.Backups => BackupsTab(),
-            Tab.Tips => TipsTab(),
             Tab.Settings => SettingsTab(),
             _ => RecoverTab(),
         };
@@ -424,6 +412,16 @@ internal sealed class MainWindow : Window
         Grid.SetColumn(scroll, 1);
         Content = grid;
     }
+
+    private async Task ShowTipsAsync()
+    {
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var dlg = new TipsDialog();
+        if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+    }
+
+    /// <summary>Invisible layout spacer (keeps the rail's Help item pinned apart).</summary>
+    private sealed class Spacer : Control { }
 
     private static void DetachHosted(Control c)
     {
@@ -456,7 +454,6 @@ internal sealed class MainWindow : Window
             _tab = t;
             Render();
             if (t == Tab.Backups && !_verifyRan) _ = VerifyBackupsAsync();
-            if (t == Tab.Photos && _atts is null) _ = LoadAttsAsync();
         };
         return b;
     }
@@ -469,18 +466,20 @@ internal sealed class MainWindow : Window
         heroStack.Children.Add(_heroBody);
         heroStack.Children.Add(new StackPanel { Spacing = 6, Children = { _bar, _progressWords } });
         heroStack.Children.Add(_primaryBtn);
+        _lastChecked.Opacity = 0.8;
         heroStack.Children.Add(_lastChecked);
         hero.Child = heroStack;
 
-        var footer = new TextBlock
-        {
-            Text = "Free and open source (Apache-2.0) · Your saved sign-in never leaves this computer · Requests go to chat.z.ai only, and only when you press a button",
-            Foreground = Ui.Brush(Ui.Muted), TextWrapping = TextWrapping.Wrap, FontSize = Ui.Small, Margin = new(0, 6, 0, 0)
-        };
+        // the 30-word privacy footer became a 5-word chip; the full sentence
+        // rides along as its tooltip
+        var chip = Ui.Chip("🛡  read-only · runs on this Mac", Ui.Good, Ui.InfoBg,
+            tooltip: "Free and open source (Apache-2.0). Your saved sign-in never leaves this computer; " +
+                     "requests go to chat.z.ai only, and only when you press a button.");
+        chip.HorizontalAlignment = HorizontalAlignment.Left;
 
         var col = new StackPanel { Spacing = 16, MaxWidth = Math.Round(680 * Ui.Scale) };
         col.Children.Add(hero);
-        col.Children.Add(footer);
+        col.Children.Add(chip);
         return col;
     }
 
@@ -510,7 +509,7 @@ internal sealed class MainWindow : Window
         var card = Ui.Card();
         var sp = new StackPanel { Spacing = 12 };
         sp.Children.Add(new TextBlock { Text = "Your backups", FontSize = Ui.H2, FontWeight = FontWeight.SemiBold });
-        sp.Children.Add(Ui.Txt("Every file in every dated backup, checked against its built-in integrity list. Nothing leaves this computer.", Ui.Meta, Ui.Muted));
+        sp.Children.Add(Ui.Txt("Every file in every backup, verified. Nothing leaves this computer.", Ui.Meta, Ui.Muted));
         _verifyBtn.Content = _verifyRan ? "Check again" : "Check my backups";
         _verifyBtn.HorizontalAlignment = HorizontalAlignment.Left;
         sp.Children.Add(_verifyBtn);
@@ -526,9 +525,9 @@ internal sealed class MainWindow : Window
         var result = "OK";
         try
         {
-            foreach (var t in new[] { Tab.Photos, Tab.Recover, Tab.Read, Tab.Settings,
-                                      Tab.Backups, Tab.Tips, Tab.Photos, Tab.Recover,
-                                      Tab.Read, Tab.Backups, Tab.Settings })
+            foreach (var t in new[] { Tab.Read, Tab.Recover, Tab.Settings,
+                                      Tab.Backups, Tab.Read, Tab.Backups,
+                                      Tab.Settings, Tab.Recover, Tab.Read })
             {
                 _tab = t;
                 Render();
@@ -552,215 +551,6 @@ internal sealed class MainWindow : Window
         return Task.CompletedTask;
     }
 
-    /// <summary>Photos &amp; files: attachment health of the newest backup, in
-    /// plain words. Files go missing because their download links on the
-    /// website expire; one button re-downloads them - only ever into the
-    /// newest backup, whose integrity list is re-stamped afterwards so
-    /// "Check my backups" stays green.</summary>
-    private Control PhotosTab()
-    {
-        var card = Ui.Card();
-        var sp = new StackPanel { Spacing = 12 };
-        sp.Children.Add(new TextBlock { Text = "Photos & files", FontSize = Ui.H2, FontWeight = FontWeight.SemiBold });
-        sp.Children.Add(Ui.Txt("Photos and files inside your chats are saved with your backups. Their links on the website expire, so some can go missing in an older backup. This tab re-downloads the missing ones.", Ui.Meta, Ui.Muted));
-        if (_atts is null)
-            _attsSummary.Text = "Looking through your newest backup…";
-        sp.Children.Add(_attsSummary);
-        Ui.StylePrimary(_attsBtn);
-        _attsBtn.HorizontalAlignment = HorizontalAlignment.Left;
-        sp.Children.Add(_attsBtn);
-        sp.Children.Add(_attsStatus);
-        sp.Children.Add(_attsList);
-        card.Child = sp;
-        var col = new StackPanel { MaxWidth = Math.Round(680 * Ui.Scale) };
-        col.Children.Add(card);
-        return col;
-    }
-
-    private string? AttsDir() => Snapshots.Latest() ?? _backupDir;
-
-    private async Task LoadAttsAsync()
-    {
-        try
-        {
-            var dir = AttsDir();
-            if (dir is null || !Directory.Exists(dir))
-            {
-                _atts = new List<ChatAtts>();
-                _attsSummary.Text = "No backups on this computer yet - recover your chats first.";
-                _attsSummary.Foreground = Ui.Brush(Ui.Warn);
-                _attsBtn.IsEnabled = false;
-                return;
-            }
-            _atts = await Task.Run(() =>
-            {
-                var list = new List<ChatAtts>();
-                foreach (var s in BackupReader.ScanBackupFolder(dir))
-                {
-                    var (saved, missing) = CountAtts(s.JsonPath);
-                    if (saved + missing > 0)
-                        list.Add(new ChatAtts(s.Id, s.Title, saved, missing));
-                }
-                return list.OrderByDescending(a => a.Missing).ThenByDescending(a => a.Saved).ToList();
-            });
-            FillAtts();
-        }
-        catch (Exception ex)
-        {
-            _attsStatus.Text = Ui.PlainError(ex);
-        }
-    }
-
-    private void FillAtts()
-    {
-        if (_atts is null) return;
-        var dir = AttsDir();
-        int saved = _atts.Sum(a => a.Saved), missing = _atts.Sum(a => a.Missing);
-        _attsList.Children.Clear();
-        _attsSummary.Foreground = Ui.Brush(Ui.Text);
-        if (_atts.Count == 0)
-            _attsSummary.Text = "No photos or files are recorded in this backup.";
-        else if (missing == 0)
-            _attsSummary.Text = $"All {saved} photos and files in backup \"{Path.GetFileName(dir ?? "")}\" are saved. Nothing to do.";
-        else
-            _attsSummary.Text = $"{saved} photos and files saved · {missing} missing. Press the button to re-download the missing ones from the website.";
-        foreach (var a in _atts)
-            _attsList.Children.Add(AttsRow(a));
-        _attsBtn.IsEnabled = missing > 0 && !_attsBusy;
-    }
-
-    private Control AttsRow(ChatAtts a)
-    {
-        var tb = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = Ui.Msg };
-        tb.Inlines.Add(new Run { Text = a.Title, FontWeight = FontWeight.SemiBold, Foreground = Ui.Brush(Ui.Text) });
-        tb.Inlines.Add(new Run { Text = $"  · {a.Saved} saved", Foreground = Ui.Brush(Ui.Muted) });
-        if (a.Missing > 0)
-            tb.Inlines.Add(new Run { Text = $" · {a.Missing} missing", FontWeight = FontWeight.SemiBold, Foreground = Ui.Brush(Ui.Warn) });
-        return new Border
-        {
-            Background = Ui.Brush(Ui.Bg), CornerRadius = new CornerRadius(8),
-            Padding = new(10, 6), Child = tb,
-        };
-    }
-
-    private bool _attsBusy;
-
-    private async Task UpdateMissingAsync()
-    {
-        if (_attsBusy || _atts is null) return;
-        var dir = AttsDir();
-        if (dir is null || !Directory.Exists(dir)) return;
-        _attsBusy = true;
-        _attsBtn.IsEnabled = false;
-        _attsStatus.Foreground = Ui.Brush(Ui.Muted);
-        try
-        {
-            if (Recovery.Token is null)
-            {
-                _attsStatus.Text = "Looking for your saved sign-in…";
-                var ok = false;
-                foreach (var c in await Task.Run(Recovery.FindTokenCandidates))
-                {
-                    if (c.Email.StartsWith("guest-", StringComparison.Ordinal)) continue;
-                    if (await Task.Run(() => Recovery.TryUseTokenAsync(c.Token).GetAwaiter().GetResult())) { ok = true; break; }
-                }
-                if (!ok)
-                {
-                    _attsStatus.Text = "No working sign-in - open chat.z.ai in your browser, log in, then try again.";
-                    _attsStatus.Foreground = Ui.Brush(Ui.Warn);
-                    return;
-                }
-            }
-            var todo = _atts.Where(a => a.Missing > 0).ToList();
-            int done = 0, files = 0, failed = 0;
-            foreach (var a in todo)
-            {
-                done++;
-                _attsStatus.Text = $"Updating chat {done} of {todo.Count} - {a.Title}";
-                try
-                {
-                    var (_, att, _) = await Task.Run(() => Recovery.RefetchChatAsync(a.Id, a.Title, dir).GetAwaiter().GetResult());
-                    files += att;
-                }
-                catch { failed++; }
-                await Task.Delay(400);
-            }
-            // files in the newest backup changed: re-stamp its integrity list
-            if (Path.GetDirectoryName(Path.GetFullPath(dir)) is { } parent &&
-                string.Equals(parent, Snapshots.Root, StringComparison.OrdinalIgnoreCase))
-            {
-                try { Snapshots.WriteManifest(dir); } catch { }
-            }
-            await LoadAttsAsync();
-            _attsStatus.Text = failed == 0
-                ? $"Done - {files} photos and files saved into backup \"{Path.GetFileName(dir)}\"."
-                : $"Done - {files} saved, {failed} chat(s) could not be updated (the website may be busy - try again later).";
-        }
-        finally
-        {
-            _attsBusy = false;
-            if (_atts is not null) _attsBtn.IsEnabled = _atts.Any(x => x.Missing > 0);
-        }
-    }
-
-    /// <summary>Count saved/missing attachments in a v2 backup json without
-    /// loading full transcripts.</summary>
-    private static (int saved, int missing) CountAtts(string jsonPath)
-    {
-        try
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(jsonPath));
-            var r = doc.RootElement;
-            if (!r.TryGetProperty("messages", out var ms) || ms.ValueKind != System.Text.Json.JsonValueKind.Array)
-                return (0, 0);
-            int saved = 0, missing = 0;
-            foreach (var m in ms.EnumerateArray())
-                if (m.TryGetProperty("attachments", out var aa) && aa.ValueKind == System.Text.Json.JsonValueKind.Array)
-                    foreach (var a in aa.EnumerateArray())
-                        if (a.TryGetProperty("missing", out var mi) && mi.ValueKind == System.Text.Json.JsonValueKind.True) missing++;
-                        else saved++;
-            return (saved, missing);
-        }
-        catch { return (0, 0); }
-    }
-
-    /// <summary>The DO/DON'T reassurance card - its own tab, so it never
-    /// competes with the recovery action but stays one click away.</summary>
-    private Control TipsTab()
-    {
-        var card = Ui.Card();
-        var sp = new StackPanel { Spacing = 12 };
-        sp.Children.Add(new TextBlock
-        {
-            Text = "Your chats are almost never gone.",
-            FontSize = Ui.H2, FontWeight = FontWeight.SemiBold,
-            Foreground = Ui.Brush(Ui.Text), TextWrapping = TextWrapping.Wrap
-        });
-        sp.Children.Add(Ui.Txt("If the z.ai chat list ever looks empty, these habits keep a scare from becoming a loss.", Ui.Msg, Ui.Muted));
-        bool? lastGood = null;
-        foreach (var (good, tip) in Tips)
-        {
-            if (lastGood != good)
-            {
-                sp.Children.Add(new TextBlock
-                {
-                    Text = good ? "DO" : "DON'T",
-                    FontSize = Ui.Body, FontWeight = FontWeight.Bold, Margin = new(0, 8, 0, 0),
-                    Foreground = Ui.Brush(good ? Ui.Good : Ui.Bad)
-                });
-                lastGood = good;
-            }
-            var tb = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = Ui.Msg, Margin = new(6, 0, 0, 0) };
-            tb.Inlines.Add(new Run { Text = good ? "✓  " : "✗  ", FontSize = Ui.Body, FontWeight = FontWeight.Bold, Foreground = Ui.Brush(good ? Ui.Good : Ui.Bad) });
-            tb.Inlines.Add(new Run { Text = tip, Foreground = Ui.Brush(Ui.Text) });
-            sp.Children.Add(tb);
-        }
-        card.Child = sp;
-        var col = new StackPanel { MaxWidth = Math.Round(680 * Ui.Scale) };
-        col.Children.Add(card);
-        return col;
-    }
-
     private Control SettingsTab()
     {
         var col = new StackPanel { Spacing = 16, MaxWidth = Math.Round(680 * Ui.Scale) };
@@ -770,16 +560,30 @@ internal sealed class MainWindow : Window
         sp1.Children.Add(new TextBlock { Text = "Settings", FontSize = Ui.H2, FontWeight = FontWeight.SemiBold });
         var sizeRow = new StackPanel { Spacing = 6 };
         sizeRow.Children.Add(Ui.Txt("Text size", Ui.BodyL, Ui.Text));
-        sizeRow.Children.Add(Ui.Txt("Make the whole app bigger and easier to read.", Ui.Meta, Ui.Muted));
+        sizeRow.Children.Add(Ui.Txt("Normal, Large, or Largest - applied everywhere.", Ui.Meta, Ui.Muted));
         _scaleBtn.HorizontalAlignment = HorizontalAlignment.Left;
         sizeRow.Children.Add(_scaleBtn);
         sp1.Children.Add(sizeRow);
         var autoRow = new StackPanel { Spacing = 6 };
         autoRow.Children.Add(Ui.Txt("Monthly reminder", Ui.BodyL, Ui.Text));
-        autoRow.Children.Add(Ui.Txt("Open this app on the first of each month, 9 PM, with a nudge to back up. Nothing is sent to the website until you press a button.", Ui.Meta, Ui.Muted));
+        autoRow.Children.Add(Ui.Txt("Opens this app with a nudge on the 1st, 9 PM. Nothing is sent until you press a button.", Ui.Meta, Ui.Muted));
+        _autoBox.Content = "Remind me";
         _autoBox.VerticalAlignment = VerticalAlignment.Center;
+        ToolTip.SetTip(_autoBox, "A scheduled job opens the app on the first of each month - it never contacts the website on its own");
         autoRow.Children.Add(_autoBox);
         sp1.Children.Add(autoRow);
+        var tipsRow = new StackPanel { Spacing = 6 };
+        tipsRow.Children.Add(Ui.Txt("Hints", Ui.BodyL, Ui.Text));
+        tipsRow.Children.Add(Ui.Txt("The reader shows how-to hints until your first success. Bring them back here.", Ui.Meta, Ui.Muted));
+        var tipsAgain = new Button { Content = "Show tips again", HorizontalAlignment = HorizontalAlignment.Left };
+        Ui.StyleQuiet(tipsAgain);
+        tipsAgain.Click += (_, _) =>
+        {
+            Tips.Reset();
+            Log("Hints will show again.");
+        };
+        tipsRow.Children.Add(tipsAgain);
+        sp1.Children.Add(tipsRow);
         s1.Child = sp1;
 
         var s2 = Ui.Card();
@@ -816,7 +620,7 @@ internal sealed class MainWindow : Window
             if (status is null)
             {
                 SetHero("Sign in first",
-                    "Open chat.z.ai in your browser and log in with your Google account (not as a guest), then come back and press Try again.",
+                    "Log in to chat.z.ai in your browser, then retry.",
                     Ui.Warn, "Try again", CheckAsync);
                 Log("No working sign-in. Log in to chat.z.ai in the browser, then press Try again.");
                 return;
@@ -826,7 +630,7 @@ internal sealed class MainWindow : Window
             if (status.ChatIds.Count == 0)
             {
                 SetHero("This account has no chats",
-                    $"Signed in as {status.Email}. Your chats may be under a different login (for example Google vs email). Log in with that account in the browser, then try again.",
+                    $"Signed in as {status.Email}. Your chats may be under a different login.",
                     Ui.Warn, "Try again", CheckAsync);
                 Log($"Signed in as {status.Email} (no chats visible).");
                 return;
@@ -841,7 +645,7 @@ internal sealed class MainWindow : Window
             if (backedUp is null)
             {
                 SetHero($"Your {status.ChatIds.Count} chats are safe",
-                    $"Still on the z.ai website, on the account {status.Email}. Save a copy to this computer.",
+                    $"On chat.z.ai as {status.Email}. Save a copy here.",
                     Ui.Good, "Save all my chats", SaveAsync);
                 Log($"Signed in as {status.Email} ({status.ChatIds.Count} chats visible, no backup on this computer yet).");
                 return;
@@ -851,16 +655,15 @@ internal sealed class MainWindow : Window
             int missing = status.ChatIds.Count(id => !backedUp.Contains(id));
             if (missing == 0)
             {
-                SetHero("Your backup is up to date",
-                    $"Everything on the website ({status.ChatIds.Count} chats) is already in backup \"{backupName}\" - checked just now. Save again any time you like.",
-                    Ui.Good, "Save all my chats anyway", SaveAsync);
+                SetHero("Backup is up to date",
+                    $"{status.ChatIds.Count} chats · backup \"{backupName}\".",
+                    Ui.Good, "Save again anyway", SaveAsync);
                 Log($"Backup \"{backupName}\" is up to date ({status.ChatIds.Count} chats on the website).");
             }
             else
             {
-                var newest = status.NewestUpdated.Length > 0 ? $" - newest activity {status.NewestUpdated}" : "";
-                SetHero($"{missing} chat{(missing == 1 ? "" : "s")} not in your backup yet",
-                    $"On the website, on the account {status.Email}{newest}. Save them to this computer.",
+                SetHero($"{missing} chat{(missing == 1 ? "" : "s")} not saved yet",
+                    $"On the website as {status.Email}.",
                     Ui.Good, "Save all my chats", SaveAsync);
                 Log($"{missing} of {status.ChatIds.Count} chats on the website are missing from backup \"{backupName}\".");
             }
@@ -907,7 +710,7 @@ internal sealed class MainWindow : Window
             RememberBackup(_outDir);
             RememberChecked();   // a save queried the whole website just now
             SetHero($"{summary.Done} chats saved",
-                $"Backup \"{Path.GetFileName(_outDir)}\" - older backups are untouched.",
+                $"Backup \"{Path.GetFileName(_outDir)}\" - older backups untouched.",
                 Ui.Good, "Read my chats", OpenReaderTabAsync);
             Log($"Done. {summary.Done} chats, {summary.Failed} failed. Backup folder: {_outDir}");
             if (prev is not null)
@@ -985,7 +788,7 @@ internal sealed class MainWindow : Window
     {
         var stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
         try { Directory.CreateDirectory(SettingsDir); File.WriteAllText(LastCheckedFile, stamp); } catch { }
-        _lastChecked.Text = "Last checked the website: " + stamp;
+        _lastChecked.Text = "checked " + stamp;
     }
 
     private void LoadLastChecked()
@@ -993,7 +796,7 @@ internal sealed class MainWindow : Window
         try
         {
             if (File.Exists(LastCheckedFile))
-                _lastChecked.Text = "Last checked the website: " + File.ReadAllText(LastCheckedFile).Trim();
+                _lastChecked.Text = "checked " + File.ReadAllText(LastCheckedFile).Trim();
         }
         catch { }
     }

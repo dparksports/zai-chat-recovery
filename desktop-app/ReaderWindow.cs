@@ -2,6 +2,12 @@
 // Copyright 2026 Z.ai Chat Recovery contributors
 // In-app reader for recovered chats. Loads any backup folder (app or python
 // CLI format) and renders each conversation as a chat transcript.
+//
+// Calm-screen rules (2026-12-13): THREE visible verbs - Open ↗, Brief, ⋯ -
+// with everything rare inside the ⋯ menu; search covers titles AND message
+// text without a mode switch; the how-to hint shows once (per machine) until
+// the first success; missing attachments surface as one quiet strip with a
+// single repair button instead of a whole tab.
 
 using System.Text;
 using Avalonia;
@@ -15,19 +21,15 @@ namespace ZaiChatRecovery.Desktop;
 internal sealed class ReaderView : UserControl
 {
     // look & type scale live in Ui (shared with the main window); hosted as
-    // the main window's "Read my chats" tab, or inside ReaderWindow
+    // the main window's "My chats" tab, or inside ReaderWindow
     private string _dir;
     private readonly List<ChatSummary> _all;
     private readonly ListBox _list = new();
     private readonly TextBox _search = new() { Watermark = "Search chats…", FontSize = Ui.Body, MinHeight = 44 };
     private readonly TextBlock _chatTitle = new() { FontSize = Ui.Title, FontWeight = FontWeight.Bold, Foreground = Ui.Brush(Ui.Text), TextWrapping = TextWrapping.Wrap };
-    private readonly Button _openWeb = new() { Content = "Open on chat.z.ai", IsEnabled = false };
-    private readonly Button _pasteBtn = new() { Content = "Continue by paste" };
-    private readonly Button _briefBtn = new() { Content = "Create handoff brief" };
-    private readonly Button _reopenBtn = new() { Content = "Open chats in browser" };
-    private readonly Button _openBackupBtn = new() { Content = "Open backup folder" };
-    private readonly CheckBox _pickSeveral = new() { Content = "Pick several chats", FontSize = Ui.Meta };
-    private readonly CheckBox _textSearch = new() { Content = "Search message text", FontSize = Ui.Meta };
+    private readonly Button _openWeb = new() { Content = "Open ↗", IsEnabled = false };
+    private readonly Button _briefBtn = new() { Content = "Brief" };
+    private readonly DropDownButton _moreBtn = new() { Content = "⋯" };
     private readonly TextBlock _status = new() { FontSize = Ui.Meta, Foreground = Ui.Brush(Ui.Muted), TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _head = new() { FontSize = Ui.H2, FontWeight = FontWeight.Bold, Foreground = Ui.Brush(Ui.Accent) };
     private List<MessageView> _currentViews = new();
@@ -36,8 +38,14 @@ internal sealed class ReaderView : UserControl
     private bool _comboWired;
     private bool _snapsMulti;
 
-    // full-text search state (reference use): loaded transcripts are cached for
-    // the session, matches are marked in the list; a generation counter retires
+    // attachment repair strip ("Photos & files" became this quiet strip)
+    private readonly Border _attsStrip = new() { CornerRadius = new CornerRadius(10), Padding = new(14, 8), IsVisible = false };
+    private readonly TextBlock _attsStripText = new() { FontSize = Ui.Meta, TextWrapping = TextWrapping.Wrap, Foreground = Ui.Brush(Ui.Warn), VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _attsStripBtn = new() { Content = "Update from website" };
+    private bool _attsBusy;
+
+    // full-text search state: search IS text search - titles land instantly,
+    // message text follows a beat later; a generation counter retires
     // superseded scans so a fast typist never sees stale results land
     private readonly Dictionary<string, List<MessageView>> _chatCache = new();
     private HashSet<string> _textMatch = new();
@@ -52,44 +60,35 @@ internal sealed class ReaderView : UserControl
 
         _search.TextChanged += (_, _) => { RefreshList(); StartTextScan(); };
 
-        _pasteBtn.Click += async (_, _) => await PasteContinueAsync();
         _briefBtn.Click += async (_, _) => await BriefAsync();
-        _openBackupBtn.Click += (_, _) => OpenBackupFolder();
-        _reopenBtn.Click += async (_, _) => await ReopenInBrowserAsync();
-
-        // multi-select mode: pick 2-3 related chats and distill them into ONE
-        // handoff brief - the piece a project spanning several chats needs
-        _pickSeveral.IsCheckedChanged += (_, _) =>
-        {
-            _list.SelectionMode = _pickSeveral.IsChecked == true
-                ? global::Avalonia.Controls.SelectionMode.Multiple
-                : global::Avalonia.Controls.SelectionMode.Single;
-            if (_pickSeveral.IsChecked == true)
-                _status.Text = "Pick several: Ctrl/Cmd-click the chats to merge into one brief, then press Create handoff brief. Searching or re-filtering the list resets the picks.";
-        };
-
-        // reference use: find the chat again by what was SAID, not just its title
-        _textSearch.IsCheckedChanged += (_, _) =>
-        {
-            _textMatch = new HashSet<string>();
-            _chatCache.Clear();
-            RefreshList();
-            if (_textSearch.IsChecked == true) StartTextScan();
-        };
+        _attsStripBtn.Click += async (_, _) => await UpdateMissingFromWebsiteAsync();
 
         // click = read here; double-click = open this chat on chat.z.ai in the
         // default browser - no intermediate page needed
         _list.DoubleTapped += (_, _) =>
         {
             if (_current is { } cur)
-                OpenUrl("https://chat.z.ai/c/" + cur.Id);
+                OpenChat(cur);
         };
 
         _openWeb.Click += (_, _) =>
         {
             if (_current is { } cur)
-                OpenUrl("https://chat.z.ai/c/" + cur.Id);
+                OpenChat(cur);
         };
+
+        // the ⋯ menu: everything that is not one of the two daily verbs
+        var menu = new MenuFlyout();
+        var pasteItem = new MenuItem { Header = "Continue by paste (full transcript)" };
+        pasteItem.Click += async (_, _) => await PasteContinueAsync();
+        var reopenItem = new MenuItem { Header = "Open chats in browser (all backups)" };
+        reopenItem.Click += async (_, _) => await ReopenInBrowserAsync();
+        var folderItem = new MenuItem { Header = "Open backup folder" };
+        folderItem.Click += (_, _) => OpenBackupFolder();
+        menu.Items.Add(pasteItem);
+        menu.Items.Add(reopenItem);
+        menu.Items.Add(folderItem);
+        _moreBtn.Flyout = menu;
 
         _list.SelectionChanged += (_, _) =>
         {
@@ -105,7 +104,10 @@ internal sealed class ReaderView : UserControl
                 Text = s?.Title ?? "", FontSize = Ui.Msg, FontWeight = FontWeight.SemiBold,
                 Foreground = Ui.Brush(Ui.Text), TextWrapping = TextWrapping.Wrap
             });
+            // numbers, not sentences: "12 messages · date · ⚠ 1 missing"
             var meta = $"{s?.Messages ?? 0} messages · {s?.UpdatedText}";
+            if (s is { MissingAtts: > 0 }) meta += $" · ⚠ {s.MissingAtts} missing";
+            else if (s is { SavedAtts: > 0 }) meta += $" · {s.SavedAtts} files";
             if (s is not null && _textMatch.Contains(s.Id)) meta += " · text match";
             b.Children.Add(new TextBlock
             {
@@ -137,75 +139,92 @@ internal sealed class ReaderView : UserControl
                     }
                 };
             }
-            _status.Text = "Double-click a chat to open it on chat.z.ai. Showing the newest backup - pick an earlier date to go back in time.";
         }
 
         RenderReader();
         RefreshList();
         if (_all.Count > 0) _list.SelectedIndex = 0;
-        // Avalonia's TextBlock.Text defaults to NULL (not "") - reading
-        // .Length here crashed any reader opened on a folder that is not one
-        // of several dated snapshots (single python backup, --open-reader).
-        if (string.IsNullOrEmpty(_status.Text))
-            _status.Text = "Click a chat to read it here. Double-click it to open it on chat.z.ai. \"Create handoff brief\" distills a long chat for a token-light new conversation.";
-        else if (!_status.Text.StartsWith("Double-click"))
-            _status.Text = "Double-click a chat to open it on chat.z.ai. " + _status.Text;
     }
 
     private readonly Avalonia.Controls.ComboBox _snapCombo = new() { MinWidth = 170 };
 
     /// <summary>Compose the window; re-run when the text-size setting changes.
     /// Controls persist, so the selected chat, search text and message scroll
-    /// survive a rebuild.</summary>
+    /// survive a rebuild. Layout: one top stack (head, first-run hint, search,
+    /// title+toolbar, repair strip), then the two-pane body, then one status
+    /// fragment line.</summary>
     private void RenderReader()
     {
         // same re-parenting guard as the main window (see MainWindow.Render)
         foreach (var c in new Control[] { _head, _search, _list, _chatTitle, _openWeb,
-                                          _pasteBtn, _briefBtn, _reopenBtn, _openBackupBtn,
-                                          _pickSeveral, _textSearch, _snapCombo, _status, _scroller })
+                                          _briefBtn, _moreBtn, _snapCombo, _status, _scroller,
+                                          _attsStrip, _attsStripText, _attsStripBtn })
             DetachHosted(c);
 
         _head.Text = $"Your chats ({_all.Count})";
-        foreach (var b in new[] { _openWeb, _pasteBtn, _briefBtn, _reopenBtn, _openBackupBtn })
+        foreach (var b in new[] { _openWeb, _attsStripBtn })
         {
             b.FontSize = Ui.Meta;
             b.MinHeight = Ui.BtnHCompact;
             b.Padding = new(14, 6);
         }
+        Ui.StyleAccentCompact(_briefBtn);
+        _moreBtn.FontSize = Ui.Meta;
+        _moreBtn.MinHeight = Ui.BtnHCompact;
+        _moreBtn.MinWidth = 44;
+        ToolTip.SetTip(_openWeb, "Open this chat on chat.z.ai");
+        ToolTip.SetTip(_briefBtn, "Distill this chat (or several) into a handoff brief - start a new chat with a few thousand tokens instead of the whole transcript");
+        ToolTip.SetTip(_moreBtn, "Paste the full transcript, open the chat index, open the backup folder");
 
-        var hint = new TextBlock
-        {
-            Text = "Saved on this computer from the account you recovered. Click a chat to read it.",
-            Foreground = Ui.Brush(Ui.Muted), TextWrapping = TextWrapping.Wrap, FontSize = Ui.Meta
-        };
+        var top = new StackPanel { Spacing = 8 };
 
-        var actions = new WrapPanel { Orientation = Avalonia.Layout.Orientation.Horizontal };
-        _briefBtn.Margin = new(0, 0, 10, 6);
-        actions.Children.Add(_briefBtn);
-        foreach (var b in new[] { _pasteBtn, _reopenBtn, _openBackupBtn })
-        {
-            b.Margin = new(0, 0, 10, 6);
-            actions.Children.Add(b);
-        }
-        foreach (var cb in new[] { _pickSeveral, _textSearch })
-        {
-            cb.Margin = new(0, 0, 14, 6);
-            cb.VerticalAlignment = VerticalAlignment.Center;
-            actions.Children.Add(cb);
-        }
-        if (_snapsMulti)
-        {
-            actions.Children.Add(new TextBlock
+        top.Children.Add(_head);
+
+        // the how-to hint explains ONCE - until the first success, then the
+        // interface stands on its own (Settings can bring it back)
+        if (!Tips.Seen)
+            top.Children.Add(new TextBlock
             {
-                Text = "Backup date:", FontSize = Ui.Meta, VerticalAlignment = VerticalAlignment.Center,
-                Margin = new(0, 0, 6, 6), Foreground = Ui.Brush(Ui.Muted)
+                Text = "Click to read · double-click to open on chat.z.ai · Brief starts a new chat with a few tokens",
+                Foreground = Ui.Brush(Ui.Muted), TextWrapping = TextWrapping.Wrap, FontSize = Ui.Meta
             });
-            _snapCombo.FontSize = Ui.Meta;
-            _snapCombo.Margin = new(0, 0, 10, 6);
-            actions.Children.Add(_snapCombo);
-        }
+
+        top.Children.Add(_search);
 
         var titleHost = new ContentControl { Content = _chatTitle, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        foreach (var b in new Control[] { _openWeb, _briefBtn, _moreBtn })
+            b.VerticalAlignment = VerticalAlignment.Center;
+        toolbar.Children.Add(titleHost);
+        toolbar.Children.Add(_openWeb);
+        toolbar.Children.Add(_briefBtn);
+        toolbar.Children.Add(_moreBtn);
+        if (_snapsMulti)
+        {
+            _snapCombo.FontSize = Ui.Meta;
+            toolbar.Children.Add(_snapCombo);
+            ToolTip.SetTip(_snapCombo, "Go back in time - every backup is kept");
+        }
+        top.Children.Add(toolbar);
+
+        // attachment repair strip: visible only while something is actually
+        // missing, one verb, gone when done (the old Photos & files tab)
+        var missingTotal = _all.Sum(s => s.MissingAtts);
+        if (missingTotal > 0)
+        {
+            _attsStrip.Background = Ui.Brush(Ui.InfoBg);
+            var stripRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+            _attsStripText.Text = missingTotal == 1
+                ? "1 file is missing - its link on the website expired."
+                : $"{missingTotal} files are missing - their links on the website expired.";
+            stripRow.Children.Add(_attsStripText);
+            _attsStripBtn.VerticalAlignment = VerticalAlignment.Center;
+            stripRow.Children.Add(_attsStripBtn);
+            _attsStrip.Child = stripRow;
+            _attsStrip.IsVisible = true;
+            ToolTip.SetTip(_attsStripBtn, "Re-download the missing files from the website into this backup");
+            top.Children.Add(_attsStrip);
+        }
 
         var left = new Border
         {
@@ -224,37 +243,23 @@ internal sealed class ReaderView : UserControl
             Child = _scroller
         };
         var listWidth = Math.Round(340 * Ui.Scale);
-        var body = new Grid { ColumnDefinitions = new($"{listWidth}, *"), Margin = new(0, 12, 0, 0) };
+        var body = new Grid { ColumnDefinitions = new($"{listWidth}, *") };
         body.Children.Add(left);
         Grid.SetColumn(left, 0);
         body.Children.Add(right);
         Grid.SetColumn(right, 1);
-        var topGrid = new Grid { ColumnDefinitions = new("*, Auto"), Margin = new(0, 8, 0, 0) };
-        topGrid.Children.Add(titleHost);
-        _openWeb.VerticalAlignment = VerticalAlignment.Center;
-        topGrid.Children.Add(_openWeb);
-        Grid.SetColumn(_openWeb, 1);
 
         // Grid (not StackPanel) so the body gets bounded height - a StackPanel
         // gives infinite height, which makes the ScrollViewer size to content
         // instead of the pane, and scrolling silently stops working.
-        var root = new Grid { Margin = new(20), RowDefinitions = new("Auto,Auto,Auto,Auto,Auto,Auto,*") };
-        root.Children.Add(_head);
-        root.Children.Add(hint);
-        hint.Margin = new(0, 6, 0, 8);
-        Grid.SetRow(hint, 1);
-        root.Children.Add(_search);
-        _search.Margin = new(0, 0, 0, 8);
-        Grid.SetRow(_search, 2);
-        root.Children.Add(topGrid);
-        Grid.SetRow(topGrid, 3);
-        root.Children.Add(actions);
-        Grid.SetRow(actions, 4);
-        root.Children.Add(_status);
-        _status.Margin = new(0, 4, 0, 0);
-        Grid.SetRow(_status, 5);
+        var root = new Grid { Margin = new(20), RowDefinitions = new("Auto,*,Auto") };
+        root.Children.Add(top);
         root.Children.Add(body);
-        Grid.SetRow(body, 6);
+        body.Margin = new(0, 10, 0, 0);
+        Grid.SetRow(body, 1);
+        root.Children.Add(_status);
+        _status.Margin = new(0, 8, 0, 0);
+        Grid.SetRow(_status, 2);
         Content = root;
     }
 
@@ -269,6 +274,7 @@ internal sealed class ReaderView : UserControl
         else _chatTitle.Text = "(nothing in this backup)";
         _current = null;
         _openWeb.IsEnabled = false;
+        RenderReader();   // re-evaluate the repair strip for the new snapshot
     }
 
     private static void DetachHosted(Control c)
@@ -294,14 +300,13 @@ internal sealed class ReaderView : UserControl
             .ToList();
     }
 
-    /// <summary>Background full-text scan across the backup's transcripts.
-    /// Only runs in "Search message text" mode and only for queries of 3+
-    /// characters; results are merged into the list as "text match" entries.
-    /// Transcript loads are cached so later scans are cheap.</summary>
+    /// <summary>Search IS full-text: titles filter instantly, message text is
+    /// scanned in the background for queries of 3+ characters and merged in
+    /// with a "text match" mark. Transcript loads are cached for the session.</summary>
     private void StartTextScan()
     {
         var q = (_search.Text ?? "").Trim();
-        if (_textSearch.IsChecked != true || q.Length < 3)
+        if (q.Length < 3)
         {
             if (_textMatch.Count > 0)
             {
@@ -311,7 +316,7 @@ internal sealed class ReaderView : UserControl
             return;
         }
         int gen = ++_scanGen;
-        _status.Text = "Searching message text…";
+        _status.Text = "⟳ searching text…";
         _ = Task.Run(() =>
         {
             var hits = new HashSet<string>();
@@ -333,57 +338,70 @@ internal sealed class ReaderView : UserControl
             _textMatch = t.Result;
             RefreshList();
             _status.Text = _textMatch.Count == 0
-                ? $"No chat text matches \"{q}\"."
-                : $"{_textMatch.Count} chat{(_textMatch.Count == 1 ? "" : "s")} match in message text.";
+                ? $"no text matches for \"{q}\""
+                : $"✓ {_textMatch.Count} chat{(_textMatch.Count == 1 ? "" : "s")} match in text";
         }, TaskScheduler.FromCurrentSynchronizationContext());
-    }
-
-    /// <summary>Which chats the handoff brief covers: the multi-select picks,
-    /// or the single chat currently shown. Loading transcripts happens off the
-    /// UI thread - a 400-message chat reads a big JSON.</summary>
-    private List<ChatSummary> SelectedChats()
-    {
-        if (_pickSeveral.IsChecked == true)
-        {
-            var many = _list.SelectedItems?.OfType<ChatSummary>().ToList();
-            if (many is { Count: > 0 }) return many;
-        }
-        return _current is { } c ? new List<ChatSummary> { c } : new List<ChatSummary>();
     }
 
     private async Task BriefAsync()
     {
-        var selected = SelectedChats();
-        if (selected.Count == 0)
+        if (_current is null)
         {
-            _status.Text = "Pick a chat first - or tick \"Pick several chats\" to merge a few into one brief.";
+            _status.Text = "pick a chat first";
             return;
         }
         _briefBtn.IsEnabled = false;
-        _status.Text = selected.Count == 1
-            ? $"Distilling \"{selected[0].Title}\" locally…"
-            : $"Distilling {selected.Count} chats locally…";
+        _status.Text = $"⟳ distilling \"{_current.Title}\"…";
         try
         {
-            var sources = await Task.Run(() => selected
-                .Select(s => new BriefBuilder.ChatSource(s.Title, s.UpdatedText, BackupReader.LoadChat(s)))
-                .Where(x => x.Messages.Count > 0)
-                .ToList());
+            var sources = await Task.Run(() =>
+            {
+                var first = _current!;
+                return new List<BriefBuilder.ChatSource> { ToSource(first) };
+            });
+            sources.RemoveAll(s => s.Messages.Count == 0);
             if (sources.Count == 0)
             {
-                _status.Text = "No message content found in the selected backup file(s).";
+                _status.Text = "⚠ no message content in this backup file";
                 return;
             }
             var owner = TopLevel.GetTopLevel(this) as Window;
-            var dlg = new BriefDialog(sources);
+            var alreadyIn = sources.Select(s => s.Title).ToHashSet(StringComparer.Ordinal);
+            var dlg = new BriefDialog(sources, owner2 => AddMoreSourcesAsync(owner2, alreadyIn));
             if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
-            _status.Text = "Brief ready - prune anything you don't need, then Copy or Copy + open chat.z.ai.";
+            Tips.MarkSeen();
+            _status.Text = "✓ brief ready - prune, then Copy";
         }
         catch (Exception ex)
         {
-            _status.Text = "Could not build the brief: " + ex.Message;
+            _status.Text = "⚠ could not build the brief: " + ex.Message;
         }
         finally { _briefBtn.IsEnabled = true; }
+    }
+
+    /// <summary>Called by the brief dialog's "Add another chat…": pick from the
+    /// same backup's other chats (this is where multi-chat merging lives now,
+    /// instead of a list-wide selection mode). Chats already in the brief are
+    /// filtered out of the picker.</summary>
+    private async Task<List<BriefBuilder.ChatSource>> AddMoreSourcesAsync(Window owner, ISet<string> alreadyIn)
+    {
+        var picked = await AddChatsDialog.PickAsync(owner, _dir, alreadyIn);
+        var sources = new List<BriefBuilder.ChatSource>();
+        foreach (var s in picked)
+        {
+            var src = await Task.Run(() => ToSource(s));
+            if (src.Messages.Count > 0) sources.Add(src);
+        }
+        return sources;
+    }
+
+    private static BriefBuilder.ChatSource ToSource(ChatSummary s) =>
+        new(s.Title, s.UpdatedText, BackupReader.LoadChat(s));
+
+    private void OpenChat(ChatSummary cur)
+    {
+        OpenUrl("https://chat.z.ai/c/" + cur.Id);
+        Tips.MarkSeen();
     }
 
     private void OpenBackupFolder()
@@ -399,6 +417,66 @@ internal sealed class ReaderView : UserControl
                 System.Diagnostics.Process.Start("xdg-open", _dir);
         }
         catch { }
+    }
+
+    /// <summary>Re-download missing attachments into the CURRENT backup, then
+    /// re-stamp its integrity manifest so "Check my backups" stays green.
+    /// (The repair half of the old Photos & files tab.)</summary>
+    private async Task UpdateMissingFromWebsiteAsync()
+    {
+        if (_attsBusy || _all.Sum(s => s.MissingAtts) == 0) return;
+        _attsBusy = true;
+        _attsStripBtn.IsEnabled = false;
+        try
+        {
+            if (Recovery.Token is null)
+            {
+                _attsStripText.Text = "⟳ looking for your saved sign-in…";
+                var ok = false;
+                int tried = 0;
+                foreach (var c in await Task.Run(Recovery.FindTokenCandidates))
+                {
+                    if (c.Email.StartsWith("guest-", StringComparison.Ordinal)) continue;
+                    if (++tried > 8) break;   // each try sends a token to chat.z.ai; cap like the CLI
+                    if (await Task.Run(() => Recovery.TryUseTokenAsync(c.Token).GetAwaiter().GetResult())) { ok = true; break; }
+                }
+                if (!ok)
+                {
+                    _attsStripText.Text = "⚠ no working sign-in - log in to chat.z.ai in your browser, then try again";
+                    return;
+                }
+            }
+            var todo = _all.Where(s => s.MissingAtts > 0).ToList();
+            int files = 0, failed = 0;
+            for (int i = 0; i < todo.Count; i++)
+            {
+                _attsStripText.Text = $"⟳ updating {i + 1} of {todo.Count} - {todo[i].Title}";
+                try
+                {
+                    var (_, att, _) = await Task.Run(() =>
+                        Recovery.RefetchChatAsync(todo[i].Id, todo[i].Title, _dir).GetAwaiter().GetResult());
+                    files += att;
+                }
+                catch { failed++; }
+                await Task.Delay(400);
+            }
+            // files in the newest backup changed: re-stamp its integrity list
+            if (Path.GetDirectoryName(Path.GetFullPath(_dir)) is { } parent &&
+                string.Equals(parent, Snapshots.Root, StringComparison.OrdinalIgnoreCase))
+            {
+                try { Snapshots.WriteManifest(_dir); } catch { }
+            }
+            var dirBefore = _dir;
+            LoadFolder(dirBefore);   // refresh badges; strip disappears if nothing is missing left
+            _status.Text = failed == 0
+                ? $"✓ {files} files saved"
+                : $"⚠ {files} files saved, {failed} chat{(failed == 1 ? "" : "s")} failed (the website may be busy - try again later)";
+        }
+        finally
+        {
+            _attsBusy = false;
+            _attsStripBtn.IsEnabled = true;
+        }
     }
 
     private void Show(ChatSummary s)
@@ -592,19 +670,19 @@ internal sealed class ReaderView : UserControl
             var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
             if (clipboard is null)
             {
-                _status.Text = "Clipboard is not available on this system.";
+                _status.Text = "⚠ clipboard not available";
                 return;
             }
             await clipboard.SetTextAsync(text);
             OpenUrl("https://chat.z.ai/");
-            _status.Text = $"Full transcript copied ({text.Length:N0} chars ≈ {text.Length / 4:N0} tokens). " +
-                           "Paste it into the new chat that just opened - or use \"Create handoff brief\" next time for a lighter start.";
+            Tips.MarkSeen();
+            _status.Text = $"✓ transcript copied (~{text.Length / 4:N0} tokens) - Brief is the lighter path";
         }
-        catch (Exception ex) { _status.Text = "Could not copy: " + ex.Message; }
+        catch (Exception ex) { _status.Text = "⚠ could not copy: " + ex.Message; }
     }
 
     // The full-transcript paste path ("keep everything") - deliberately
-    // uncapped; the token-optimized path is "Create handoff brief".
+    // uncapped; the token-optimized path is "Brief".
     internal static string BuildPasteText(string title, List<MessageView> views)
     {
         var sb = new StringBuilder();
@@ -623,21 +701,20 @@ internal sealed class ReaderView : UserControl
 
     private async Task ReopenInBrowserAsync()
     {
-        _reopenBtn.IsEnabled = false;
+        _moreBtn.IsEnabled = false;
         try
         {
-            _status.Text = "Preparing your chat index…";
+            _status.Text = "⟳ preparing your chat index…";
             // union across every dated snapshot, written to a temp copy - the
             // snapshots themselves stay untouched
             var path = await Task.Run(() =>
                 ReopenPage.WriteToTemp(Recovery.AccountEmail, ReopenPage.UnionFor(_dir)));
             OpenUrl(path);
-            _status.Text = "Opened a page in your web browser. Every chat on it still works on"
-                         + " chat.z.ai - click Open next to any chat. Chats missing from your"
-                         + " newest backup are marked and open too.";
+            Tips.MarkSeen();
+            _status.Text = "✓ chat index opened in your browser - every chat on it still works";
         }
-        catch (Exception ex) { _status.Text = "Could not build the page: " + ex.Message; }
-        finally { _reopenBtn.IsEnabled = true; }
+        catch (Exception ex) { _status.Text = "⚠ could not build the page: " + ex.Message; }
+        finally { _moreBtn.IsEnabled = true; }
     }
 
     internal static void OpenUrl(string url)
@@ -662,7 +739,7 @@ internal sealed class ReaderView : UserControl
 
 
 /// <summary>Standalone reader window (the --open-reader path); the main window
-/// embeds the same view as its "Read my chats" tab.</summary>
+/// embeds the same view as its "My chats" tab.</summary>
 internal sealed class ReaderWindow : Window
 {
     public ReaderWindow(string folder)
@@ -674,5 +751,67 @@ internal sealed class ReaderWindow : Window
         Ui.TrySetIcon(this);
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Content = new ReaderView(folder);
+    }
+}
+
+
+/// <summary>Chat picker for the brief dialog's "Add another chat…" - this is
+/// where multi-chat briefs are assembled now (no list-wide selection mode).</summary>
+internal sealed class AddChatsDialog : Window
+{
+    private readonly TaskCompletionSource<List<ChatSummary>> _tcs = new();
+    private readonly ListBox _list = new() { SelectionMode = global::Avalonia.Controls.SelectionMode.Multiple };
+
+    private AddChatsDialog(string folder, ISet<string> excludeTitles)
+    {
+        Title = "Add another chat to this brief";
+        Width = 560; Height = 620;
+        MinWidth = 460; MinHeight = 420;
+        Background = Ui.Brush(Ui.Bg);
+        Ui.TrySetIcon(this);
+        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+
+        var chats = BackupReader.ScanBackupFolder(folder)
+            .Where(s => !excludeTitles.Contains(s.Title) && s.Messages > 0)
+            .ToList();
+        _list.ItemsSource = chats;
+        _list.ItemTemplate = new FuncDataTemplate<ChatSummary>((s, _) =>
+        {
+            var b = new StackPanel { Spacing = 2, Margin = new(4, 6, 4, 6) };
+            b.Children.Add(new TextBlock { Text = s?.Title ?? "", FontSize = Ui.Msg, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
+            b.Children.Add(new TextBlock { Text = $"{s?.Messages ?? 0} messages · {s?.UpdatedText}", FontSize = Ui.Meta, Foreground = Ui.Brush(Ui.Muted) });
+            return b;
+        });
+
+        var add = Ui.Primary("Add");
+        add.Click += (_, _) =>
+        {
+            _tcs.TrySetResult(_list.SelectedItems?.OfType<ChatSummary>().ToList() ?? new List<ChatSummary>());
+            Close();
+        };
+        var cancel = Ui.Secondary("Cancel");
+        cancel.Click += (_, _) => { _tcs.TrySetResult(new List<ChatSummary>()); Close(); };
+
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new(0, 12, 0, 0) };
+        actions.Children.Add(add);
+        actions.Children.Add(cancel);
+
+        var card = Ui.Card();
+        var sp = new StackPanel { Spacing = 8 };
+        sp.Children.Add(Ui.Txt("Cmd/Ctrl-click to pick several. They all merge into one brief.", Ui.Meta, Ui.Muted));
+        var listHost = new Border { Child = _list };
+        sp.Children.Add(listHost);
+        sp.Children.Add(actions);
+        card.Child = sp;
+        Content = new Border { Margin = new(16), Child = card };
+    }
+
+    /// <summary>Returns the picked chats (possibly empty; null if no owner UI at all).</summary>
+    public static async Task<List<ChatSummary>> PickAsync(Window owner, string folder, ISet<string> excludeTitles)
+    {
+        var dlg = new AddChatsDialog(folder, excludeTitles);
+        if (owner is null) dlg.Show();
+        else await dlg.ShowDialog(owner);
+        return await dlg._tcs.Task;
     }
 }
