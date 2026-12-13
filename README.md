@@ -77,9 +77,22 @@ The same page lives behind the **"Open chats in browser"** button in the reader 
 
 ![Viewer](assets/viewer.svg)
 
-Open the **"Read my chats"** tab and every conversation is there in a clean list. Search by name, click one, and read it like a chat — with any photos or files shown right where they appeared.
+Open the **"Read my chats"** tab and every conversation is there in a clean list. Search by name — or tick **"Search message text"** to find a chat by what was *said* in it — click one, and read it like a chat — with any photos or files shown right where they appeared.
 
 **To open a chat on the website, straight from this tab:** double-click it in the list (or use the "Open on chat.z.ai" button). It opens in your browser, on the chat itself — no extra steps.
+
+## Starting fresh without losing the thread (handoff briefs)
+
+Long conversations are expensive to continue: every new message re-reads the whole history. The **"Create handoff brief"** button in the reader distills a chat — locally, for free — into a compact digest you paste into a *new* chat:
+
+- Everything **you** asked and decided, verbatim
+- The final answer where the work landed, and the most recent code
+- A **files table** that points at the copies already in your backup — reference them instead of re-uploading, and only drag in the few that still matter
+- **Still open** — questions you asked that never got an answer
+
+The preview shows the size before anything is copied (a 75,000-token transcript typically distills to ~3,000), the text stays editable so you can prune, and three depths — **Brief / Standard / Full** — trade size for completeness. Nothing is ever cut silently: the brief says so inline whenever it trims. Tick **"Pick several chats"** first to merge related conversations into one brief.
+
+Terminal version: `python recover_zai_chats.py --brief newest` (or an id prefix, with `--depth brief|standard|full`) writes `brief-<id>.md`.
 
 ## Photos & files
 
@@ -89,7 +102,8 @@ The **"Photos & files"** tab shows, in plain words, how many photos and files ea
 
 ## Bringing a chat back
 
-- **Continue by paste** — copies the whole conversation so you can paste it into a new chat on the website and keep going. Nothing is written to your account. This is the safe path.
+- **Create handoff brief** — the token-light way (see above): a local digest of the conversation for starting a new chat. Nothing is written to your account.
+- **Continue by paste** — copies the whole conversation so you can paste it into a new chat on the website and keep going. Nothing is written to your account. This is the complete-but-heavy path.
 
 (Putting a chat back on the website as a new conversation will return soon — we've removed that button for now while we make it clearer.)
 
@@ -128,6 +142,8 @@ The Python one-liner works everywhere with no installs:
 ```
 python recover_zai_chats.py            # find token, recover all chats
 python recover_zai_chats.py --open 10  # also reopen the 10 newest in your browser
+python recover_zai_chats.py --brief newest   # distill the newest chat into a
+                                             # handoff brief (token-light new start)
 ```
 
 How it all actually works — the session-token discovery, the API, the backup formats, the restore endpoint, the reopen page's popup-gesture rules, and every engineering gotcha we hit — is documented in **[TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)**.

@@ -23,7 +23,11 @@ internal sealed class ReaderView : UserControl
     private readonly TextBlock _chatTitle = new() { FontSize = Ui.Title, FontWeight = FontWeight.Bold, Foreground = Ui.Brush(Ui.Text), TextWrapping = TextWrapping.Wrap };
     private readonly Button _openWeb = new() { Content = "Open on chat.z.ai", IsEnabled = false };
     private readonly Button _pasteBtn = new() { Content = "Continue by paste" };
+    private readonly Button _briefBtn = new() { Content = "Create handoff brief" };
     private readonly Button _reopenBtn = new() { Content = "Open chats in browser" };
+    private readonly Button _openBackupBtn = new() { Content = "Open backup folder" };
+    private readonly CheckBox _pickSeveral = new() { Content = "Pick several chats", FontSize = Ui.Meta };
+    private readonly CheckBox _textSearch = new() { Content = "Search message text", FontSize = Ui.Meta };
     private readonly TextBlock _status = new() { FontSize = Ui.Meta, Foreground = Ui.Brush(Ui.Muted), TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _head = new() { FontSize = Ui.H2, FontWeight = FontWeight.Bold, Foreground = Ui.Brush(Ui.Accent) };
     private List<MessageView> _currentViews = new();
@@ -32,6 +36,13 @@ internal sealed class ReaderView : UserControl
     private bool _comboWired;
     private bool _snapsMulti;
 
+    // full-text search state (reference use): loaded transcripts are cached for
+    // the session, matches are marked in the list; a generation counter retires
+    // superseded scans so a fast typist never sees stale results land
+    private readonly Dictionary<string, List<MessageView>> _chatCache = new();
+    private HashSet<string> _textMatch = new();
+    private int _scanGen;
+
     public ReaderView(string folder)
     {
         _dir = folder;
@@ -39,10 +50,32 @@ internal sealed class ReaderView : UserControl
         _all = BackupReader.ScanBackupFolder(folder);
         _scroller.Content = _msgs;
 
-        _search.TextChanged += (_, _) => RefreshList();
+        _search.TextChanged += (_, _) => { RefreshList(); StartTextScan(); };
 
         _pasteBtn.Click += async (_, _) => await PasteContinueAsync();
+        _briefBtn.Click += async (_, _) => await BriefAsync();
+        _openBackupBtn.Click += (_, _) => OpenBackupFolder();
         _reopenBtn.Click += async (_, _) => await ReopenInBrowserAsync();
+
+        // multi-select mode: pick 2-3 related chats and distill them into ONE
+        // handoff brief - the piece a project spanning several chats needs
+        _pickSeveral.IsCheckedChanged += (_, _) =>
+        {
+            _list.SelectionMode = _pickSeveral.IsChecked == true
+                ? global::Avalonia.Controls.SelectionMode.Multiple
+                : global::Avalonia.Controls.SelectionMode.Single;
+            if (_pickSeveral.IsChecked == true)
+                _status.Text = "Pick several: Ctrl/Cmd-click the chats to merge into one brief, then press Create handoff brief. Searching or re-filtering the list resets the picks.";
+        };
+
+        // reference use: find the chat again by what was SAID, not just its title
+        _textSearch.IsCheckedChanged += (_, _) =>
+        {
+            _textMatch = new HashSet<string>();
+            _chatCache.Clear();
+            RefreshList();
+            if (_textSearch.IsChecked == true) StartTextScan();
+        };
 
         // click = read here; double-click = open this chat on chat.z.ai in the
         // default browser - no intermediate page needed
@@ -72,9 +105,11 @@ internal sealed class ReaderView : UserControl
                 Text = s?.Title ?? "", FontSize = Ui.Msg, FontWeight = FontWeight.SemiBold,
                 Foreground = Ui.Brush(Ui.Text), TextWrapping = TextWrapping.Wrap
             });
+            var meta = $"{s?.Messages ?? 0} messages · {s?.UpdatedText}";
+            if (s is not null && _textMatch.Contains(s.Id)) meta += " · text match";
             b.Children.Add(new TextBlock
             {
-                Text = $"{s?.Messages ?? 0} messages · {s?.UpdatedText}", FontSize = Ui.Meta,
+                Text = meta, FontSize = Ui.Meta,
                 Foreground = Ui.Brush(Ui.Muted)
             });
             return b;
@@ -108,8 +143,11 @@ internal sealed class ReaderView : UserControl
         RenderReader();
         RefreshList();
         if (_all.Count > 0) _list.SelectedIndex = 0;
-        if (_status.Text.Length == 0)
-            _status.Text = "Click a chat to read it here. Double-click it to open it on chat.z.ai in your browser.";
+        // Avalonia's TextBlock.Text defaults to NULL (not "") - reading
+        // .Length here crashed any reader opened on a folder that is not one
+        // of several dated snapshots (single python backup, --open-reader).
+        if (string.IsNullOrEmpty(_status.Text))
+            _status.Text = "Click a chat to read it here. Double-click it to open it on chat.z.ai. \"Create handoff brief\" distills a long chat for a token-light new conversation.";
         else if (!_status.Text.StartsWith("Double-click"))
             _status.Text = "Double-click a chat to open it on chat.z.ai. " + _status.Text;
     }
@@ -123,11 +161,12 @@ internal sealed class ReaderView : UserControl
     {
         // same re-parenting guard as the main window (see MainWindow.Render)
         foreach (var c in new Control[] { _head, _search, _list, _chatTitle, _openWeb,
-                                          _pasteBtn, _reopenBtn, _snapCombo, _status, _scroller })
+                                          _pasteBtn, _briefBtn, _reopenBtn, _openBackupBtn,
+                                          _pickSeveral, _textSearch, _snapCombo, _status, _scroller })
             DetachHosted(c);
 
         _head.Text = $"Your chats ({_all.Count})";
-        foreach (var b in new[] { _openWeb, _pasteBtn, _reopenBtn })
+        foreach (var b in new[] { _openWeb, _pasteBtn, _briefBtn, _reopenBtn, _openBackupBtn })
         {
             b.FontSize = Ui.Meta;
             b.MinHeight = Ui.BtnHCompact;
@@ -141,10 +180,18 @@ internal sealed class ReaderView : UserControl
         };
 
         var actions = new WrapPanel { Orientation = Avalonia.Layout.Orientation.Horizontal };
-        foreach (var b in new[] { _reopenBtn, _pasteBtn })
+        _briefBtn.Margin = new(0, 0, 10, 6);
+        actions.Children.Add(_briefBtn);
+        foreach (var b in new[] { _pasteBtn, _reopenBtn, _openBackupBtn })
         {
             b.Margin = new(0, 0, 10, 6);
             actions.Children.Add(b);
+        }
+        foreach (var cb in new[] { _pickSeveral, _textSearch })
+        {
+            cb.Margin = new(0, 0, 14, 6);
+            cb.VerticalAlignment = VerticalAlignment.Center;
+            actions.Children.Add(cb);
         }
         if (_snapsMulti)
         {
@@ -241,8 +288,117 @@ internal sealed class ReaderView : UserControl
     {
         var q = (_search.Text ?? "").Trim();
         _list.ItemsSource = _all
-            .Where(s => q.Length == 0 || s.Title.Contains(q, StringComparison.OrdinalIgnoreCase))
+            .Where(s => q.Length == 0
+                     || s.Title.Contains(q, StringComparison.OrdinalIgnoreCase)
+                     || _textMatch.Contains(s.Id))
             .ToList();
+    }
+
+    /// <summary>Background full-text scan across the backup's transcripts.
+    /// Only runs in "Search message text" mode and only for queries of 3+
+    /// characters; results are merged into the list as "text match" entries.
+    /// Transcript loads are cached so later scans are cheap.</summary>
+    private void StartTextScan()
+    {
+        var q = (_search.Text ?? "").Trim();
+        if (_textSearch.IsChecked != true || q.Length < 3)
+        {
+            if (_textMatch.Count > 0)
+            {
+                _textMatch = new HashSet<string>();
+                RefreshList();
+            }
+            return;
+        }
+        int gen = ++_scanGen;
+        _status.Text = "Searching message text…";
+        _ = Task.Run(() =>
+        {
+            var hits = new HashSet<string>();
+            foreach (var s in _all)
+            {
+                if (!_chatCache.TryGetValue(s.JsonPath, out var views))
+                {
+                    views = BackupReader.LoadChat(s);
+                    if (_chatCache.Count < 500) _chatCache[s.JsonPath] = views;
+                }
+                if (views.Any(v => v.Text.Contains(q, StringComparison.OrdinalIgnoreCase)
+                                || v.Thinking.Contains(q, StringComparison.OrdinalIgnoreCase)))
+                    hits.Add(s.Id);
+            }
+            return hits;
+        }).ContinueWith(t =>
+        {
+            if (gen != _scanGen || t.IsFaulted) return;
+            _textMatch = t.Result;
+            RefreshList();
+            _status.Text = _textMatch.Count == 0
+                ? $"No chat text matches \"{q}\"."
+                : $"{_textMatch.Count} chat{(_textMatch.Count == 1 ? "" : "s")} match in message text.";
+        }, TaskScheduler.FromCurrentSynchronizationContext());
+    }
+
+    /// <summary>Which chats the handoff brief covers: the multi-select picks,
+    /// or the single chat currently shown. Loading transcripts happens off the
+    /// UI thread - a 400-message chat reads a big JSON.</summary>
+    private List<ChatSummary> SelectedChats()
+    {
+        if (_pickSeveral.IsChecked == true)
+        {
+            var many = _list.SelectedItems?.OfType<ChatSummary>().ToList();
+            if (many is { Count: > 0 }) return many;
+        }
+        return _current is { } c ? new List<ChatSummary> { c } : new List<ChatSummary>();
+    }
+
+    private async Task BriefAsync()
+    {
+        var selected = SelectedChats();
+        if (selected.Count == 0)
+        {
+            _status.Text = "Pick a chat first - or tick \"Pick several chats\" to merge a few into one brief.";
+            return;
+        }
+        _briefBtn.IsEnabled = false;
+        _status.Text = selected.Count == 1
+            ? $"Distilling \"{selected[0].Title}\" locally…"
+            : $"Distilling {selected.Count} chats locally…";
+        try
+        {
+            var sources = await Task.Run(() => selected
+                .Select(s => new BriefBuilder.ChatSource(s.Title, s.UpdatedText, BackupReader.LoadChat(s)))
+                .Where(x => x.Messages.Count > 0)
+                .ToList());
+            if (sources.Count == 0)
+            {
+                _status.Text = "No message content found in the selected backup file(s).";
+                return;
+            }
+            var owner = TopLevel.GetTopLevel(this) as Window;
+            var dlg = new BriefDialog(sources);
+            if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+            _status.Text = "Brief ready - prune anything you don't need, then Copy or Copy + open chat.z.ai.";
+        }
+        catch (Exception ex)
+        {
+            _status.Text = "Could not build the brief: " + ex.Message;
+        }
+        finally { _briefBtn.IsEnabled = true; }
+    }
+
+    private void OpenBackupFolder()
+    {
+        try
+        {
+            if (!Directory.Exists(_dir)) return;
+            if (OperatingSystem.IsWindows())
+                System.Diagnostics.Process.Start("explorer.exe", _dir);
+            else if (OperatingSystem.IsMacOS())
+                System.Diagnostics.Process.Start("open", _dir);
+            else
+                System.Diagnostics.Process.Start("xdg-open", _dir);
+        }
+        catch { }
     }
 
     private void Show(ChatSummary s)
@@ -441,11 +597,14 @@ internal sealed class ReaderView : UserControl
             }
             await clipboard.SetTextAsync(text);
             OpenUrl("https://chat.z.ai/");
-            _status.Text = "Conversation copied. Paste it into the new chat that just opened, and continue where you left off.";
+            _status.Text = $"Full transcript copied ({text.Length:N0} chars ≈ {text.Length / 4:N0} tokens). " +
+                           "Paste it into the new chat that just opened - or use \"Create handoff brief\" next time for a lighter start.";
         }
         catch (Exception ex) { _status.Text = "Could not copy: " + ex.Message; }
     }
 
+    // The full-transcript paste path ("keep everything") - deliberately
+    // uncapped; the token-optimized path is "Create handoff brief".
     internal static string BuildPasteText(string title, List<MessageView> views)
     {
         var sb = new StringBuilder();
@@ -459,7 +618,6 @@ internal sealed class ReaderView : UserControl
             sb.AppendLine(v.Role.Contains("USER", StringComparison.OrdinalIgnoreCase) ? "Me:" : "GLM:");
             sb.AppendLine(v.Text.Trim());
         }
-        if (sb.Length > 28000) sb.Length = 28000;
         return sb.ToString();
     }
 
@@ -482,7 +640,7 @@ internal sealed class ReaderView : UserControl
         finally { _reopenBtn.IsEnabled = true; }
     }
 
-    private static void OpenUrl(string url)
+    internal static void OpenUrl(string url)
     {
         try
         {

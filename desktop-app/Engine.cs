@@ -261,7 +261,21 @@ internal static class Recovery
     // The CDN in front of the API emits 307s that downgrade https to http, and
     // .NET strips the Authorization header on cross-origin redirects — so we
     // follow redirects manually, re-attaching auth and forcing https each hop.
+    // Auth is host-scoped: the Bearer token goes only to z.ai hosts, and to a
+    // non-z.ai host only when z.ai itself redirected us there (one hop - the
+    // CDN's same-site redirect). Attachment URLs come from chat content, so a
+    // crafted or third-party URL must never receive the session credential.
+    // z.ai is Open-WebUI-derived: file endpoints are same-origin chat.z.ai.
     private static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false });
+
+    private static bool IsZaiHost(Uri u) =>
+        u.Host.Equals("chat.z.ai", StringComparison.OrdinalIgnoreCase)
+        || u.Host.EndsWith(".z.ai", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether this hop may carry the Bearer token: z.ai hosts always;
+    /// elsewhere only if the previous hop was a z.ai host that redirected us here.</summary>
+    private static bool MaySendAuth(Uri current, Uri? previous, bool previousAuthed) =>
+        IsZaiHost(current) || (previousAuthed && previous is not null && IsZaiHost(previous));
 
     public static string? Token { get; private set; }
     public static string? AccountEmail { get; private set; }
@@ -414,10 +428,13 @@ internal static class Recovery
     private static async Task<string> ApiSendAsync(HttpMethod method, string path, string? jsonBody, string token)
     {
         Uri url = new(Api + path);
+        Uri? previous = null;
+        bool authed = IsZaiHost(url);
         for (int hop = 0; hop < 6; hop++)
         {
             using var req = new HttpRequestMessage(method, url);
-            req.Headers.Authorization = new("Bearer", token);
+            if (MaySendAuth(url, previous, authed))
+                req.Headers.Authorization = new("Bearer", token);
             req.Headers.TryAddWithoutValidation("User-Agent", Ua);
             req.Headers.Accept.ParseAdd("application/json");
             if (jsonBody is not null)
@@ -431,6 +448,8 @@ internal static class Recovery
                 var next = loc.IsAbsoluteUri ? loc : new Uri(new Uri(Api), loc);
                 if (next.Scheme == "http")
                     next = new UriBuilder(next) { Scheme = "https", Port = 443 }.Uri;
+                previous = url;
+                authed = MaySendAuth(next, url, authed);
                 url = next;
                 continue;
             }
@@ -482,9 +501,13 @@ internal static class Recovery
     /// <summary>One on-demand query: find a working sign-in in browser storage,
     /// ask the website for the chat list, return just enough to compare with
     /// the newest backup. The only caller is a button press - the app never
-    /// runs this on its own. Null means no working non-guest sign-in.</summary>
+    /// runs this on its own. Null means no working non-guest sign-in.
+    /// Validation is capped at 8 non-guest candidates: each try sends that
+    /// token to chat.z.ai, and leveldb holds JWTs from unrelated sites too -
+    /// validating the whole list would ship other sites' tokens there.</summary>
     public static async Task<WebsiteStatus?> QueryWebsiteNowAsync(Action<string>? log = null)
     {
+        int tried = 0;
         foreach (var c in FindTokenCandidates())
         {
             if (c.Email.StartsWith("guest-", StringComparison.Ordinal))
@@ -492,6 +515,12 @@ internal static class Recovery
                 log?.Invoke("  skipping a guest sign-in - guest mode has its own, empty chat list");
                 continue;
             }
+            if (tried >= 8)
+            {
+                log?.Invoke("  stopped after 8 sign-in attempts - log in to chat.z.ai fresh and try again");
+                break;
+            }
+            tried++;
             log?.Invoke($"  trying: {c.Email}  ({c.Where})");
             if (!await TryUseTokenAsync(c.Token)) continue;
             log?.Invoke($"Signed in as {AccountEmail}.");
@@ -633,16 +662,29 @@ internal static class Recovery
             if (!children.TryGetValue(parent, out var list)) children[parent] = list = new();
             list.Add(k);
         }
+        // Iterative root->leaf walk (recursion would overflow ~1000-message
+        // chats, which is precisely the heavy-user case this tool serves).
         var order = new List<string>();
-        void Walk(string node)
-        {
-            order.Add(node);
-            if (children.TryGetValue(node, out var kids) && kids.Count > 0) Walk(kids[^1]);
-        }
         if (children.TryGetValue("", out var roots) && roots.Count > 0)
-            foreach (var r in roots.Where(messages.ContainsKey)) Walk(r);
+        {
+            foreach (var r in roots.Where(messages.ContainsKey))
+            {
+                string? node = r;
+                while (node is not null && messages.ContainsKey(node))
+                {
+                    order.Add(node);
+                    var kids = children.TryGetValue(node, out var k2) && k2.Count > 0 ? k2 : null;
+                    node = kids is null ? null : kids[^1];
+                    // a parent cycle in corrupt data would loop forever; a valid
+                    // walk can never exceed the message count
+                    if (order.Count > messages.Count) break;
+                }
+            }
+        }
         else
+        {
             order.AddRange(messages.Keys);
+        }
         return order;
     }
 
@@ -825,10 +867,13 @@ internal static class Recovery
     public static async Task<byte[]> ApiDownloadAsync(string url, string token)
     {
         Uri u = new(url, UriKind.Absolute);
+        Uri? previous = null;
+        bool authed = IsZaiHost(u);
         for (int hop = 0; hop < 6; hop++)
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, u);
-            req.Headers.Authorization = new("Bearer", token);
+            if (MaySendAuth(u, previous, authed))
+                req.Headers.Authorization = new("Bearer", token);
             req.Headers.TryAddWithoutValidation("User-Agent", Ua);
             using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
             if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308)
@@ -837,6 +882,8 @@ internal static class Recovery
                 if (loc is null) break;
                 var next = loc.IsAbsoluteUri ? loc : new Uri(u, loc);
                 if (next.Scheme == "http") next = new UriBuilder(next) { Scheme = "https", Port = 443 }.Uri;
+                previous = u;
+                authed = MaySendAuth(next, u, authed);
                 u = next;
                 continue;
             }

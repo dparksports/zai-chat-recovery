@@ -267,7 +267,9 @@ internal static class Recovery
                 else if (b.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String) txt = c.GetString();
                 txt ??= type == "image_url" ? "[image]" : null;
                 if (string.IsNullOrEmpty(txt)) continue;
-                (type == "thinking" ? think : vis).Add(txt);
+                // z.ai emits "reasoning" for model planning (see TECHNICAL_NOTES §3);
+                // treating it as body text would dump raw thinking into the transcript
+                (type is "thinking" or "reasoning" ? think : vis).Add(txt);
             }
         }
         return (string.Join("\n\n", vis), string.Join("\n\n", think));

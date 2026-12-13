@@ -38,6 +38,10 @@ Usage:
     python recover_zai_chats.py --limit 2           # quick test run
     python recover_zai_chats.py --open 10           # also reopen the 10 newest
                                                     # chats in your default browser
+    python recover_zai_chats.py --brief newest      # distill the newest chat into
+                                                    # a handoff brief for starting
+                                                    # a new conversation cheaply
+    python recover_zai_chats.py --brief <id-prefix> --depth brief
 
 If auto-discovery finds nothing (or only "guest-..." identities): log in to
 chat.z.ai in your browser once, close the tab, and rerun. Or extract the token
@@ -214,7 +218,9 @@ def browser_roots():
             (home + "/Library/Application Support/BraveSoftware/Brave-Browser", "Brave"),
         ]
     else:
-        cands += [
+        # assignment, not +=: this branch previously referenced an unbound
+        # local, crashing every Linux run (and Windows without LOCALAPPDATA)
+        cands = [
             (home + "/.config/google-chrome", "Chrome"),
             (home + "/.config/chromium", "Chromium"),
             (home + "/.config/microsoft-edge", "Edge"),
@@ -503,29 +509,277 @@ def blocks_to_text(blocks):
                 continue
             if not isinstance(txt, str):
                 txt = json.dumps(txt, ensure_ascii=False)[:400]
-            (think if t == "thinking" else vis).append(txt)
+            (think if t in ("thinking", "reasoning") else vis).append(txt)
     return "\n\n".join(vis), "\n\n".join(think)
 
 
+def _block_url(b, key):
+    v = b.get(key)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, dict):
+        return v.get("url")
+    return None
+
+
+def attachment_extracts(blocks):
+    """(kind, name, url) triples for attachment-shaped content blocks.
+    The desktop app downloads these; the CLI only records them."""
+    out = []
+    for b in blocks if isinstance(blocks, list) else []:
+        if not isinstance(b, dict):
+            continue
+        t = b.get("type", "")
+        if t in ("image_url", "image"):
+            out.append(("image", b.get("name") or "image",
+                        _block_url(b, "image_url") or _block_url(b, "url")))
+        elif t in ("file", "document"):
+            out.append(("file", b.get("name") or b.get("filename") or "file",
+                        _block_url(b, "file") or _block_url(b, "url")))
+        elif t == "audio":
+            out.append(("audio", b.get("name") or "audio",
+                        _block_url(b, "audio") or _block_url(b, "url")))
+    return out
+
+
+# --------------------------------------------------------------------------
+# handoff brief - the token-optimization path (mirrors BriefBuilder.cs)
+# Distills one conversation into a compact LOCAL markdown digest that seeds a
+# new chat with a few thousand tokens instead of the whole transcript.
+# Extractive only: user messages verbatim (the intent), the final assistant
+# answer, code fences verbatim, an attachment manifest, open threads. Every
+# size bound is disclosed inline - nothing is cut silently.
+# --------------------------------------------------------------------------
+
+BRIEF_PREAMBLE = (
+    "Below is a handoff brief distilled from my previous conversation(s) on chat.z.ai. "
+    "Treat it as context: keep its decisions, constraints and open threads, and continue "
+    "from where it left off. Ask me for any detail that is missing instead of guessing."
+)
+MAX_USER_CHARS = 1500
+MAX_FINAL_CHARS = 3500
+MAX_KEPT_CHARS = 6000
+MAX_FENCE_CHARS = 4000
+THINKING_LINE_CHARS = 160
+MAX_FENCES = 10            # latest state of the code is what a handoff needs
+STANDARD_RECENT = 5        # the live working context
+STANDARD_CODE = 10         # most recent code-bearing replies
+
+
+def extract_fences(text):
+    """Fenced code blocks as (lang, code), language tag stripped."""
+    fences = []
+    if not text:
+        return fences
+    parts = text.split("```")
+    i = 1
+    while i < len(parts):
+        block = parts[i]
+        lang = ""
+        nl = block.find("\n")
+        if nl > 0:
+            first = block[:nl].strip()
+            if first and len(first) <= 24 and " " not in first:
+                lang = first
+                block = block[nl + 1:]
+        code = block.rstrip()
+        if code:
+            fences.append((lang, code))
+        i += 2
+    return fences
+
+
+def disclose_trim(text, limit):
+    if len(text) <= limit:
+        return text
+    return (text[:limit].rstrip()
+            + f"\n\n_(…trimmed {len(text) - limit:,} chars — the full text is in the backup transcript)_")
+
+
+def thinking_line(think):
+    first = think.strip().split("\n")[0].strip()
+    return first if len(first) <= THINKING_LINE_CHARS else first[:THINKING_LINE_CHARS] + "…"
+
+
+def build_brief_markdown(title, updated_text, rows, depth):
+    """rows: ordered [{'role','text','think','atts'}] -> brief markdown."""
+    body = []
+
+    def is_user(r):
+        return "USER" in r["role"]
+
+    def is_assistant(r):
+        return "ASSISTANT" in r["role"]
+
+    body.append(f"## {title} — updated {updated_text} ({len(rows)} messages)")
+    body.append("")
+
+    if depth == "full":
+        body.append("### Full transcript")
+        body.append("")
+        for i, r in enumerate(rows, 1):
+            body.append(f"**{i}. {r['role']}**")
+            body.append("")
+            if r["text"]:
+                body.append(r["text"])
+                body.append("")
+            if r["think"]:
+                body.append("<details><summary>thinking</summary>")
+                body.append("")
+                body.append(r["think"])
+                body.append("")
+                body.append("</details>")
+                body.append("")
+    elif depth == "brief":
+        body.append("### What I asked and decided (all my messages, in order)")
+        body.append("")
+        n = 0
+        for r in rows:
+            if is_user(r) and r["text"].strip():
+                n += 1
+                body.append(f"**{n}.** " + disclose_trim(r["text"].strip(), MAX_USER_CHARS))
+                body.append("")
+        if n == 0:
+            body.append("_(no user messages with text in this backup)_")
+            body.append("")
+        assistants = [r for r in rows if is_assistant(r)]
+        if assistants and assistants[-1]["text"].strip():
+            body.append("### Where the work landed (the final answer)")
+            body.append("")
+            body.append(disclose_trim(assistants[-1]["text"].strip(), MAX_FINAL_CHARS))
+            body.append("")
+        fences, seen = [], set()
+        for r in rows:
+            if not is_assistant(r):
+                continue
+            for lang, code in extract_fences(r["text"]):
+                if code not in seen:
+                    seen.add(code)
+                    fences.append((lang, code))
+        if fences:
+            shown = fences[-MAX_FENCES:]
+            if len(shown) == len(fences):
+                body.append("### Code in play")
+            else:
+                body.append(f"### Code in play (the {len(shown)} most recent of {len(fences)} "
+                            f"blocks - older versions are in the transcript)")
+            body.append("")
+            for lang, code in shown:
+                body.append("```" + lang)
+                body.append(disclose_trim(code, MAX_FENCE_CHARS))
+                body.append("```")
+                body.append("")
+    else:  # standard
+        asst_idx = [i for i, r in enumerate(rows) if is_assistant(r)]
+        keep = set(asst_idx[-STANDARD_RECENT:])
+        code_idx = [i for i in asst_idx if "```" in rows[i]["text"]]
+        keep |= set(code_idx[-STANDARD_CODE:])
+        body.append("### Selected exchanges (all my messages + the assistant replies that carry the work)")
+        body.append("")
+        for i, r in enumerate(rows):
+            if is_user(r):
+                if not r["text"].strip():
+                    continue
+                body.append("**Me**")
+                body.append(disclose_trim(r["text"].strip(), MAX_USER_CHARS))
+                body.append("")
+            elif is_assistant(r) and i in keep:
+                if asst_idx and i == asst_idx[-1]:
+                    tag = " *(final answer)*"
+                elif i in asst_idx[-STANDARD_RECENT:]:
+                    tag = " *(recent)*"
+                else:
+                    tag = " *(kept: contains code)*"
+                body.append(f"**Assistant**{tag}")
+                body.append("")
+                if r["text"].strip():
+                    body.append(disclose_trim(r["text"].strip(), MAX_KEPT_CHARS))
+                    body.append("")
+                if r["think"]:
+                    body.append(f"> thinking: {thinking_line(r['think'])}")
+                    body.append("")
+        earlier = len(asst_idx) - len(keep)
+        if earlier > 0:
+            body.append(f"({earlier:,} earlier assistant replies are not shown - they are all "
+                        "in the full transcript and backup JSON.)")
+            body.append("")
+
+    manifest, seen = [], set()
+    for r in rows:
+        for kind, name, url in r.get("atts") or []:
+            key = url or f"{name}|{kind}"
+            if key in seen:
+                continue
+            seen.add(key)
+            manifest.append((kind, name, url))
+    if manifest:
+        body.append("### Files referenced")
+        body.append("")
+        body.append("The CLI backup does not download files - these are the links from the "
+                    "conversation (they expire on the website).")
+        body.append("")
+        body.append("| # | file | kind | link |")
+        body.append("|---|---|---|---|")
+        for i, (kind, name, url) in enumerate(manifest, 1):
+            body.append(f"| {i} | {str(name).replace('|', chr(92) + '|')} | {kind} | {url or '—'} |")
+        body.append("")
+
+    trailing = []
+    for r in reversed(rows):
+        if not is_user(r):
+            break
+        if r["text"].strip():
+            trailing.insert(0, " ".join(r["text"].strip().split()))
+        if len(trailing) >= 3:
+            break
+    if trailing:
+        body.append("### Still open")
+        body.append("")
+        for t in trailing:
+            body.append(f'- "{disclose_trim(t, 300)}" — asked last, no reply yet')
+        body.append("")
+
+    text = "\n".join(body) + "\n"
+    # estimate over the ASSEMBLED brief (preamble included) - it is what is
+    # actually pasted, so the shown number is what it costs
+    full = f"# Handoff brief\n\n{BRIEF_PREAMBLE}\n\n---\n\n{text}"
+    tokens = max(1, (len(full) + 3) // 4)
+    head = [
+        "# Handoff brief",
+        f"≈ {tokens:,} tokens ({len(full):,} chars) · 1 chat · {len(rows)} messages "
+        f"distilled · built locally, {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        "",
+        BRIEF_PREAMBLE,
+        "",
+        "---",
+        "",
+    ]
+    return "\n".join(head) + text
+
+
 def linearize(messages):
-    """Order message ids root->leaf, preferring the latest branch at forks."""
+    """Order message ids root->leaf, preferring the latest branch at forks.
+
+    Iterative on purpose: the recursive walk overflowed Python's stack on
+    linear chats of ~1000+ messages - exactly the heavy-user case this tool
+    serves."""
     children = {}
     for k, m in messages.items():
         children.setdefault(m.get("parentId"), []).append(k)
-
-    def walk(node, acc):
-        acc.append(node)
-        kids = children.get(node) or []
-        if kids:
-            walk(kids[-1], acc)
-        return acc
 
     roots = children.get(None) or [k for k, m in messages.items()
                                    if not m.get("parentId")]
     order = []
     for r in roots or []:
-        if r in messages:
-            order += walk(r, [])
+        if r not in messages:
+            continue
+        node = r
+        while node is not None and node in messages:
+            order.append(node)
+            kids = children.get(node) or []
+            node = kids[-1] if kids else None
+            if len(order) > len(messages):  # cycle guard for corrupt trees
+                break
     return order or list(messages)
 
 
@@ -603,6 +857,126 @@ def render_chat(chat_meta, detail, outdir):
 # main
 # --------------------------------------------------------------------------
 
+def resolve_token(tok_arg):
+    """Find a working session token. Returns (token, email) or (None, reason).
+
+    reason: 'none' (no candidates), 'invalid' (guest/invalid only),
+    'offline' (network error), 'rejected' (explicit token refused).
+    All user messaging happens here so callers just handle the exit code.
+    Validation is capped at 8 non-guest candidates: each try sends that
+    token to chat.z.ai, and the leveldb scan also picks up JWTs belonging
+    to unrelated sites - validating everything would ship those there too."""
+    if tok_arg:
+        email = jwt_email(tok_arg)
+        try:
+            if validate_token(tok_arg) is not None:
+                return tok_arg, email
+        except Exception as e:
+            print(f"Couldn't reach chat.z.ai to check the token ({str(e)[:90]})."
+                  " Check your connection and rerun.")
+            return None, "offline"
+        print("The provided token was rejected (401/403). Log in to chat.z.ai"
+              " in the browser and get a fresh token.")
+        return None, "rejected"
+    print("Looking for a chat.z.ai session token in local browser storage...")
+    cands = find_token_candidates()
+    if not cands:
+        print("  no candidate tokens found in any Chromium browser profile.")
+    offline = None
+    for c in cands[:8]:
+        guest = " [GUEST session - not your real account]" \
+            if c["email"].startswith("guest-") else ""
+        print(f"  trying: {c['email']}  ({c['where']}){guest}")
+        if c["email"].startswith("guest-"):
+            continue
+        try:
+            if validate_token(c["token"]) is not None:
+                return c["token"], c["email"]
+        except Exception as e:
+            offline = str(e)
+    if offline:
+        print(f"\nCouldn't reach chat.z.ai ({str(offline)[:90]})."
+              " Check your connection and rerun.")
+        return None, "offline"
+    if cands:
+        print("\nOnly guest/invalid tokens found. Log in to chat.z.ai in your"
+              " browser (fresh login), then rerun this script.")
+        print("Or extract the token manually: chat.z.ai -> F12 -> Application"
+              " -> Local Storage -> https://chat.z.ai -> key \"token\".")
+        return None, "invalid"
+    print("\nFallback: open chat.z.ai in your browser, press F12 ->"
+          " Application -> Local Storage -> https://chat.z.ai -> key"
+          " \"token\", copy the value, and rerun with --token <value>.")
+    return None, "none"
+
+
+def run_brief(args):
+    """--brief: distill one chat into a handoff brief for a cheap new start.
+    Read-only like everything else; writes one markdown file and exits."""
+    tok, email = resolve_token(args.token)
+    if tok is None:
+        return 2
+    print(f"\nToken OK. Account: {email if email != 'unknown' else '(email not in token)'}")
+    chats = list_all_chats(tok)
+    chats.sort(key=lambda c: c.get("updated_at") or 0, reverse=True)
+    sel = None
+    if args.brief == "newest":
+        sel = chats[0] if chats else None
+    else:
+        for c in chats:
+            if c.get("id") == args.brief or str(c.get("id", "")).startswith(args.brief):
+                sel = c
+                break
+    if sel is None:
+        print(f"\nNo chat matches \"{args.brief}\" ({len(chats)} chats on the account).")
+        return 3
+    cid = sel["id"]
+    title = sel.get("title") or "(untitled)"
+    print(f"Building a {args.depth} handoff brief for \"{title}\"...")
+    detail = api("GET", f"/chats/{cid}", tok)
+    messages = (detail.get("chat") or {}).get("history", {}).get("messages", {})
+    ids = list(messages)
+    for i in range(0, len(ids), 100):
+        r = api("POST", f"/chats/{cid}/messages/batch", tok,
+                {"ids": ids[i:i + 100]})
+        data = (r or {}).get("data") or {}
+        for k, cm in data.items():
+            if k in messages:
+                messages[k]["content_detail"] = cm
+        time.sleep(0.4)
+    rows = []
+    for k in linearize(messages):
+        m = messages.get(k, {})
+        cm = m.get("content_detail") or {}
+        blocks = cm.get("content_blocks") or m.get("content_blocks") or []
+        vis, think = blocks_to_text(blocks)
+        if not vis and isinstance(m.get("content"), str):
+            vis = m["content"]
+        if not vis and not think:
+            continue
+        rows.append({
+            "role": (m.get("role") or "?").upper(),
+            "text": vis,
+            "think": think,
+            "atts": attachment_extracts(blocks),
+        })
+    if not rows:
+        print("This chat has no message content to distill.")
+        return 3
+    md = build_brief_markdown(title, pt_time(sel.get("updated_at")), rows, args.depth)
+    outdir = args.out or "."
+    os.makedirs(outdir, exist_ok=True)
+    path = os.path.join(outdir, f"brief-{cid[:8]}.md")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(md)
+    print(f"\nDone: {os.path.abspath(path)}")
+    print(f"≈ {max(1, (len(md) + 3) // 4):,} tokens ({len(md):,} chars) "
+          f"from {len(rows)} messages.")
+    print("Paste the file's contents into a NEW chat on chat.z.ai to continue")
+    print("with a fraction of the tokens the full transcript would cost.")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="Recover chat.z.ai conversations "
                                              "when the sidebar list is empty.")
@@ -612,43 +986,23 @@ def main():
     ap.add_argument("--open", type=int, default=0, metavar="N",
                     help="after saving, open the N most recent chats in your default browser "
                          "(the browser must be logged in to chat.z.ai)")
+    ap.add_argument("--brief", metavar="CHAT", default=None,
+                    help="distill one chat into a handoff brief for starting a new conversation "
+                         "cheaply (chat id, id prefix, or 'newest'); writes brief-<id>.md into "
+                         "--out (default: the current folder) and skips the full recovery")
+    ap.add_argument("--depth", choices=("brief", "standard", "full"), default="standard",
+                    help="handoff brief depth (default: standard)")
     args = ap.parse_args()
 
     print("Z.ai chat recovery (read-only). Requests go to chat.z.ai only.\n")
 
+    if args.brief:
+        return run_brief(args)
+
     # --- 1. obtain a working token -----------------------------------------
-    tok, email = args.token, None
-    if not tok:
-        print("Looking for a chat.z.ai session token in local browser storage...")
-        cands = find_token_candidates()
-        if not cands:
-            print("  no candidate tokens found in any Chromium browser profile.")
-        for c in cands[:8]:
-            guest = " [GUEST session - not your real account]" \
-                if c["email"].startswith("guest-") else ""
-            print(f"  trying: {c['email']}  ({c['where']}){guest}")
-            if c["email"].startswith("guest-"):
-                continue
-            if validate_token(c["token"]) is not None:
-                tok, email = c["token"], c["email"]
-                break
-        if not tok and cands:
-            print("\nOnly guest/invalid tokens found. Log in to chat.z.ai in your"
-                  " browser (fresh login), then rerun this script.")
-            print("Or extract the token manually: chat.z.ai -> F12 -> Application"
-                  " -> Local Storage -> https://chat.z.ai -> key \"token\".")
-            return 2
-        if not tok:
-            print("\nFallback: open chat.z.ai in your browser, press F12 ->"
-                  " Application -> Local Storage -> https://chat.z.ai -> key"
-                  " \"token\", copy the value, and rerun with --token <value>.")
-            return 2
-    else:
-        email = jwt_email(tok)
-        if validate_token(tok) is None:
-            print("The provided token was rejected (401/403). Log in to chat.z.ai"
-                  " in the browser and get a fresh token.")
-            return 2
+    tok, email = resolve_token(args.token)
+    if tok is None:
+        return 2
 
     print(f"\nToken OK. Account: {email if email != 'unknown' else '(email not in token)'}")
 

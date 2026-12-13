@@ -24,7 +24,11 @@ otherwise.
   Python's `open()` shares write access, which is why the CLI never hit this.
 - Tokens carry no `exp` claim; the only validity test is calling the API.
   Candidates are ordered: real (non-guest) identities first, newest file and
-  highest byte offset first — and validated in order until one returns 200.
+  highest byte offset first — and validated in order until one returns 200,
+  capped at 8 non-guest attempts: each try sends that token to chat.z.ai,
+  and the leveldb scan also picks up JWTs belonging to unrelated sites
+  (their localStorage shares the same files), so validating the whole list
+  would ship other sites' tokens to z.ai's servers.
 - **The Snappy trap (2026-10-18, Windows 11 26H2 + current Chrome):** Chrome
   compacts localStorage records out of the raw-readable `.log` into
   **Snappy-compressed blocks** inside the `.ldb` table files. A plain byte
@@ -59,6 +63,13 @@ trailing-slash canonicalization. Browser-grade clients survive; .NET refuses
 the downgrade and strips `Authorization` on cross-origin redirects. The tool
 follows redirects manually (≤6 hops), re-attaching the Bearer header and
 forcing https; the canonical trailing-slash URL responds 200 directly.
+**Auth is host-scoped** (2026-12-12): the Bearer token goes only to
+`chat.z.ai` / `*.z.ai` hosts, plus one redirect hop that a z.ai host itself
+initiated (the CDN's same-site 307). Attachment URLs come out of chat
+content and can name any host — a crafted block must never receive the
+session credential, so direct requests to non-z.ai hosts go out without
+authentication. Attachment endpoints are same-origin (Open-WebUI-derived),
+so real downloads are unaffected.
 The CDN (Alibaba ESA fronting an Open-WebUI-derived backend) also rate-limits
 aggressive polling — pace requests and treat "no content" responses as
 transient.
@@ -67,7 +78,10 @@ transient.
 
 - `chat.history.messages` is an Open-WebUI-style **tree**: nodes with
   `parentId`/`childrenIds`; linearization walks root→leaf preferring the
-  last child at each fork (the latest regeneration branch).
+  last child at each fork (the latest regeneration branch). The walk is
+  **iterative** with a cycle guard (2026-12-12): the recursive version
+  overflowed Python's stack on linear chats of ~1000+ messages — exactly
+  the heavy-user case this tool serves.
 - Message content arrives as `content_blocks`; types observed in the wild:
   `text`, `reasoning` (the model's planning — must NOT render as body text),
   `tool_calls` (name + arguments + results; rendered as a compact chip), and
@@ -108,8 +122,12 @@ Determined empirically (then cleaned up — test chats deleted):
   also works.
 - Returns the new chat object with its server-assigned id.
 - Title fields are ignored — restored chats appear as "New Chat".
-- The app treats this as its only possible write, gated behind an explicit
-  confirmation dialog; the CLI equivalent is `--restore <chat.json>`.
+- This is the app's only possible write. Status (2026-12-12): it is
+  reachable **only** via the headless `--restore <chat.json>` flag, which
+  performs the import **without any dialog**. The reader's restore button
+  is shelved, and `ConfirmBox.cs` is reserved-but-unwired for when a UI
+  restore path returns — the docs previously claimed a confirmation dialog
+  existed; it does not, yet.
 
 ## 6. Desktop app (Avalonia, one codebase → Win/mac/Linux)
 
@@ -173,13 +191,16 @@ Avalonia gotchas paid for in bug reports, so you don't have to:
 
 ## 7. Command-line reference
 
-Desktop app: `--selftest` (headless engine + graphics probe), `--open-reader
+Desktop app: `--selftest` (headless engine + graphics probe), `--brief-selftest`
+(offline handoff-brief checks — no token scan, no network), `--open-reader
 <folder>`, `--fetch-attachments <chat.json>`, `--restore <chat.json>`,
 `--reopen-page <folder>` (build the reopen page for any backup folder,
 headless — path is left in `%TEMP%/zai-reopenpage.txt`).
 
 Python CLI: `--out DIR`, `--limit N`, `--token <jwt>`, `--open N` (after
-saving, reopen the N newest chats in the default browser, one paced tab each).
+saving, reopen the N newest chats in the default browser, one paced tab each),
+`--brief <id|prefix|newest>` with `--depth brief|standard|full` (distill one
+chat into a handoff brief, see §12).
 
 ## 8. CI
 
@@ -252,3 +273,46 @@ sidebar list is broken, which is the whole trick. Constraints that shaped it:
   `UseShellExecute` on a URL only opens a browser on Windows; on macOS/Linux
   it execs the URL as a program name and fails silently (this also affected
   the auto-open after restore and paste-continue).
+
+## 12. Handoff briefs (token optimization, 2026-12-12)
+
+Heavy users continuing a months-long conversation re-read the whole history
+on every message. The **handoff brief** is the local, zero-token answer:
+an extractive digest — no model, no network, nothing leaves the machine —
+that seeds a *new* chat with a few thousand tokens instead of the entire
+transcript. Implemented twice, byte-compatible in spirit: `BriefBuilder.cs`
+(desktop) and `build_brief_markdown()` (Python `--brief`).
+
+- **What is kept, and why:** user messages verbatim (they carry the intent
+  and the decisions), the final assistant answer (where the work landed),
+  code fences verbatim and never summarized (latest state preferred), an
+  attachment manifest that *references* the copies already in the backup
+  (re-uploading many files is the real token killer), and open threads —
+  trailing user messages that never got a reply.
+- **Depths:** `brief` (the above), `standard` (+ the 5 most recent
+  assistant replies and the 10 most recent code-bearing ones, thinking
+  collapsed to a one-line summary), `full` (everything, reference copy).
+  Measured on the selftest's 401-message chat: ~3.4k / ~8.3k / ~82k tokens
+  against a ~75.5k-token transcript.
+- **Budgeted, never silent:** every size bound is disclosed inline —
+  "…trimmed N chars — the full text is in the backup transcript", "the 10
+  most recent of N blocks", "N earlier assistant replies are not shown".
+  The "answers any question-ending turn" heuristic was explicitly rejected:
+  real users end most turns with "?", which would keep nearly everything
+  (caught by the brief selftest). Budgeted recency replaced it.
+- **Estimates are honest:** the token count in the header covers the
+  *assembled* brief including the preamble (what is actually pasted), not
+  just the distilled body. chars/4 heuristic, same as the paste path.
+- **Multi-chat:** the reader's "Pick several chats" merges related
+  conversations into one brief with a per-chat section and a chat column
+  in the manifest. Snapshots stay untouched — the dialog is editable text
+  (WYSIWYG: what is in the box is what gets copied), saved via a file
+  picker, never written into dated backups.
+- **Guards:** `--brief-selftest` runs the builder offline over a synthetic
+  chat at every depth (lighter-than-transcript contract, intent/fences/
+  manifest/open-threads survival, budget disclosure, multi-chat merge).
+  While wiring it, the UI smoke test also surfaced a **pre-existing NRE**:
+  `TextBlock.Text` defaults to null in Avalonia, and the reader read
+  `.Length` on it whenever the folder was not one of several dated
+  snapshots (single python backup, `--open-reader`) — any such launch
+  crashed. Now guarded with `IsNullOrEmpty`.

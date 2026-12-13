@@ -3,8 +3,11 @@
 // Licensed under the Apache License, Version 2.0 (see LICENSE file in the repository root).
 // Tiny modal confirmation dialog (Avalonia has no built-in MessageBox).
 // Same design language as the main window: card, big readable type, one
-// accent-filled action. This dialog guards the app's ONLY possible write,
-// so it stays unmissorable: 17px+ text, 48px+ buttons.
+// accent-filled action. RESERVED for the restore button's return: the only
+// write this app can perform (POST /chats/import) is currently reachable
+// only via the headless --restore flag, which does NOT show this dialog.
+// When a UI restore path ships, it must go through here - 17px+ text,
+// 48px+ buttons, unmissorable.
 
 using Avalonia;
 using Avalonia.Controls;

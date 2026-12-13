@@ -63,6 +63,8 @@ internal static class Program
     {
         if (args.Contains("--selftest", StringComparer.OrdinalIgnoreCase))
             return SelfTest.Run();
+        if (args.Contains("--brief-selftest", StringComparer.OrdinalIgnoreCase))
+            return BriefSelfTest.Run();   // offline: brief builder only, no token scan, no network
         if (args.Contains("--ui-smoke", StringComparer.OrdinalIgnoreCase))
             return UiSmoke();
         for (int i = 0; i < args.Length - 1; i++)
@@ -134,9 +136,11 @@ internal static class Program
 
     private static string? FindWorkingToken()
     {
+        int tried = 0;
         foreach (var c in Recovery.FindTokenCandidates())
         {
             if (c.Email.StartsWith("guest-", StringComparison.Ordinal)) continue;
+            if (++tried > 8) break;   // each try sends a token to chat.z.ai; cap like the CLI
             if (Recovery.TryUseTokenAsync(c.Token).GetAwaiter().GetResult())
                 return c.Token;
         }
@@ -181,9 +185,11 @@ internal static class Program
             string dir = Path.GetDirectoryName(Path.GetFullPath(jsonPath)) ?? ".";
             sb.AppendLine($"chat: {title} ({id})");
             string? tok = null;
+            int tried = 0;
             foreach (var c in Recovery.FindTokenCandidates())
             {
                 if (c.Email.StartsWith("guest-", StringComparison.Ordinal)) continue;
+                if (++tried > 8) break;   // each try sends a token to chat.z.ai; cap like the CLI
                 if (Recovery.TryUseTokenAsync(c.Token).GetAwaiter().GetResult()) { tok = c.Token; break; }
             }
             if (tok is null)
@@ -1100,6 +1106,102 @@ internal static class SelfTest
     {
         string dir = Path.GetTempPath();
         File.WriteAllText(Path.Combine(dir, "zai-selftest.txt"), sb.ToString());
+        try { Console.Out.Write(sb.ToString()); } catch { /* WinExe may have no console */ }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// headless brief-builder test - pure offline, safe to run anywhere
+// ---------------------------------------------------------------------------
+
+internal static class BriefSelfTest
+{
+    /// <summary>Synthetic 401-message chat through every brief depth. Checks
+    /// the token contract: the brief is smaller than the transcript, user
+    /// intent and open questions survive, the final answer and code fences are
+    /// present, the attachment manifest flags missing files, and multi-chat
+    /// merges keep every source chat.</summary>
+    public static int Run()
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            // Realistic long chat: code fences in roughly 1 of 5 assistant
+            // replies (all-fence chats make Standard ≈ transcript by design -
+            // nothing but thinking and empty replies is droppable there; that
+            // is what Brief depth is for).
+            var msgs = new List<MessageView>();
+            for (int i = 0; i < 400; i++)
+            {
+                bool user = i % 2 == 0;
+                string text = user
+                    ? $"question {i}: how do I scale the importer?"
+                    : $"answer {i}. " + string.Join(" ", Enumerable.Range(0, 30).Select(k => $"the importer handles batch {i}-{k} with retries.")) +
+                      (i % 10 == 1 ? $"\n```python\ndef step_{i}():\n    return {i}\n```" : "");
+                msgs.Add(new MessageView(
+                    user ? "USER" : "ASSISTANT",
+                    $"2026-10-0{i % 10} 12:3{i % 10}",
+                    text,
+                    user ? "" : "deliberating about step " + i,
+                    "", new List<AttachmentView>()));
+            }
+            msgs.Add(new MessageView("USER", "2026-10-10 09:00", "Can you also model the annual discount?", "", "",
+                new List<AttachmentView>
+                {
+                    new("file", "attachments/a1b2c3d4/001_model.xlsx", "model.xlsx", 2_200_000, false),
+                    new("image", null, "chart.png", 0, true),
+                }));
+            var src = new BriefBuilder.ChatSource("Q4 pricing redesign", "2026-10-10 09:00", msgs);
+            int transcriptTokens = BriefBuilder.EstimateTokens(
+                string.Join("", msgs.Select(m => m.Text + m.Thinking)));
+
+            foreach (var (depth, name) in new[] { (BriefDepth.Brief, "brief"), (BriefDepth.Standard, "standard"), (BriefDepth.Full, "full") })
+            {
+                var text = BriefBuilder.Build(new[] { src }, depth);
+                int tokens = BriefBuilder.EstimateTokens(text);
+                sb.AppendLine($"{name}: {text.Length:N0} chars, ~{tokens:N0} tokens (transcript ~{transcriptTokens:N0})");
+                if (depth != BriefDepth.Full && tokens >= transcriptTokens)
+                    throw new InvalidOperationException($"{name} depth is not lighter than the transcript");
+                if (depth == BriefDepth.Brief && tokens >= transcriptTokens / 2)
+                    throw new InvalidOperationException($"brief depth is not at least 2x lighter ({tokens} vs {transcriptTokens})");
+                if (!text.Contains("annual discount"))
+                    throw new InvalidOperationException("user intent / open question lost at " + name);
+                if (!text.Contains("no reply yet"))
+                    throw new InvalidOperationException("open-threads section missing at " + name);
+                if (depth != BriefDepth.Full && !text.Contains("answer 399"))
+                    throw new InvalidOperationException("final answer content missing at " + name);
+                if (depth == BriefDepth.Brief && !text.Contains("def step_391"))
+                    throw new InvalidOperationException("code in play (latest fences) missing at brief depth");
+                if (depth == BriefDepth.Brief && !text.Contains("model.xlsx"))
+                    throw new InvalidOperationException("attachment manifest missing at brief depth");
+                if (depth == BriefDepth.Brief && !text.Contains("missing"))
+                    throw new InvalidOperationException("missing-file flag missing at brief depth");
+                if (depth == BriefDepth.Brief && !text.Contains("most recent of"))
+                    throw new InvalidOperationException("fence-budget disclosure missing at brief depth");
+            }
+
+            var two = BriefBuilder.Build(new[]
+            {
+                src,
+                new BriefBuilder.ChatSource("Second chat", "2026-10-11 10:00", msgs.Take(4).ToList()),
+            }, BriefDepth.Brief);
+            if (!two.Contains("Second chat")) throw new InvalidOperationException("multi-chat merge lost a chat");
+            if (!two.Contains("chat |")) throw new InvalidOperationException("multi-chat manifest lacks the chat column");
+            sb.AppendLine("multi-chat merge: OK");
+            sb.AppendLine("result: OK");
+            Write(sb); return 0;
+        }
+        catch (Exception ex)
+        {
+            sb.AppendLine($"result: FAILED {ex.Message}");
+            Write(sb); return 4;
+        }
+    }
+
+    private static void Write(StringBuilder sb)
+    {
+        string dir = Path.GetTempPath();
+        File.WriteAllText(Path.Combine(dir, "zai-brief-selftest.txt"), sb.ToString());
         try { Console.Out.Write(sb.ToString()); } catch { /* WinExe may have no console */ }
     }
 }
