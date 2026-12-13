@@ -43,6 +43,13 @@ internal sealed class ReaderView : UserControl
     private readonly TextBlock _attsStripText = new() { FontSize = Ui.Meta, TextWrapping = TextWrapping.Wrap, Foreground = Ui.Brush(Ui.Warn), VerticalAlignment = VerticalAlignment.Center };
     private readonly Button _attsStripBtn = new() { Content = "Update from website" };
     private bool _attsBusy;
+    // after "no saved sign-in this app may read" the strip's button becomes
+    // Sign in (the sign-in window); it goes back to Update once one worked
+    private bool _attsNeedsSignIn;
+    // UI smoke hooks (nothing else uses them): the strip's no-sign-in state
+    // and its click path, exercised without a browser and without the website
+    internal Func<Task<bool>>? SignInOverride;
+    internal int UpdatesStarted;
 
     // full-text search state: search IS text search - titles land instantly,
     // message text follows a beat later; a generation counter retires
@@ -61,7 +68,7 @@ internal sealed class ReaderView : UserControl
         _search.TextChanged += (_, _) => { RefreshList(); StartTextScan(); };
 
         _briefBtn.Click += async (_, _) => await BriefAsync();
-        _attsStripBtn.Click += async (_, _) => await UpdateMissingFromWebsiteAsync();
+        _attsStripBtn.Click += async (_, _) => await AttsStripClickedAsync();
 
         // click = read here; double-click = open this chat on chat.z.ai in the
         // default browser - no intermediate page needed
@@ -424,6 +431,7 @@ internal sealed class ReaderView : UserControl
     /// (The repair half of the old Photos & files tab.)</summary>
     private async Task UpdateMissingFromWebsiteAsync()
     {
+        UpdatesStarted++;   // UI smoke: proves whether a click got this far
         if (_attsBusy || _all.Sum(s => s.MissingAtts) == 0) return;
         _attsBusy = true;
         _attsStripBtn.IsEnabled = false;
@@ -442,7 +450,7 @@ internal sealed class ReaderView : UserControl
                 }
                 if (!ok)
                 {
-                    _attsStripText.Text = "⚠ no working sign-in - log in to chat.z.ai in your browser, then try again";
+                    ShowNoSignInOnStrip();
                     return;
                 }
             }
@@ -477,6 +485,52 @@ internal sealed class ReaderView : UserControl
             _attsBusy = false;
             _attsStripBtn.IsEnabled = true;
         }
+    }
+
+    /// <summary>The strip's one button. Normally "Update from website"; after
+    /// "no saved sign-in this app may read" it is Sign in, and that press
+    /// opens the sign-in window instead.</summary>
+    private async Task AttsStripClickedAsync()
+    {
+        if (_attsNeedsSignIn && !await SignInForReaderAsync()) return;   // cancelled or refused: stays on Sign in
+        await UpdateMissingFromWebsiteAsync();
+    }
+
+    /// <summary>The same dead end the Recover screen used to have - a sentence,
+    /// nothing to press. With a browser installed the button itself becomes
+    /// Sign in. Its own method so the UI smoke can set the state up for real.</summary>
+    private void ShowNoSignInOnStrip()
+    {
+        _attsNeedsSignIn = SignInBrowser.IsAvailable;
+        _attsStripBtn.Content = _attsNeedsSignIn ? "Sign in" : "Update from website";
+        _attsStripText.Text = _attsNeedsSignIn
+            ? "⚠ no saved sign-in this app may read - press Sign in once"
+            : "⚠ no working sign-in - log in to chat.z.ai in your browser, then try again";
+    }
+
+    // the three hooks the UI smoke uses for the above
+    internal Task ClickAttsStripAsync() => AttsStripClickedAsync();
+    internal Task AttsNoSignInAsync() { ShowNoSignInOnStrip(); return Task.CompletedTask; }
+    internal string AttsStripProbe() => $"{_attsStripBtn.Content}|{_attsStripText.Text}";
+
+    /// <summary>The sign-in window, from the reader: run it, and make the
+    /// sign-in it read the one in use. False when the user cancelled, nothing
+    /// was signed in, or chat.z.ai refused it - the strip then stays on
+    /// Sign in, and nothing has changed.</summary>
+    private async Task<bool> SignInForReaderAsync()
+    {
+        if (SignInOverride is not null) return await SignInOverride();
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var token = await SignInDialog.PickAsync(owner);
+        if (string.IsNullOrWhiteSpace(token)) return false;
+        bool ok = await Task.Run(() => Recovery.TryUseTokenAsync(token).GetAwaiter().GetResult());
+        _attsStripText.Text = ok
+            ? "⟳ signed in - updating from the website…"
+            : "⚠ that sign-in wasn't accepted - press Sign in to try again";
+        if (!ok) return false;
+        _attsNeedsSignIn = false;
+        _attsStripBtn.Content = "Update from website";
+        return true;
     }
 
     private void Show(ChatSummary s)

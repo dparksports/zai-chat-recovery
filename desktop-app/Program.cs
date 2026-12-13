@@ -31,6 +31,10 @@ internal static class Program
 
     internal static bool UiSmokeMode;
 
+    /// <summary>UI smoke variant that opens the real sign-in dialog (and with
+    /// it a real browser window for a few seconds).</summary>
+    internal static bool SignInDialogSmoke;
+
     /// <summary>Launched by the monthly schedule: show the backup nudge and
     /// wait. No request leaves this machine until the user presses a button.</summary>
     internal static bool BackupReminder;
@@ -39,9 +43,10 @@ internal static class Program
     /// users start everywhere, and the crash class this catches ("control
     /// already has a visual parent" on tab revisit) only shows on the second
     /// visit. Result lands in %TEMP%/zai-uismoke.txt.</summary>
-    private static int UiSmoke()
+    private static int UiSmoke(bool signInDialog = false)
     {
         UiSmokeMode = true;
+        SignInDialogSmoke = signInDialog;
         try
         {
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(Array.Empty<string>());
@@ -71,6 +76,12 @@ internal static class Program
             return SaveHeadless(dryRun: args.Contains("--dry-run", StringComparer.OrdinalIgnoreCase));
         if (args.Contains("--ui-smoke", StringComparer.OrdinalIgnoreCase))
             return UiSmoke();
+        if (args.Contains("--signin-selftest", StringComparer.OrdinalIgnoreCase))
+            // starts a real browser (headless unless --visible) on a temporary
+            // profile: the sign-in window's machinery, end to end minus the login
+            return SignInSelfTest.Run(visible: args.Contains("--visible", StringComparer.OrdinalIgnoreCase));
+        if (args.Contains("--signin-dialog-smoke", StringComparer.OrdinalIgnoreCase))
+            return UiSmoke(signInDialog: true);
         for (int i = 0; i < args.Length - 1; i++)
         {
             if (args[i].Equals("--open-reader", StringComparison.OrdinalIgnoreCase))
@@ -221,12 +232,12 @@ internal static class Program
     private static string Why(Recovery.CheckOutcome o) => o switch
     {
         Recovery.CheckOutcome.AccessBlocked => $"the OS would not let it read {string.Join(", ", Recovery.BlockedBrowsers)}'s saved sign-in"
-            + (OperatingSystem.IsMacOS() ? " - allow it under System Settings > Privacy & Security > Files & Folders (or Full Disk Access), then try again" : ""),
+            + (OperatingSystem.IsMacOS() ? " - in the app, press Sign in (signs in through a browser window it opens; no permission needed), or allow it under System Settings > Privacy & Security > Files & Folders (or Full Disk Access) and try again" : ""),
         Recovery.CheckOutcome.RateLimited => "chat.z.ai is limiting check-ins - wait a minute",
         Recovery.CheckOutcome.Unreachable => "no answer from chat.z.ai - check the internet connection",
-        Recovery.CheckOutcome.NoWorkingSignIn => $"the saved sign-ins for {string.Join(", ", Recovery.LastFoundEmails.Take(3))} no longer work - log in to chat.z.ai in the browser first",
+        Recovery.CheckOutcome.NoWorkingSignIn => $"the saved sign-ins for {string.Join(", ", Recovery.LastFoundEmails.Take(3))} no longer work - in the app press Sign in, or log in to chat.z.ai in the browser first",
         Recovery.CheckOutcome.PastedSignInRejected => "that sign-in was not accepted",
-        _ => "no saved chat.z.ai sign-in found - log in to chat.z.ai in the browser first",
+        _ => "no saved chat.z.ai sign-in found - in the app press Sign in, or log in to chat.z.ai in the browser first",
     };
 
     private static void WriteResult(string file, StringBuilder sb)
@@ -382,6 +393,11 @@ internal sealed class MainWindow : Window
     private readonly Button _heroQuietBtn = new() { IsVisible = false };
     private Func<Task>? _quiet2Action;
     private readonly Button _heroQuiet2Btn = new() { IsVisible = false };
+
+    // The sign-in window needs a Chromium browser to open (SignInBrowser.
+    // IsAvailable; nothing is started until Sign in is pressed).
+    private static readonly bool BrowserInstalled = SignInBrowser.FindBrowser() is not null;   // the smoke's report
+    private bool CanSignIn => SignInBrowser.IsAvailable;
 
     // Four tabs (2026-13 calm pass): Photos & files became the reader's repair
     // strip; Dos and don'ts became the rail's ? Help dialog.
@@ -656,50 +672,149 @@ internal sealed class MainWindow : Window
 
     internal async Task RunUiSmokeAsync()
     {
-        var result = "OK";
+        string result;
         try
         {
-            foreach (var t in new[] { Tab.Read, Tab.Recover, Tab.Settings,
-                                      Tab.Backups, Tab.Read, Tab.Backups,
-                                      Tab.Settings, Tab.Recover, Tab.Read })
-            {
-                _tab = t;
-                Render();
-                await Task.Delay(30);
-            }
-            // Every hero state must actually OFFER its buttons. v2026.12.17
-            // shipped a Recover screen with no button at all and this smoke
-            // still said OK, because it only checked that nothing threw. The
-            // hero lives on the Recover tab only - probe it there.
-            _tab = Tab.Recover;
-            var report = new List<string>();
-            async Task Expect(string state, bool primary, bool second, bool quiet, bool quiet2)
-            {
-                await Task.Delay(300);
-                var problems = new List<string>();
-                static string NameOf(Button which) => which.Content?.ToString() ?? "";
-                if (primary && !(_primaryBtn.IsEffectivelyVisible && _primaryBtn.Bounds.Height >= 40)) problems.Add("primary");
-                if (second && !(_heroSecondBtn.IsEffectivelyVisible && _heroSecondBtn.Bounds.Height >= 30)) problems.Add("secondary");
-                if (quiet && !(_heroQuietBtn.IsEffectivelyVisible && _heroQuietBtn.Bounds.Height >= 30)) problems.Add("quiet");
-                if (quiet2 && !(_heroQuiet2Btn.IsEffectivelyVisible && _heroQuiet2Btn.Bounds.Height >= 30)) problems.Add("quiet2");
-                if (!second && _heroSecondBtn.IsEffectivelyVisible) problems.Add("secondary should be hidden");
-                if (!quiet && _heroQuietBtn.IsEffectivelyVisible) problems.Add("quiet should be hidden");
-                if (!quiet2 && _heroQuiet2Btn.IsEffectivelyVisible) problems.Add("quiet2 should be hidden");
-                report.Add(problems.Count == 0
-                    ? $"{state}: ok [{NameOf(_primaryBtn)} / {(_heroSecondBtn.IsEffectivelyVisible ? NameOf(_heroSecondBtn) : "-")} / {(_heroQuietBtn.IsEffectivelyVisible ? NameOf(_heroQuietBtn) : "-")} / {(_heroQuiet2Btn.IsEffectivelyVisible ? NameOf(_heroQuiet2Btn) : "-")}]"
-                    : $"{state}: MISSING {string.Join(", ", problems)}");
-            }
-            ShowAccessBlocked(); Render(); await Expect("blocked", true, true, true, true);
-            ShowPastedSignInRejected(); Render(); await Expect("pasted-rejected", true, false, true, false);
-            SetWelcome(); Render(); await Expect("welcome", true, false, false, false);
-            result = (report.Any(r => r.Contains("MISSING")) ? "EXCEPTION hero buttons missing" : "OK") + " | " + string.Join(" | ", report);
+            // the real sign-in dialog against a real browser window (opened,
+            // then closed as Cancel does) - on its own flag: it needs a
+            // browser and a few seconds, unlike the pure layout checks
+            result = Program.SignInDialogSmoke ? await RunSignInDialogSmokeAsync() : await RunHeroSmokeAsync();
         }
         catch (Exception ex)
         {
             result = "EXCEPTION " + ex.GetType().Name + ": " + ex.Message;
         }
-        try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "zai-uismoke.txt"), result); } catch { }
+        try
+        {
+            File.WriteAllText(Path.Combine(Path.GetTempPath(),
+                Program.SignInDialogSmoke ? "zai-signin-dialog-smoke.txt" : "zai-uismoke.txt"), result);
+        }
+        catch { }
         Environment.Exit(0);
+    }
+
+    /// <summary>Every hero state must OFFER the buttons it promises - with the
+    /// right words. v2026.12.17 shipped a Recover screen with no button at all
+    /// and the smoke still said OK, because it only checked that nothing threw.
+    /// Each state is set up exactly as the real flow sets it up, the Recover
+    /// tab is rendered, and every expected button is looked for by label (a
+    /// wrong label means the wrong action is wired). Run once with and once
+    /// without a browser, because the two layouts differ.</summary>
+    private async Task<string> RunHeroSmokeAsync()
+    {
+        foreach (var t in new[] { Tab.Read, Tab.Recover, Tab.Settings,
+                                  Tab.Backups, Tab.Read, Tab.Backups,
+                                  Tab.Settings, Tab.Recover, Tab.Read })
+        {
+            _tab = t;
+            Render();
+            await Task.Delay(30);
+        }
+        _tab = Tab.Recover;
+        var report = new List<string>();
+        async Task Expect(string state, string primary, string? second = null, string? quiet = null, string? quiet2 = null)
+        {
+            await Task.Delay(300);
+            var problems = new List<string>();
+            // labels: exact text, or "a|b" when the wording depends on the machine
+            void Want(string slot, Button b, string? labels, double minHeight)
+            {
+                string? shown = b.IsEffectivelyVisible ? b.Content?.ToString() ?? "" : null;
+                if (labels is null && b.IsEffectivelyVisible) problems.Add($"{slot} should be hidden (shows '{shown}')");
+                else if (labels is not null && !b.IsEffectivelyVisible) problems.Add($"{slot} '{labels}' is not shown");
+                else if (labels is not null && !labels.Split('|').Contains(shown)) problems.Add($"{slot} shows '{shown}', expected '{labels}'");
+                // a detached control still reports "visible" - its size is what gives it away
+                else if (labels is not null && b.Bounds.Height == 0) problems.Add($"{slot} '{shown}' is not on screen");
+                else if (labels is not null && b.Bounds.Height < minHeight) problems.Add($"{slot} '{shown}' is too small ({b.Bounds.Height:0}px)");
+                if (labels is not null && !b.IsEffectivelyEnabled) problems.Add($"{slot} '{labels}' is disabled");
+            }
+            Want("primary", _primaryBtn, primary, 40);
+            Want("secondary", _heroSecondBtn, second, 30);
+            Want("quiet", _heroQuietBtn, quiet, 30);
+            Want("quiet2", _heroQuiet2Btn, quiet2, 30);
+            report.Add(problems.Count == 0
+                ? $"{state}: ok [{primary} / {second ?? "-"} / {quiet ?? "-"} / {quiet2 ?? "-"}]"
+                : $"{state}: MISSING {string.Join(", ", problems)}");
+        }
+        // with a browser: Sign in is the way forward
+        SignInBrowser.SmokeAvailable = true;
+        ShowAccessBlocked(); Render(); await Expect("blocked", "Sign in", "Check again", "Allow access in Settings instead", "Run from Terminal instead");
+        ShowSignInNeeded(); Render(); await Expect("sign-in needed", "Sign in", "Check again");
+        ShowPastedSignInRejected(); Render(); await Expect("pasted-rejected", "Sign in again", quiet: "Paste sign-in instead");
+        await ShowStatusAsync(new Recovery.WebsiteStatus("smoke@example.invalid", new List<string>(), "", new List<string>()), manualSignIn: true);
+        Render(); await Expect("no chats", "Use another account", quiet: "Check again");
+        await ShowStatusAsync(new Recovery.WebsiteStatus("smoke@example.invalid", new List<string> { "a", "b" }, "", new List<string>()), manualSignIn: true);
+        Render(); await Expect("has chats", "Save all my chats|Save again anyway", quiet: "Use another account");   // wording depends on this machine's backups
+        // without one: the old layouts, unchanged
+        SignInBrowser.SmokeAvailable = false;
+        ShowAccessBlocked(); Render(); await Expect("blocked (no browser)", OperatingSystem.IsMacOS() ? "Open Privacy & Security" : "Open privacy settings", "Check again", "Paste sign-in instead", "Run from Terminal instead");
+        ShowSignInNeeded(); Render(); await Expect("sign-in needed (no browser)", "Try again", quiet: "Paste sign-in instead");
+        ShowPastedSignInRejected(); Render(); await Expect("pasted-rejected (no browser)", "Check again", quiet: "Paste sign-in again");
+        SignInBrowser.SmokeAvailable = null;
+        SetWelcome(); Render();
+        string welcomePrimary = _backupDir is not null ? "Check the website now" : "Recover my chats";
+        await Expect("welcome", welcomePrimary);
+
+        // The reader's repair strip: after "no saved sign-in this app may
+        // read" its button must BE Sign in, and that press must ask for a
+        // sign-in - not start an update, and not be a dead end. An empty
+        // folder, so the update itself has nothing to do and nothing is asked
+        // of the browser or the website.
+        var readerDir = Path.Combine(Path.GetTempPath(), "zai-smoke-reader-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(readerDir);
+        try
+        {
+            var reader = new ReaderView(readerDir);
+            foreach (bool installed in new[] { true, false })
+            {
+                SignInBrowser.SmokeAvailable = installed;
+                await reader.AttsNoSignInAsync();
+                int asked = 0, updatesBefore = reader.UpdatesStarted;
+                reader.SignInOverride = () => { asked++; return Task.FromResult(true); };
+                await reader.ClickAttsStripAsync();
+                string probe = reader.AttsStripProbe();
+                bool ok = installed
+                    ? probe == "Sign in|⚠ no saved sign-in this app may read - press Sign in once"
+                      && asked == 1 && reader.UpdatesStarted == updatesBefore + 1
+                    : probe.StartsWith("Update from website|⚠ no working sign-in", StringComparison.Ordinal)
+                      && asked == 0 && reader.UpdatesStarted == updatesBefore + 1;
+                if (installed)
+                {
+                    // cancelled or refused: the strip stays on Sign in and NO update starts
+                    reader.SignInOverride = () => Task.FromResult(false);
+                    await reader.ClickAttsStripAsync();
+                    ok &= reader.UpdatesStarted == updatesBefore + 1;
+                }
+                string name = "reader strip" + (installed ? "" : " (no browser)");
+                report.Add(ok ? $"{name}: ok [{probe.Split('|')[0]}]"
+                    : $"{name}: MISSING probe='{probe}' asked={asked} updates={reader.UpdatesStarted - updatesBefore}");
+            }
+        }
+        finally
+        {
+            SignInBrowser.SmokeAvailable = null;
+            try { Directory.Delete(readerDir, recursive: true); } catch { }
+        }
+        return (report.Any(r => r.Contains("MISSING")) ? "EXCEPTION hero buttons missing" : "OK") + " | "
+            + $"browser on this machine: {BrowserInstalled} | " + string.Join(" | ", report);
+    }
+
+    /// <summary>The real sign-in dialog against a real browser window: opened,
+    /// live status reached, closed as Cancel does - then the browser must be
+    /// gone and its temporary profile removed.</summary>
+    private async Task<string> RunSignInDialogSmokeAsync()
+    {
+        if (!BrowserInstalled) return "OK | no browser installed - skipped";
+        int before = Directory.GetDirectories(Path.GetTempPath(), "zai-signin-*").Length;
+        string shown = await SignInDialog.SmokeAsync(this);
+        bool removed = false;
+        for (int i = 0; i < 40 && !removed; i++)
+        {
+            await Task.Delay(500);
+            removed = Directory.GetDirectories(Path.GetTempPath(), "zai-signin-*").Length <= before;
+        }
+        bool live = shown.Contains("Waiting for you to sign in", StringComparison.Ordinal) && shown.Contains("token=none", StringComparison.Ordinal);
+        return (live && removed ? "OK" : "EXCEPTION sign-in dialog") + " | " + shown + " | profile removed: " + removed;
     }
 
     /// <summary>The hero's primary button exactly as laid out right now.</summary>
@@ -815,7 +930,7 @@ internal sealed class MainWindow : Window
         try
         {
             var status = await Task.Run(() => Recovery.UsePastedSignInAsync(pasted).GetAwaiter().GetResult());
-            await FinishCheckAsync(status);
+            await FinishCheckAsync(status, manualSignIn: true);
         }
         catch (Exception ex)
         {
@@ -823,6 +938,41 @@ internal sealed class MainWindow : Window
             Log("ERROR: " + ex.Message);
         }
         finally { _busy = false; }
+    }
+
+    /// <summary>The sign-in window: a browser window this app opens at
+    /// chat.z.ai, the user signs in there once, and the app reads the sign-in
+    /// itself (SignInBrowser). It needs no OS permission at all - which is why
+    /// it is the primary way forward when the browser's saved sign-in is
+    /// off-limits: that permission is tied to one exact build, this works on
+    /// every build. The sign-in is used for this session only.</summary>
+    private async Task SignInAsync()
+    {
+        if (_busy) return;
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var token = await SignInDialog.PickAsync(owner);
+        if (string.IsNullOrWhiteSpace(token) || _busy) return;
+        _busy = true;
+        SetHero("Checking the sign-in…", "", Ui.Muted, "Checking…", null);
+        try
+        {
+            var status = await Task.Run(() => Recovery.UsePastedSignInAsync(token).GetAwaiter().GetResult());
+            await FinishCheckAsync(status, manualSignIn: true);
+        }
+        catch (Exception ex)
+        {
+            SetHero("Couldn't check just now", Ui.PlainError(ex), Ui.Bad, "Try again", SignInAsync);
+            Log("ERROR: " + ex.Message);
+        }
+        finally { _busy = false; }
+    }
+
+    /// <summary>The long way round for anyone who would rather not sign in
+    /// again: the OS permission, explained step by step.</summary>
+    private async Task AllowAccessInsteadAsync()
+    {
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        await AllowAccessDialog.ShowAsync(owner, OpenPrivacySettingsAsync);
     }
 
     /// <summary>Terminal often holds a permission this app does not. Rather
@@ -836,10 +986,12 @@ internal sealed class MainWindow : Window
         await TerminalDialog.ShowAsync(owner);
     }
 
-    /// <summary>Shared tail of the check and pasted-sign-in paths: a null
-    /// status is explained by Recovery.Outcome - never collapsed into "sign
-    /// in first" again - and a real status becomes the verdict hero.</summary>
-    private async Task FinishCheckAsync(Recovery.WebsiteStatus? status)
+    /// <summary>Shared tail of every check path: a null status is explained by
+    /// Recovery.Outcome - never collapsed into "sign in first" again - and a
+    /// real status becomes the verdict hero. <paramref name="manualSignIn"/>:
+    /// the user chose this account by signing in with it (pasted, or in the
+    /// sign-in window), so no hints about other accounts or blocked browsers.</summary>
+    private async Task FinishCheckAsync(Recovery.WebsiteStatus? status, bool manualSignIn = false)
     {
         if (status is null)
         {
@@ -847,12 +999,11 @@ internal sealed class MainWindow : Window
             return;
         }
         RememberChecked();
-        await ShowStatusAsync(status);
+        await ShowStatusAsync(status, manualSignIn);
     }
 
     private void ShowWhyNoSignIn()
     {
-        var found = Recovery.LastFoundEmails;
         switch (Recovery.Outcome)
         {
             case Recovery.CheckOutcome.AccessBlocked:
@@ -879,22 +1030,49 @@ internal sealed class MainWindow : Window
             default:
                 // name what WAS found so "sign in first" doesn't read as
                 // "your browser was invisible"
-                SetHero("Sign in first",
-                    found.Count > 0
-                        ? $"Found saved sign-ins for {string.Join(", ", found.Take(3))}, but none still work. Log in to chat.z.ai in your browser, then retry."
-                        : "Log in to chat.z.ai in your browser, then retry.",
-                    Ui.Warn, "Try again", CheckAsync);
-                Log("No working sign-in. Log in to chat.z.ai in the browser, then press Try again.");
+                ShowSignInNeeded();
                 break;
         }
     }
 
+    /// <summary>No saved sign-in that works. With a browser installed, the
+    /// next step is one button: sign in once in a browser window this app
+    /// opens. Without one (or for anyone who prefers it): log in in the
+    /// browser, or paste the sign-in by hand.</summary>
+    private void ShowSignInNeeded()
+    {
+        var found = Recovery.LastFoundEmails;
+        bool expired = found.Count > 0;
+        if (CanSignIn)
+        {
+            SetHero(expired ? "Sign in again" : "Sign in first",
+                expired
+                    ? $"The saved sign-in for {string.Join(", ", found.Take(3))} no longer works. Sign in once in a browser window this app opens - with the account whose chats you want."
+                    : "Sign in once in a browser window this app opens - with the account whose chats you want.",
+                Ui.Warn, "Sign in", SignInAsync, secondary: ("Check again", CheckAsync));
+        }
+        else
+        {
+            SetHero("Sign in first",
+                expired
+                    ? $"Found saved sign-ins for {string.Join(", ", found.Take(3))}, but none still work. Log in to chat.z.ai in your browser, then retry."
+                    : "Log in to chat.z.ai in your browser, then retry.",
+                Ui.Warn, "Try again", CheckAsync, quiet: ("Paste sign-in instead", PasteSignInAsync));
+        }
+        Log("No working sign-in. Sign in to chat.z.ai (the Sign in button opens a window for it), then check again.");
+    }
+
     private void ShowPastedSignInRejected()
     {
+        // also where a sign-in from the sign-in window ends up if chat.z.ai
+        // refuses it - "Sign in again" is the right next step either way
         SetHero("That sign-in wasn't accepted",
-            "It may be incomplete or out of date. Sign in to chat.z.ai in your browser first, then copy it again.",
-            Ui.Warn, "Check again", CheckAsync, quiet: ("Paste sign-in again", PasteSignInAsync));
-        Log("The pasted sign-in was rejected by chat.z.ai.");
+            CanSignIn
+                ? "chat.z.ai did not accept it. Sign in again in a browser window this app opens."
+                : "chat.z.ai did not accept it. It may be incomplete or out of date. Sign in to chat.z.ai in your browser first, then copy it again.",
+            Ui.Warn, CanSignIn ? "Sign in again" : "Check again", CanSignIn ? SignInAsync : CheckAsync,
+            quiet: (CanSignIn ? "Paste sign-in instead" : "Paste sign-in again", PasteSignInAsync));
+        Log("The sign-in was rejected by chat.z.ai.");
     }
 
     /// <summary>The honest version of what used to read "sign in first": the
@@ -904,7 +1082,12 @@ internal sealed class MainWindow : Window
     /// wording: "tried to access your data from other apps and was blocked.
     /// You can manage this at any time in Files & Folders settings."
     /// (2026-12-13 incident: a terminal-run test is exempt, a Finder-launched
-    /// app is not, so the block only ever showed up for the user.)</summary>
+    /// app is not, so the block only ever showed up for the user.)
+    /// Since the sign-in window exists it is the primary way forward: that
+    /// permission is tied to one exact build of this (ad-hoc signed) app and
+    /// has to be granted again after every update, while signing in once in a
+    /// window the app opens works on every build. The Settings route stays,
+    /// as the quiet alternative.</summary>
     private void ShowAccessBlocked()
     {
         bool mac = OperatingSystem.IsMacOS();
@@ -913,26 +1096,43 @@ internal sealed class MainWindow : Window
         string title = Recovery.BlockedBrowsers.Count == 1
             ? $"{who} is keeping {browsers}'s sign-in private"
             : $"{who} is keeping your browsers' sign-ins private";
+        string log = $"The OS would not let the app read {browsers}'s saved sign-in (access blocked). On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch.";
+        var found = Recovery.LastFoundEmails;
+        string also = found.Count > 0
+            ? $"\n\nAlso saved on this computer: {string.Join(", ", found.Take(3))} (no longer working)."
+            : "";
+        if (CanSignIn)
+        {
+            SetHero(title,
+                "Nothing is wrong with your chats. "
+                + (mac ? "macOS keeps browser data private from new apps, so this app cannot read the sign-in your browser already has."
+                       : "The system would not let the app open your browser's data folder.")
+                + " The simplest way forward: sign in once in a browser window this app opens - nothing to change in Settings."
+                + also,
+                Ui.Warn, "Sign in", SignInAsync,
+                secondary: ("Check again", CheckAsync),
+                quiet: ("Allow access in Settings instead", AllowAccessInsteadAsync),
+                quiet2: ("Run from Terminal instead", RunFromTerminalAsync));
+            Log(log + " Offered the sign-in window (needs no OS permission).");
+            return;
+        }
         string how = mac
             ? "1. Move ZaiChatRecovery into the Applications folder (if it is still in Downloads).\n"
               + "2. Press \"Open Privacy & Security\". Under Files & Folders, switch on ZaiChatRecovery. Not listed there? Add it under Full Disk Access instead.\n"
               + "3. Quit and reopen this app, then press Check again."
             : "1. Press \"Open privacy settings\" and let ZaiChatRecovery read files from other apps.\n"
               + "2. Press Check again.";
-        var found = Recovery.LastFoundEmails;
-        if (found.Count > 0)
-            how += $"\n\nAlso found on this computer: {string.Join(", ", found.Take(3))} (no longer working).";
         SetHero(title,
             "Nothing is wrong with your sign-in. "
             + (mac ? "macOS keeps browser data private from new apps - it is doing its job. Allow it once:"
                    : "The system would not let the app open your browser's data folder. Allow it once:")
-            + "\n\n" + how,
+            + "\n\n" + how + also,
             Ui.Warn,
             mac ? "Open Privacy & Security" : "Open privacy settings", OpenPrivacySettingsAsync,
             secondary: ("Check again", CheckAsync),
             quiet: ("Paste sign-in instead", PasteSignInAsync),
             quiet2: ("Run from Terminal instead", RunFromTerminalAsync));
-        Log($"The OS would not let the app read {browsers}'s saved sign-in (access blocked). On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch.");
+        Log(log);
     }
 
     /// <summary>Opens the OS privacy pane that holds the "data from other
@@ -952,57 +1152,82 @@ internal sealed class MainWindow : Window
         return Task.CompletedTask;
     }
 
-    private async Task ShowStatusAsync(Recovery.WebsiteStatus status)
+    /// <summary>The verdict hero for a working sign-in. Every variant offers
+    /// "Use another account" (the sign-in window) when a browser is installed:
+    /// on a machine with several accounts, the wrong-account case used to end
+    /// in a sentence - "log in with that account, then check again" - with
+    /// nothing to press. <paramref name="manualSignIn"/>: the user chose this
+    /// account deliberately, so the other-account and blocked-browser hints
+    /// stay out of the way.</summary>
+    private async Task ShowStatusAsync(Recovery.WebsiteStatus status, bool manualSignIn = false)
     {
         // machines hold several browser accounts; the newest VALID one was
         // used. If another account is saved here too, say so - the user's
         // chats may live under it (names the wrong-account case instantly)
-        string otherHint = status.OtherEmails.Count > 0
-            ? $"\n\nAlso saved on this computer: {string.Join(", ", status.OtherEmails.Take(3))}. If your chats live there, log in with that account on chat.z.ai, then check again."
+        string otherHint = !manualSignIn && status.OtherEmails.Count > 0
+            ? $"\n\nAlso saved on this computer: {string.Join(", ", status.OtherEmails.Take(3))}."
             : "";
         // and a browser that is still off-limits, even though this sign-in worked
-        string blockedHint = BlockedHint();
+        string blockedHint = manualSignIn ? "" : BlockedHint();
 
+        string title, body, primaryText;
+        Color color;
+        Func<Task> primary;
+        bool primaryIsSignIn = false;
+        string? quietText = null;
         if (status.ChatIds.Count == 0)
         {
-            SetHero("This account has no chats",
-                $"Signed in as {status.Email}. Your chats may be under a different login." + otherHint + blockedHint,
-                Ui.Warn, "Try again", CheckAsync);
+            title = "This account has no chats";
+            body = $"Signed in as {status.Email}. Your chats may be under a different login.";
+            color = Ui.Warn;
             Log($"Signed in as {status.Email} (no chats visible).");
-            return;
-        }
-
-        var latest = Snapshots.Latest() ?? _backupDir;
-        HashSet<string>? backedUp = null;
-        if (latest is not null && Directory.Exists(latest))
-            backedUp = await Task.Run(() => BackupReader.ScanBackupFolder(latest)
-                .Select(s => s.Id).ToHashSet());
-
-        if (backedUp is null)
-        {
-            SetHero($"Your {status.ChatIds.Count} chats are safe",
-                $"On chat.z.ai as {status.Email}. Save a copy here." + otherHint + blockedHint,
-                Ui.Good, "Save all my chats", SaveAsync);
-            Log($"Signed in as {status.Email} ({status.ChatIds.Count} chats visible, no backup on this computer yet).");
-            return;
-        }
-
-        string backupName = Path.GetFileName(latest!);   // non-null: backedUp branch returned otherwise
-        int missing = status.ChatIds.Count(id => !backedUp.Contains(id));
-        if (missing == 0)
-        {
-            SetHero("Backup is up to date",
-                $"{status.ChatIds.Count} chats · backup \"{backupName}\"." + otherHint + blockedHint,
-                Ui.Good, "Save again anyway", SaveAsync);
-            Log($"Backup \"{backupName}\" is up to date ({status.ChatIds.Count} chats on the website).");
+            if (CanSignIn)
+            {
+                // checking again would only find the same account again
+                primaryText = "Use another account"; primary = SignInAsync; primaryIsSignIn = true;
+                quietText = "Check again";
+            }
+            else { primaryText = "Try again"; primary = CheckAsync; }
         }
         else
         {
-            SetHero($"{missing} chat{(missing == 1 ? "" : "s")} not saved yet",
-                $"On the website as {status.Email}." + otherHint + blockedHint,
-                Ui.Good, "Save all my chats", SaveAsync);
-            Log($"{missing} of {status.ChatIds.Count} chats on the website are missing from backup \"{backupName}\".");
+            var latest = Snapshots.Latest() ?? _backupDir;
+            HashSet<string>? backedUp = null;
+            if (latest is not null && Directory.Exists(latest))
+                backedUp = await Task.Run(() => BackupReader.ScanBackupFolder(latest)
+                    .Select(s => s.Id).ToHashSet());
+
+            if (backedUp is null)
+            {
+                title = $"Your {status.ChatIds.Count} chats are safe";
+                body = $"On chat.z.ai as {status.Email}. Save a copy here.";
+                color = Ui.Good; primaryText = "Save all my chats"; primary = SaveAsync;
+                Log($"Signed in as {status.Email} ({status.ChatIds.Count} chats visible, no backup on this computer yet).");
+            }
+            else
+            {
+                string backupName = Path.GetFileName(latest!);   // non-null: backedUp branch returned otherwise
+                int missing = status.ChatIds.Count(id => !backedUp.Contains(id));
+                if (missing == 0)
+                {
+                    title = "Backup is up to date";
+                    body = $"{status.ChatIds.Count} chats · backup \"{backupName}\".";
+                    color = Ui.Good; primaryText = "Save again anyway"; primary = SaveAsync;
+                    Log($"Backup \"{backupName}\" is up to date ({status.ChatIds.Count} chats on the website).");
+                }
+                else
+                {
+                    title = $"{missing} chat{(missing == 1 ? "" : "s")} not saved yet";
+                    body = $"On the website as {status.Email}.";
+                    color = Ui.Good; primaryText = "Save all my chats"; primary = SaveAsync;
+                    Log($"{missing} of {status.ChatIds.Count} chats on the website are missing from backup \"{backupName}\".");
+                }
+            }
         }
+        if (!primaryIsSignIn && CanSignIn) quietText = "Use another account";
+        Func<Task> quietAction = quietText == "Use another account" ? SignInAsync : CheckAsync;
+        SetHero(title, body + otherHint + blockedHint, color, primaryText, primary,
+            quiet: quietText is null ? null : (quietText, quietAction));
     }
 
     /// <summary>One quiet line when a browser is still off-limits although the
@@ -1247,6 +1472,29 @@ internal static class SelfTest
         string dir = Path.GetTempPath();
         File.WriteAllText(Path.Combine(dir, "zai-selftest.txt"), sb.ToString());
         try { Console.Out.Write(sb.ToString()); } catch { /* WinExe may have no console */ }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sign-in window self-test - the real machinery against a real browser
+// ---------------------------------------------------------------------------
+
+internal static class SignInSelfTest
+{
+    /// <summary>Headless (or `--visible`): start a temporary browser instance
+    /// on chat.z.ai, read the real page, refuse its guest session, stand in
+    /// for the user's login, and prove the app notices - then prove the
+    /// browser is closed and its temporary profile removed. Nothing here is
+    /// sent to chat.z.ai and nothing of the user's everyday browser is
+    /// touched. Report lands in %TEMP%/zai-signin-selftest.txt.</summary>
+    public static int Run(bool visible)
+    {
+        string report;
+        try { report = SignInBrowser.SelfTestAsync(visible).GetAwaiter().GetResult(); }
+        catch (Exception ex) { report = "result: EXCEPTION " + ex.Message; }
+        try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "zai-signin-selftest.txt"), report); } catch { }
+        try { Console.Out.Write(report); } catch { /* WinExe may have no console */ }
+        return report.Contains("result: OK") ? 0 : report.Contains("NO BROWSER") ? 2 : 4;
     }
 }
 

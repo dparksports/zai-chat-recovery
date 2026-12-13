@@ -59,21 +59,19 @@ The Mac blocks apps it doesn't recognize, including this one — that's Gatekeep
 
 **If "Open Anyway" doesn't appear:** make sure you did Step 1 first (the button only shows up after the Mac has blocked the app once), then close and reopen System Settings.
 
-### One more thing on newer macOS: allow access to your browser's sign-in
+### One more thing on newer macOS: the browser's saved sign-in is private
 
-Recent macOS keeps each app's data private from other apps. The app needs your OK **once** to read the sign-in your browser already saved for chat.z.ai (it reads nothing else there and changes nothing):
+Recent macOS keeps each app's data private from other apps, so the app may not be allowed to read the sign-in your browser already saved for chat.z.ai. If it says *"This Mac is keeping Brave's sign-in private"*:
 
-1. Keep **ZaiChatRecovery in the Applications folder** (not in Downloads).
-2. If the app says *"This Mac is keeping Brave's sign-in private"*, press **Open Privacy & Security**.
-3. Under **Files & Folders**, switch on **ZaiChatRecovery**. Not listed there? Add it under **Full Disk Access** instead.
-4. Quit and reopen the app, then press **Check again**.
+**Easiest — press Sign in.** A browser window opens at chat.z.ai. Sign in there once, with the account whose chats you want. The app notices by itself, closes the window, and carries on. Nothing to change in Settings, and it works the same after every update.
 
-Rather not change settings? Two ways:
+Other ways:
 
+- **Allow access in Settings instead** — a one-time OK for this app to read the sign-in your browser already saved (it reads nothing else there and changes nothing). Keep **ZaiChatRecovery in the Applications folder**, press the button, and under **Files & Folders** switch on **ZaiChatRecovery** (not listed? add it under **Full Disk Access**). Quit and reopen the app, then press **Check again**.
 - **Paste sign-in instead** — the app walks you through copying the sign-in out of your browser yourself. It is used for that session only, never saved, and sent to chat.z.ai only.
 - **Run from Terminal instead** — the app gives you one line to paste into Terminal. It runs the same recovery with Terminal's permission and saves to Documents/Z.ai Backups. Reopen the app to read them under "My chats".
 
-**After updating the app, allow access again.** macOS identifies each build of this app by its exact contents, so it treats a new version as a new app — the switch you turned on applies only to the version you turned it on for. The two routes above don't depend on that.
+**After updating the app, allow access again.** macOS identifies each build of this app by its exact contents, so it treats a new version as a new app — the switch you turned on applies only to the version you turned it on for. That is why **Sign in** is the easiest: it needs no switch at all. The other two routes don't depend on it either.
 
 ## If you're worried right now
 
@@ -99,7 +97,7 @@ Open the **"My chats"** tab and every conversation is there in a clean list. Sea
 
 ## Photos & files
 
-Photos and files inside your chats are saved with your backups — but their links on the z.ai website **expire**, so files in a backup can go missing over time. In **"My chats"**, any chat with missing files carries a small **"⚠ N missing"** badge, and a quiet strip at the top of the tab names the problem with one button — **"Update from website"** — that re-downloads everything missing into your newest backup (older ones stay untouched) and re-checks its integrity list afterwards so "Backups" stays green.
+Photos and files inside your chats are saved with your backups — but their links on the z.ai website **expire**, so files in a backup can go missing over time. In **"My chats"**, any chat with missing files carries a small **"⚠ N missing"** badge, and a quiet strip at the top of the tab names the problem with one button — **"Update from website"** — that re-downloads everything missing into your newest backup (older ones stay untouched) and re-checks its integrity list afterwards so "Backups" stays green. If the app can't read a saved sign-in, that same button becomes **Sign in** instead — press it, sign in once in the window that opens, and the update carries on.
 
 ## Starting fresh without losing the thread (handoff briefs)
 
@@ -139,9 +137,11 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 
 | What you see | What to do |
 |---|---|
-| "Sign in first" | Open chat.z.ai in your browser, log in (not as guest), come back and press **Try again**. If the app names accounts it found, none of them still work — log in fresh. |
-| "This account has no chats" / wrong account | Check the email at the top of the chat.z.ai website — Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in. If another account is named in the message, log in with that one on the website, then press Try again. |
-| "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Open Privacy & Security** → **Files & Folders** → switch on ZaiChatRecovery (or add it under Full Disk Access), quit and reopen the app. Or press **Paste sign-in instead**. |
+| "Sign in first" / "Sign in again" | Press **Sign in**. A browser window opens at chat.z.ai — sign in there once and the app notices by itself. If the app names accounts it found, none of them still work. |
+| A browser window opened when I pressed Sign in | That is the sign-in window. Sign in to chat.z.ai there with the account whose chats you want; the app reads the sign-in itself and closes the window. It runs on a temporary browser profile that is deleted afterwards — your own browser is not touched. |
+| "The browser window was closed before you signed in" | The sign-in window was closed (or 15 minutes passed). Press **Sign in** again and keep that window open until the app says it is signed in. |
+| "This account has no chats" / wrong account | Press **Use another account** and sign in with the other one. Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in — check the email it shows. |
+| "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Sign in** (a browser window opens; sign in once, no settings to change). Or press **Allow access in Settings instead**: Privacy & Security → Files & Folders → switch on ZaiChatRecovery, quit and reopen the app. |
 | "Run from Terminal instead" | The app shows one line. Press **Copy the line**, then **Open Terminal**, paste it, press Return. Allow Terminal if macOS asks. Reopen the app to read the chats under "My chats". |
 | "limiting check-ins" | You pressed a few times in a row — the website rate-limits. The app stops early, backs off, and tells you; wait a minute, then press Try again. While it checks, the line under the button shows what it's doing. |
 | "Couldn't check just now" (generic) | Look at Settings → Technical details: the `ERROR:` line names the real cause. If it mentions macOS permissions, grant the app Full Disk Access and retry. The app scans **all** browsers regardless of which is the system default. |
@@ -152,6 +152,8 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 ## Your privacy, in one sentence
 
 Everything happens on your computer; the app only ever talks to chat.z.ai when you press a button, only ever reads (except the one restore button you explicitly approve), and your sign-in never leaves your machine.
+
+The **Sign in** window is a real browser window. Your password goes into chat.z.ai's own page there, never into this app; the app only reads the sign-in that page then holds, keeps it in memory for the session, and deletes the temporary browser profile it opened.
 
 ## For developers and tinkerers
 
@@ -164,7 +166,14 @@ python recover_zai_chats.py --brief newest   # distill the newest chat into a
                                              # handoff brief (token-light new start)
 ```
 
-How it all actually works — the session-token discovery, the API, the backup formats, the restore endpoint, the reopen page's popup-gesture rules, and every engineering gotcha we hit — is documented in **[TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)**.
+How it all actually works — the session-token discovery, the API, the backup formats, the restore endpoint, the reopen page's popup-gesture rules, the sign-in window, and every engineering gotcha we hit — is documented in **[TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)**.
+
+The desktop app can check itself (nothing is saved by any of these): `--selftest`, `--brief-selftest`, `--ui-smoke`, or `--signin-selftest`, which opens a temporary *headless* browser and runs the sign-in machinery end to end (add `--visible` to watch the window). Launch it the way you normally launch the app, so the test sees what you see:
+
+```
+open -n -W -a ZaiChatRecovery --args --signin-selftest   # report: $TMPDIR/zai-signin-selftest.txt
+/Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery --signin-selftest   # same, printed in Terminal
+```
 
 ## License
 

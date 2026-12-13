@@ -637,11 +637,12 @@ internal static class Recovery
         return null;
     }
 
-    /// <summary>The no-permission path. The user copies the sign-in out of
-    /// their browser by hand (chat.z.ai -> developer console ->
-    /// <c>copy(localStorage.token)</c>) and pastes it here. It lives in
-    /// memory for this session only - never written to disk - and goes to
-    /// chat.z.ai alone (auth is host-scoped), exactly like a discovered one.</summary>
+    /// <summary>Use a sign-in the app did not find in browser storage: pasted
+    /// by hand (chat.z.ai -> developer console ->
+    /// <c>copy(localStorage.token)</c>), or read from the sign-in window
+    /// (SignInBrowser). It lives in memory for this session only - never
+    /// written to disk - and goes to chat.z.ai alone (auth is host-scoped),
+    /// exactly like a discovered one.</summary>
     public static async Task<WebsiteStatus?> UsePastedSignInAsync(string pasted, Action<string>? log = null)
     {
         Outcome = CheckOutcome.PastedSignInRejected;
@@ -654,7 +655,7 @@ internal static class Recovery
             else if (!LastAuthError.StartsWith("HttpRequestException: HTTP ", StringComparison.Ordinal)) Outcome = CheckOutcome.Unreachable;
             return null;
         }
-        log?.Invoke($"Using the pasted sign-in as {AccountEmail}.");
+        log?.Invoke($"Using that sign-in as {AccountEmail}.");
         Outcome = CheckOutcome.Ok;
         return await WebsiteStatusForCurrentSignInAsync();
     }

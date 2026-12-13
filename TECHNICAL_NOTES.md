@@ -255,7 +255,13 @@ Recover tab's check button, headless — outcome in `%TEMP%/zai-check.txt`;
 launch the .app with it to see what the *window* sees), `--save` (the Save
 button, headless — the line the blocked screen's **Run from Terminal
 instead** hands out; `--save --dry-run` checks and names the destination
-without writing; result also in `%TEMP%/zai-save.txt`), `--open-reader
+without writing; result also in `%TEMP%/zai-save.txt`), `--signin-selftest`
+(the sign-in window's machinery end to end against a temporary *headless*
+browser; `--visible` opens a real window for six seconds; report in
+`%TEMP%/zai-signin-selftest.txt` — see §15), `--ui-smoke` (renders every
+tab, then checks every hero button by label — `%TEMP%/zai-uismoke.txt`),
+`--signin-dialog-smoke` (the real sign-in dialog against a real browser
+window, closed as Cancel does), `--open-reader
 <folder>`, `--fetch-attachments <chat.json>`, `--restore <chat.json>`,
 `--reopen-page <folder>` (build the reopen page for any backup folder,
 headless — path is left in `%TEMP%/zai-reopenpage.txt`).
@@ -448,3 +454,162 @@ system's back. Run by the user, the read happens under Terminal's own
 permission, which survives app updates. `--save` is the headless twin of
 the Save button; `--save --dry-run` is safe to test with, since a real
 save writes an account's chats to disk.
+
+The **Sign in** window (§15) sidesteps it with one button and needs no
+permission at all, which is why it is now the primary route.
+
+## 15. The sign-in window (2026-12-13)
+
+**The problem.** Since v2026.12.18 the Recover screen no longer lies about
+why it found nothing: it says *"This Mac is keeping Brave's sign-in private"*.
+But what it offered next was not a way forward. The user granted Full Disk
+Access — and the next build was blocked again, because of the ad-hoc signing
+in §14: to the permission system every build is a new app. Paste-sign-in
+needs the developer console; Run-from-Terminal needs Terminal. None of the
+three is "press one button".
+
+**What was asked.** "How would you support users by automatically copying
+`localStorage.token` from the browser console?"
+
+**Why not literally that.** An app cannot type into the user's own browser
+window, and should not try:
+
+- *Scripting the user's browser* (AppleScript, synthesized keystrokes) needs
+  an Accessibility or Automation grant — the same class of permission that is
+  already failing — and it takes the keyboard while the user may be typing a
+  password.
+- *Remote-debugging the user's own instance* is what infostealers do, and
+  Chromium has closed it: Chrome 136 and later ignore
+  `--remote-debugging-port` when started on the default profile. On macOS
+  the profile folder is TCC-protected on top of that.
+- *Reading the profile from disk* is the path that is blocked in the first
+  place.
+
+**What it does instead** (`SignInBrowser.cs`, `SignInDialog.cs`,
+`AllowAccessDialog.cs`): open a second, *temporary* browser instance that
+belongs to this app alone, let the user sign in there, and read the sign-in
+from that instance.
+
+1. `FindBrowser()` — Brave, Chrome, Edge or Chromium (macOS: `/Applications`
+   and `~/Applications`; Windows: the three `Program Files` / `LOCALAPPDATA`
+   locations; Linux: `PATH`). The one whose data folder exists is preferred —
+   an existence check, nothing is read.
+2. Launch with `--remote-debugging-port=<free loopback port>
+   --user-data-dir=<temp>/zai-signin-<guid> --no-first-run
+   --no-default-browser-check --window-size=1100,820 https://chat.z.ai/`.
+   On macOS through LaunchServices (`open -n -a <bundle> --args …`), so the
+   window comes to the front as its own app and `-n` guarantees a new
+   instance, never the user's. `--enable-automation` is deliberately **not**
+   passed.
+3. Poll `GET /json/version` until the channel is up (30 s), then
+   `GET /json/list` once a second. For every target of type `page` whose URL
+   is on `https://chat.z.ai`, open its `webSocketDebuggerUrl` with
+   `ClientWebSocket` — which sends no `Origin` header, the only kind of
+   client the browser accepts — and `Runtime.evaluate` the single expression
+   `localStorage.token || ''`.
+4. The first read throws `SecurityError: Failed to read the 'localStorage'
+   property` while the document is still initializing, then comes `''`, then
+   the site's own **guest** session. That guest must not be accepted: a
+   guest's chat list is empty, which would read as total loss. `Classify()`
+   decodes the JWT payload locally — `None` (not JWT-shaped), `Guest`
+   (`guest-…`), `Account` — and only `Account` ends the wait.
+5. `finally`: `Browser.close` on the browser-level socket, wait for the
+   channel to go away, then delete the temporary profile (with retries, for
+   files still being released). Nothing is ever killed that this app did not
+   start.
+
+**Boundaries, on purpose.**
+
+- Only pages on `https://chat.z.ai` are evaluated: exact host — not a
+  look-alike, not a page that merely mentions it, and not the login provider
+  (the user spends a while on `accounts.google.com` mid sign-in; that page is
+  never touched). `IsChatZaiPage` has a table test.
+- Exactly one expression is ever evaluated.
+- Nothing from the user's everyday browser profile is read: that instance has
+  no channel, and the temporary one starts out empty.
+- The password goes into chat.z.ai's own page in a real browser, never into
+  the app. The sign-in lives in memory for the session (`Recovery.Token`),
+  goes to chat.z.ai alone (host-scoped auth, §2), and the temporary profile —
+  which would otherwise leave a second copy of the session on disk — is
+  deleted.
+
+**Gotchas met while building it.**
+
+- *Closing the window does not quit the browser.* On macOS a Chromium browser
+  keeps running with no windows, so "the channel disappeared" never fires. A
+  closed sign-in window shows up as **zero page targets** instead; both are
+  reported as "The browser window was closed before you signed in."
+- *Reply shape.* `Runtime.evaluate` answers
+  `{"result":{"result":{"type":"string","value":"…"}}}` — a "remote object".
+  The first version took `result.result` for the string itself, so every read
+  came back "unreadable". The self-test caught it on its very first run (25
+  of 25 reads); the raw reply made the shape obvious in one look.
+- *Tabs.* `Page.bringToFront` is sent once, in case a first-run welcome tab
+  opened over the sign-in page (not seen with Brave 159, but cheap). If
+  chat.z.ai was never shown at all within 12 s, it is opened with
+  `PUT /json/new?https://chat.z.ai/` — only then: a chat.z.ai page that *was*
+  there and is now somewhere else is the user mid sign-in, and is left alone.
+
+**Where it appears.**
+
+| Screen | Before | Now, when a Chromium browser is installed |
+|---|---|---|
+| Browser data blocked | Open Privacy & Security · Check again · Paste sign-in instead · Run from Terminal instead | **Sign in** · Check again · Allow access in Settings instead · Run from Terminal instead |
+| No working sign-in | Try again | **Sign in** · Check again |
+| Sign-in rejected | Check again · Paste sign-in again | **Sign in again** · Paste sign-in instead |
+| "This account has no chats" | Try again | **Use another account** · Check again |
+| Any other verdict | — | unchanged, plus a quiet **Use another account** |
+| Reader, **Update from website**, no readable sign-in | a sentence: "log in to chat.z.ai in your browser, then try again" | the button itself becomes **Sign in**; it goes back to Update once a sign-in worked |
+
+Without a browser the old layouts are unchanged (Safari and Firefox have no
+such channel; paste and Terminal remain). A sign-in the user made on purpose
+(`manualSignIn`) hides the "also saved on this computer…" and blocked-browser
+hints: that account was chosen, not found.
+
+**Tests.**
+
+- `--signin-selftest` — the offline boundary table first, then the real
+  thing: find the browser, start a temporary headless instance, read the real
+  chat.z.ai page, refuse its guest session, stand in for the login by writing
+  a synthetic sign-in for `selftest@example.invalid` **into that page** (never
+  sent to chat.z.ai), and require that the change is detected — then that the
+  channel is closed and the profile is gone. `--signin-selftest --visible`
+  opens a real window for six seconds and only proves it opens and closes by
+  itself.
+- `--signin-dialog-smoke` — the real dialog against a real browser window,
+  closed programmatically exactly as Cancel does: needs the live status line,
+  no token, and a removed profile. It is the only test of cancel-on-close.
+- `--ui-smoke` compares every hero button **by label**, in nine states, twice
+  (with and without a pretend browser), because presence alone does not catch
+  a mis-wired action, and then exercises the reader's repair strip both ways:
+  the button must read Sign in, that press must ask for a sign-in, and a
+  cancelled or refused one must not start an update. Mutation-checked on the
+  real code before release: a dropped `heroStack.Children.Add(_primaryBtn)`
+  → "not on screen" in every state; a wrong label → "shows 'Sign In',
+  expected 'Sign in'"; a wrong quiet link → caught; a strip click that no
+  longer asks → `asked=0 updates=2`. (A detached control still reports
+  `IsEffectivelyVisible == true`; its zero height is what gives it away.)
+
+**Verified** on macOS 27.2.1 / Brave 159 / Chrome 158 / Apple Silicon, in a
+signed bundle launched through LaunchServices: headless and visible
+self-tests, the dialog smoke, the UI smoke, `--check`, `--save --dry-run`.
+
+**The first hop of the login, probed without logging in** (throwaway headless
+profiles, no credentials): chat.z.ai → *Log in* → a dialog offering
+*Continue with Google / Email / Github*; *Continue with Google* redirects the
+**same tab** to `accounts.google.com` with
+`redirect_uri=https://chat.z.ai/oauth/google/callback`. Identical in Brave
+159 and Chrome 158, so (a) Brave Shields do not block the sign-in on a fresh
+profile, and (b) the user comes back to the exact host this app reads —
+which is why the host list stayed at `chat.z.ai` alone. The same-tab
+redirect is also why a chat.z.ai page that "went elsewhere" has to be read
+as *user mid sign-in*, not as a closed window.
+
+**Not verified.** The real Google sign-in — everything after the browser
+reaches `accounts.google.com` (it needs a human and an account). The Windows
+and Linux launch paths (a direct `Process.Start`; by inspection only). And
+how endpoint-protection products on Windows judge "an unsigned app starts a
+browser with a debugging port" — the same *shape* as infostealer behavior,
+though here on an empty temporary profile with nothing to steal. If that
+ever shows up as a false positive, the paste and Terminal routes are
+unaffected.
