@@ -84,7 +84,17 @@ authentication. Attachment endpoints are same-origin (Open-WebUI-derived),
 so real downloads are unaffected.
 The CDN (Alibaba ESA fronting an Open-WebUI-derived backend) also rate-limits
 aggressive polling — pace requests and treat "no content" responses as
-transient.
+transient. **429 handling (2026-12-15):** `ApiSendAsync` honors `Retry-After`
+(or 8s/16s backoff) and retries twice before failing, and candidate
+validations pace 1.2s apart — repeated button presses were tripping the
+limiter and surfacing as a generic "couldn't reach chat.z.ai" instead of
+"the site is limiting rapid check-ins". `PlainError` maps 429 to that plain
+sentence and `UnauthorizedAccessException` (macOS TCC denying a
+Finder-launched app's read of browser profiles — shell contexts inherit the
+terminal's grants, which is why the same scan succeeds from a terminal) to
+the Full Disk Access instruction. Profile/leveldb enumeration is also
+guarded per directory: one unreadable browser folder is skipped quietly,
+never sinks the scan.
 
 ## 3. Data model
 

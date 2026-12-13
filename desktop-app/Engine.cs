@@ -60,7 +60,10 @@ internal static class BrowserMatrix
             if (!Directory.Exists(root)) continue;
             var profileParent = userDataLayer ? Path.Combine(root, "User Data") : root;
             if (!Directory.Exists(profileParent)) continue;
-            foreach (var prof in Directory.GetDirectories(profileParent))
+            string[] profiles;
+            try { profiles = Directory.GetDirectories(profileParent); }
+            catch (Exception) { continue; }   // unreadable browser root: skip it
+            foreach (var prof in profiles)
             {
                 var nm = Path.GetFileName(prof);
                 if (userDataLayer && nm is "Crashpad" or "ShaderCache" or "GrShaderCache"
@@ -393,7 +396,13 @@ internal static class Recovery
         var found = new List<TokenCandidate>();
         foreach (var (leveldb, label) in BrowserMatrix.ChromiumLeveldbs())
         {
-            foreach (var f in Directory.GetFiles(leveldb))
+            // a profile the OS refuses to enumerate (macOS TCC denial, files
+            // mid-rewrite) must be skipped quietly, not abort the whole scan
+            // into a generic "couldn't check" error
+            string[] files;
+            try { files = Directory.GetFiles(leveldb); }
+            catch (Exception) { continue; }
+            foreach (var f in files)
             {
                 var name = Path.GetFileName(f);
                 bool isLdb = name.EndsWith(".ldb", StringComparison.OrdinalIgnoreCase);
@@ -437,34 +446,47 @@ internal static class Recovery
         Uri url = new(Api + path);
         Uri? previous = null;
         bool authed = IsZaiHost(url);
-        for (int hop = 0; hop < 6; hop++)
+        // The CDN rate-limits rapid check-ins (a button press fires several
+        // calls; repeated presses compound). Honor 429 with a real backoff -
+        // each button press may hit it, and "wait and retry" beats failing.
+        for (int attempt = 1; attempt <= 3; attempt++)
         {
-            using var req = new HttpRequestMessage(method, url);
-            if (MaySendAuth(url, previous, authed))
-                req.Headers.Authorization = new("Bearer", token);
-            req.Headers.TryAddWithoutValidation("User-Agent", Ua);
-            req.Headers.Accept.ParseAdd("application/json");
-            if (jsonBody is not null)
-                req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
-            using var resp = await Http.SendAsync(req);
-            if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308)
+            for (int hop = 0; hop < 6; hop++)
             {
-                var loc = resp.Headers.Location;
-                if (loc is null)
-                    throw new HttpRequestException($"redirect without Location ({(int)resp.StatusCode})");
-                var next = loc.IsAbsoluteUri ? loc : new Uri(new Uri(Api), loc);
-                if (next.Scheme == "http")
-                    next = new UriBuilder(next) { Scheme = "https", Port = 443 }.Uri;
-                previous = url;
-                authed = MaySendAuth(next, url, authed);
-                url = next;
-                continue;
+                using var req = new HttpRequestMessage(method, url);
+                if (MaySendAuth(url, previous, authed))
+                    req.Headers.Authorization = new("Bearer", token);
+                req.Headers.TryAddWithoutValidation("User-Agent", Ua);
+                req.Headers.Accept.ParseAdd("application/json");
+                if (jsonBody is not null)
+                    req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+                using var resp = await Http.SendAsync(req);
+                if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308)
+                {
+                    var loc = resp.Headers.Location;
+                    if (loc is null)
+                        throw new HttpRequestException($"redirect without Location ({(int)resp.StatusCode})");
+                    var next = loc.IsAbsoluteUri ? loc : new Uri(new Uri(Api), loc);
+                    if (next.Scheme == "http")
+                        next = new UriBuilder(next) { Scheme = "https", Port = 443 }.Uri;
+                    previous = url;
+                    authed = MaySendAuth(next, url, authed);
+                    url = next;
+                    continue;
+                }
+                if ((int)resp.StatusCode == 429 && attempt < 3)
+                {
+                    var wait = resp.Headers.RetryAfter?.Delta
+                        ?? TimeSpan.FromSeconds(8 * attempt);   // 8s, then 16s
+                    await Task.Delay(wait);
+                    break;   // rebuild request from scratch, same url
+                }
+                if (!resp.IsSuccessStatusCode)
+                    throw new HttpRequestException($"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase} at {url}");
+                return await resp.Content.ReadAsStringAsync();
             }
-            if (!resp.IsSuccessStatusCode)
-                throw new HttpRequestException($"HTTP {(int)resp.StatusCode} {resp.ReasonPhrase} at {url}");
-            return await resp.Content.ReadAsStringAsync();
         }
-        throw new HttpRequestException("too many redirects");
+        throw new HttpRequestException("too many redirects or repeated rate limiting");
     }
 
     public static async Task<bool> TryUseTokenAsync(string token)
@@ -541,7 +563,13 @@ internal static class Recovery
             }
             tried++;
             log?.Invoke($"  trying: {c.Email}  ({c.Where})");
-            if (!await TryUseTokenAsync(c.Token)) continue;
+            if (!await TryUseTokenAsync(c.Token))
+            {
+                // gentle pacing: repeated presses + immediate retries are what
+                // trips the site's rate limiter in the first place
+                await Task.Delay(1200);
+                continue;
+            }
             log?.Invoke($"Signed in as {AccountEmail}.");
             var chats = await ListAllChatsAsync();
             long newest = 0;

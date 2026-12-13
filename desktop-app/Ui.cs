@@ -91,7 +91,10 @@ internal static class Ui
     /// exception text to a user who is already frightened.</summary>
     public static string PlainError(Exception ex) => ex switch
     {
+        HttpRequestException h when h.Message.Contains("429") =>
+            "chat.z.ai is limiting rapid check-ins right now - wait a minute, then try again.",
         HttpRequestException => "We couldn't reach chat.z.ai just now. Check your internet connection, then try again.",
+        UnauthorizedAccessException => "macOS is blocking this app from reading browser data. Grant it Full Disk Access (System Settings → Privacy & Security), then try again.",
         TaskCanceledException => "chat.z.ai took too long to answer. Wait a moment, then try again.",
         _ => "Something went wrong - nothing on your account was changed. Try again, and if it repeats, see the details below.",
     };
