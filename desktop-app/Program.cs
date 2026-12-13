@@ -611,14 +611,30 @@ internal sealed class MainWindow : Window
         if (_busy) return;
         _busy = true;
         SetHero("Checking…", "", Ui.Muted, "Checking…", null);
+        // visible progress: the check paces its requests (and backs off when
+        // the site limits it), so it can take a while - silence reads as dead
+        _progressWords.IsVisible = true;
+        _progressWords.Text = "checking saved sign-ins…";
         Log("Looking for a chat.z.ai sign-in in browser storage…");
         try
         {
             var status = await Task.Run(() => Recovery.QueryWebsiteNowAsync(
-                s => Dispatcher.UIThread.Post(() => Log(s))).GetAwaiter().GetResult());
+                s => Dispatcher.UIThread.Post(() => { Log(s); _progressWords.Text = s.Trim(); }))
+                .GetAwaiter().GetResult());
 
             if (status is null)
             {
+                // a rate-limited check is NOT a sign-in problem - saying
+                // "none of your sign-ins work" while the limiter is the
+                // cause sends the user chasing the wrong fix
+                if (Recovery.ValidationWasBlocked)
+                {
+                    SetHero("chat.z.ai is limiting check-ins",
+                        "It's answering too fast requests from this computer - the app backed off. Wait a minute, then press Try again.",
+                        Ui.Warn, "Try again", CheckAsync);
+                    Log("Rate limited by chat.z.ai - stopped early.");
+                    return;
+                }
                 // name what WAS found so "sign in first" doesn't read as
                 // "your browser was invisible" (2026-12-13 incident)
                 var found = Recovery.LastFoundEmails;
@@ -687,6 +703,7 @@ internal sealed class MainWindow : Window
         }
         finally
         {
+            _progressWords.IsVisible = false;
             _busy = false;
         }
     }

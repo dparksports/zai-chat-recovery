@@ -125,7 +125,7 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 |---|---|
 | "Sign in first" | Open chat.z.ai in your browser, log in (not as guest), come back and press **Try again**. If the app names accounts it found, none of them still work — log in fresh. |
 | "This account has no chats" / wrong account | Check the email at the top of the chat.z.ai website — Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in. If another account is named in the message, log in with that one on the website, then press Try again. |
-| "limiting rapid check-ins" | You pressed a few times in a row — the website rate-limits. The app now waits and retries on its own; give it a minute before pressing again. |
+| "limiting check-ins" | You pressed a few times in a row — the website rate-limits. The app stops early, backs off, and tells you; wait a minute, then press Try again. While it checks, the line under the button shows what it's doing. |
 | "Couldn't check just now" (generic) | Look at Settings → Technical details: the `ERROR:` line names the real cause. If it mentions macOS permissions, grant the app Full Disk Access and retry. The app scans **all** browsers regardless of which is the system default. |
 | Mac says the app can't be opened | Follow **"Mac: how to open it the first time"** above — you approve the app once in Privacy & Security, then it opens normally. |
 | Where did my chats go? | Almost always: nowhere. It's a website display problem. This app proves it in ten seconds. |

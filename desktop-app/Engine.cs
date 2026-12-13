@@ -534,6 +534,12 @@ internal static class Recovery
     /// incident: Brave held two accounts, newest valid one wasn't the user's).</summary>
     public static List<string> LastFoundEmails { get; private set; } = new();
 
+    /// <summary>True when the last check gave up because the site was limiting
+    /// check-ins - the UI must show "wait a minute", NOT "sign in first"
+    /// (a 429 fails validation exactly like an expired token, and saying
+    /// "none of your sign-ins work" while the limiter is the cause is a lie).</summary>
+    public static bool ValidationWasBlocked { get; private set; }
+
     /// <summary>One on-demand query: find a working sign-in in browser storage,
     /// ask the website for the chat list, return just enough to compare with
     /// the newest backup. The only caller is a button press - the app never
@@ -543,6 +549,7 @@ internal static class Recovery
     /// validating the whole list would ship other sites' tokens there.</summary>
     public static async Task<WebsiteStatus?> QueryWebsiteNowAsync(Action<string>? log = null)
     {
+        ValidationWasBlocked = false;
         var all = FindTokenCandidates();
         LastFoundEmails = all.Select(c => c.Email)
             .Where(e => !e.StartsWith("guest-", StringComparison.Ordinal))
@@ -565,6 +572,14 @@ internal static class Recovery
             log?.Invoke($"  trying: {c.Email}  ({c.Where})");
             if (!await TryUseTokenAsync(c.Token))
             {
+                if (LastAuthError.Contains("429"))
+                {
+                    // one limiter trip means more tries right now only make it
+                    // worse - stop early and let the UI say "wait a minute"
+                    ValidationWasBlocked = true;
+                    log?.Invoke("  the site is limiting check-ins - stopping early");
+                    break;
+                }
                 // gentle pacing: repeated presses + immediate retries are what
                 // trips the site's rate limiter in the first place
                 await Task.Delay(1200);

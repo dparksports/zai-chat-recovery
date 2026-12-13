@@ -94,7 +94,14 @@ Finder-launched app's read of browser profiles — shell contexts inherit the
 terminal's grants, which is why the same scan succeeds from a terminal) to
 the Full Disk Access instruction. Profile/leveldb enumeration is also
 guarded per directory: one unreadable browser folder is skipped quietly,
-never sinks the scan.
+never sinks the scan. **Early stop (2026-12-16):** the first 429 during
+sign-in validation sets `ValidationWasBlocked` and aborts the candidate
+loop — hammering a limiter only extends it — and `CheckAsync` shows a
+"chat.z.ai is limiting check-ins" hero instead of the misleading "sign in
+first" (a 429 fails token validation exactly like an expired token).
+The check also drives the hero's progress line per candidate now: a
+paced check can legitimately take a while, and silence reads as a dead
+click.
 
 ## 3. Data model
 
