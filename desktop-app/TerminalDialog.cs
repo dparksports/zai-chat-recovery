@@ -33,11 +33,12 @@ internal sealed class TerminalDialog : Window
         string command = Recovery.TerminalCommand();
         var card = Ui.Card();
         var sp = new StackPanel { Spacing = 10 };
-        sp.Children.Add(Ui.Txt("Terminal often has a permission this app does not. One line does the same as the Recover button - you run it, so you can see everything it does.", Ui.Body, Ui.Text));
+        sp.Children.Add(Ui.Txt("Terminal often has a permission this app does not. One line does the same as the Recover button - you run it, so you can see everything it does. If a browser window opens, that is the sign-in: nothing else to do.", Ui.Body, Ui.Text));
         sp.Children.Add(Ui.Txt(
             "1. Press \"Copy the line\", then \"Open Terminal\".\n"
             + "2. Paste it (Command-V) and press Return.\n"
-            + "3. If macOS asks Terminal for permission, choose Allow.", Ui.Msg, Ui.Text));
+            + "3. If a browser window opens, sign in to chat.z.ai there once - the save continues by itself.\n"
+            + "4. If macOS asks Terminal for permission instead, choose Allow.", Ui.Msg, Ui.Text));
         sp.Children.Add(new Border
         {
             Background = Ui.Brush(Ui.Bg), BorderBrush = Ui.Brush(Ui.PanelBorder),

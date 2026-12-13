@@ -661,3 +661,41 @@ the app the two flags as ONE argument, matched no flag, and quietly
 opened a normal window - the app did exactly what its argument contract
 says; the stack sample (idle in Avalonia's run loop, not in the
 self-test) was the tell.
+
+## 17. The Terminal save finishes its own job (2026-12-13, same day)
+
+The user granted Full Disk Access, then ran the handed-out Terminal line
+and got NOT SAVED - because **a Terminal run of this binary is attributed
+to the terminal, not to this app**: the grant on the app can never help
+that line, the switch that matters is on Terminal (§14's trap, second
+face). The old failure message was wrong twice for this context: it
+never named *which* app to allow, and it pointed at the app's Sign in
+button - whose sign-in lives in that process and never reaches the
+Terminal run.
+
+- **`--save` now opens the sign-in window itself** when browser-storage
+  discovery fails with a sign-in-shaped outcome (blocked, none found,
+  none working - not rate-limited or unreachable, where a window would
+  just sit there). One line of warning, then the window; sign in once
+  and the save continues exactly as if the sign-in had been read from
+  disk. The Terminal route is permission-free end to end. `--no-window`
+  suppresses the fallback (tests, scripting); closing the window still
+  ends in an honest NOT SAVED. Verified live: window opens at chat.z.ai,
+  closed underneath a running dry-run → "The browser window was closed
+  before you signed in." → NOT SAVED, profile removed, nothing written.
+- **The failure message names the right app.** `TERM_PROGRAM` (Apple
+  Terminal / iTerm2 / VS Code / Warp / Ghostty, else a generic phrase)
+  identifies the terminal; the message says the line runs under *its*
+  permission, that granting ZaiChatRecovery does nothing for it, and
+  prints the Full Disk Access pane one-liner:
+  `open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"`.
+  `--check` gets the same suffix. `open --env TERM_PROGRAM=…` verified
+  the wording in a genuinely blocked run.
+- **Discovery lines stream** to the terminal as they happen; they used
+  to be buffered and appear after "SAVED:" (seen in the user's real 60-
+  chat run).
+
+Residual: the success path of the window fallback (sign-in captured →
+save continues) is the same glue the ordinary save uses, but was not
+end-to-end tested with a *real* login for the terminal context - only
+the cancel path and the storage-discovery path were.

@@ -73,7 +73,9 @@ internal static class Program
         if (args.Contains("--check", StringComparer.OrdinalIgnoreCase))
             return CheckHeadless();       // a lone flag: the loop below only handles flags that take a value
         if (args.Contains("--save", StringComparer.OrdinalIgnoreCase))
-            return SaveHeadless(dryRun: args.Contains("--dry-run", StringComparer.OrdinalIgnoreCase));
+            return SaveHeadless(
+                dryRun: args.Contains("--dry-run", StringComparer.OrdinalIgnoreCase),
+                noWindow: args.Contains("--no-window", StringComparer.OrdinalIgnoreCase));
         if (args.Contains("--ui-smoke", StringComparer.OrdinalIgnoreCase))
             return UiSmoke();
         if (args.Contains("--signin-selftest", StringComparer.OrdinalIgnoreCase))
@@ -164,6 +166,7 @@ internal static class Program
             sb.AppendLine(status is null
                 ? $"result: no sign-in - {Why(Recovery.Outcome)}"
                 : $"result: OK, account={status.Email}, chats={status.ChatIds.Count}");
+            if (status is null && RunningInTerminal()) sb.AppendLine(TerminalBlockedAdvice());
             WriteResult("zai-check.txt", sb);
             return status is null ? 2 : 0;
         }
@@ -175,19 +178,38 @@ internal static class Program
     }
 
     /// <summary>Headless twin of "Save all my chats", meant for Terminal: the
-    /// line the blocked screen hands out (`--save`). Run by the user, so the
-    /// browser-data read happens under Terminal's permission. `--dry-run`
-    /// does the check and names the destination without writing anything.
-    /// Result goes to the terminal and to %TEMP%/zai-save.txt.</summary>
-    private static int SaveHeadless(bool dryRun)
+    /// line the blocked screen hands out (`--save`). Since the sign-in window
+    /// exists, this route no longer needs any permission: when the OS keeps
+    /// the browsers' saved sign-ins from this run, a browser window opens
+    /// right here and the save finishes itself after one sign-in (2026-12-13:
+    /// the old message told users to allow the WRONG app for this context -
+    /// a Terminal run is attributed to the terminal, not to this app - and
+    /// pointed at the app's Sign in button, whose sign-in stays in that
+    /// process and never reaches this one). `--dry-run` does everything but
+    /// write; `--no-window` suppresses the fallback (tests, scripting).
+    /// Discovery lines stream as they happen, not at the end.</summary>
+    private static int SaveHeadless(bool dryRun, bool noWindow = false)
     {
         var sb = new StringBuilder();
         try
         {
-            var status = Recovery.QueryWebsiteNowAsync(s => sb.AppendLine(s)).GetAwaiter().GetResult();
+            var status = Recovery.QueryWebsiteNowAsync(StreamLine(sb)).GetAwaiter().GetResult();
+            if (status is null && WindowWorthOpening(Recovery.Outcome))
+            {
+                if (noWindow)
+                {
+                    var skip = "(sign-in window suppressed by --no-window)";
+                    sb.AppendLine(skip); TryWrite(new StringBuilder(skip + Environment.NewLine));
+                }
+                else
+                {
+                    status = SignInFromTerminal(sb);
+                }
+            }
             if (status is null)
             {
                 sb.AppendLine($"NOT SAVED - {Why(Recovery.Outcome)}");
+                if (RunningInTerminal()) sb.AppendLine(TerminalBlockedAdvice());
                 WriteResult("zai-save.txt", sb); TryWrite(sb); return 2;
             }
             if (status.ChatIds.Count == 0)
@@ -228,6 +250,81 @@ internal static class Program
     private static void TryWrite(StringBuilder sb)
     {
         try { Console.Out.Write(sb.ToString()); Console.Out.Flush(); } catch { }
+    }
+
+    /// <summary>Log lines reach the terminal as they happen - the old build
+    /// buffered them into the end-of-run dump, so "trying: …" arrived after
+    /// "SAVED:" (seen in a real run on 2026-12-13).</summary>
+    private static Action<string> StreamLine(StringBuilder sb) => s =>
+    {
+        sb.AppendLine(s);
+        TryWrite(new StringBuilder(s + Environment.NewLine));
+    };
+
+    /// <summary>Is this run typed into a terminal? (TERM_PROGRAM is set by the
+    /// common ones; SSH covers the rest that matter.) Drives whether the
+    /// failure message names the app that actually owns the permission.</summary>
+    private static bool RunningInTerminal() =>
+        Environment.GetEnvironmentVariable("TERM_PROGRAM") is { Length: > 0 }
+        || Environment.GetEnvironmentVariable("SSH_TTY") is { Length: > 0 };
+
+    private static string TerminalName() => Environment.GetEnvironmentVariable("TERM_PROGRAM") switch
+    {
+        "Apple_Terminal" => "Terminal",
+        "iTerm.app" => "iTerm2",
+        "vscode" => "Visual Studio Code",
+        "WarpTerminal" => "Warp",
+        "ghostty" => "Ghostty",
+        null or "" => "your terminal app",
+        var t => t,
+    };
+
+    /// <summary>The permission an app gets is NOT the permission a Terminal
+    /// run of this same binary has: macOS attributes a terminal-launched
+    /// process to the terminal. Name it, and hand over the pane one-liner,
+    /// so "allow it in Settings" can finally mean the right switch.</summary>
+    private static string TerminalBlockedAdvice()
+    {
+        string t = TerminalName();
+        return "This line runs under " + t + "'s permission, not this app's. To allow instead of signing in: "
+             + "switch on " + t + " under System Settings > Privacy & Security > Full Disk Access, then run the line again. "
+             + "(Granting ZaiChatRecovery itself only helps the app's own window - it does nothing for this line.) "
+             + "Open the pane with:\n"
+             + "  open \"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles\"";
+    }
+
+    /// <summary>Outcomes where a fresh sign-in actually solves the problem.
+    /// Rate-limited and unreachable are different failures - a window would
+    /// only sit there; try again instead.</summary>
+    private static bool WindowWorthOpening(Recovery.CheckOutcome o) => o is
+        Recovery.CheckOutcome.AccessBlocked or Recovery.CheckOutcome.NoWorkingSignIn or Recovery.CheckOutcome.NothingFound;
+
+    /// <summary>The Terminal route finishing its own job: open the sign-in
+    /// window right here, make its sign-in the one in use, and hand a status
+    /// back to the save. Null with the honest reason when nothing was signed
+    /// in - the caller then prints NOT SAVED plus, in a terminal, the advice
+    /// naming the right app to allow.</summary>
+    private static Recovery.WebsiteStatus? SignInFromTerminal(StringBuilder sb)
+    {
+        var open = "The OS would not let this run read the browsers' saved sign-in. Opening a browser window - sign in to chat.z.ai there once; the save continues by itself.";
+        sb.AppendLine(open); TryWrite(new StringBuilder(open + Environment.NewLine));
+        try
+        {
+            var r = SignInBrowser.CaptureSignInAsync(StreamLine(sb), CancellationToken.None).GetAwaiter().GetResult();
+            if (r.Token is null)
+            {
+                sb.AppendLine("  " + r.Message);
+                TryWrite(new StringBuilder("  " + r.Message + Environment.NewLine));
+                return null;
+            }
+            return Recovery.UsePastedSignInAsync(r.Token, StreamLine(sb)).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            var msg = "  could not open the sign-in window: " + ex.Message;
+            sb.AppendLine(msg); TryWrite(new StringBuilder(msg + Environment.NewLine));
+            return null;
+        }
     }
 
     /// <summary>A failed check in one plain sentence, for the headless modes.</summary>
