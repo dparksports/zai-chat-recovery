@@ -95,9 +95,11 @@ Open the **"My chats"** tab and every conversation is there in a clean list. Sea
 
 **To open a chat on the website, straight from this tab:** double-click it in the list (or use "Open ↗"). It opens in your browser, on the chat itself — no extra steps.
 
+> **Backed up with a version before v2026.12.23?** Those versions saved your prompts but not the replies, so chats read as a few sentences in your own words. The app now notices: the Recover tab says how many chats need saving again, and **My chats** offers **"Update from website"**. Either one fills in the replies and their files — nothing already saved is lost.
+
 ## Photos & files
 
-Photos and files inside your chats are saved with your backups — but their links on the z.ai website **expire**, so files in a backup can go missing over time. In **"My chats"**, any chat with missing files carries a small **"⚠ N missing"** badge, and a quiet strip at the top of the tab names the problem with one button — **"Update from website"** — that re-downloads everything missing into your newest backup (older ones stay untouched) and re-checks its integrity list afterwards so "Backups" stays green. If the app can't read a saved sign-in, that same button becomes **Sign in** instead — press it, sign in once in the window that opens, and the update carries on.
+Photos and files inside your chats are saved with your backups — but their links on the z.ai website **expire**, so files in a backup can go missing over time. In **"My chats"**, any chat with missing files carries a small **"⚠ N missing"** badge, and a quiet strip at the top of the tab names the problem — missing files, or chats saved without their replies by an earlier version — with one button, **"Update from website"**, that fetches what is missing into your newest backup (older ones stay untouched) and re-checks its integrity list afterwards so "Backups" stays green. Every file is checked against the size the website states for it, so a wrong or damaged download is reported as missing — never stored as saved. If the app can't read a saved sign-in, that same button becomes **Sign in** instead — press it, sign in once in the window that opens, and the update carries on.
 
 ## Starting fresh without losing the thread (handoff briefs)
 
@@ -143,6 +145,7 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 | "This account has no chats" / wrong account | Press **Use another account** and sign in with the other one. Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in — check the email it shows. |
 | "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Sign in** (a browser window opens; sign in once, no settings to change). Or press **Allow access in Settings instead**: Privacy & Security → Files & Folders → switch on ZaiChatRecovery, quit and reopen the app. Allowed access before an update? Every update needs the switch again — or just press Sign in, which never does. |
 | "I pressed Check and nothing seemed to happen" | The line under the button stamps every finished check — "checked 10:57 · still blocked by macOS" means it ran and macOS refused the read again (a grant given to an older build dies with that build). |
+| A chat shows only my own messages — no replies | The backup was made by an earlier version that could not save replies (fixed in v2026.12.23). Press **Save all my chats**, or in My chats **Update from website**. The app also tells you on its own: "N chats saved without their replies". |
 | "Run from Terminal instead" | The app shows one line. Press **Copy the line**, then **Open Terminal**, paste it, press Return. If a browser window opens, sign in to chat.z.ai there once — the save continues by itself. If macOS asks Terminal for permission instead, Allow. Reopen the app to read the chats under "My chats". |
 | "NOT SAVED" in Terminal | If a browser window opened, sign in there once and the save continues (that window is the sign-in). If it says the OS would not let it read the sign-in: that Terminal line runs under **Terminal's** permission — switch on Terminal (not ZaiChatRecovery) under Privacy & Security → Full Disk Access and run the line again, or just use the browser window. The message prints a one-line command that opens the right pane. |
 | "limiting check-ins" | You pressed a few times in a row — the website rate-limits. The app stops early, backs off, and tells you; wait a minute, then press Try again. While it checks, the line under the button shows what it's doing. |
@@ -169,6 +172,15 @@ python recover_zai_chats.py --brief newest   # distill the newest chat into a
 ```
 
 How it all actually works — the session-token discovery, the API, the backup formats, the restore endpoint, the reopen page's popup-gesture rules, the sign-in window, and every engineering gotcha we hit — is documented in **[TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)**.
+
+Two more checks of the desktop app, for when a backup looks wrong:
+
+```
+/Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery --save-selftest        # offline: the save path against the API's real shapes
+/Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery --save-check 1a2b3c4d   # one REAL chat, by id prefix: counts only
+```
+
+`--save-check` runs exactly what Save does for that one chat, in a temporary folder that is deleted afterwards. It prints how many prompts and replies were written, how much text and reasoning, and how many files were downloaded and whether their sizes match the website's — never a word of the chat. Paste that output with a bug report.
 
 The desktop app can check itself (nothing is saved by any of these): `--selftest`, `--brief-selftest`, `--ui-smoke`, or `--signin-selftest`, which opens a temporary *headless* browser and runs the sign-in machinery end to end (add `--visible` to watch the window, or `--close-window` to check that a closed window is noticed). Launch it the way you normally launch the app, so the test sees what you see:
 

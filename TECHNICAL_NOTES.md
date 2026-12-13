@@ -142,12 +142,22 @@ click.
   `text`, `reasoning` (the model's planning — must NOT render as body text),
   `tool_calls` (name + arguments + results; rendered as a compact chip), and
   attachment shapes (`image_url`, `file`, `audio`) with url/name variants.
+- **Where a message's text actually lives** (§18): only the FIRST prompt
+  carries its text on its tree node. Everything else — every reply, every
+  later prompt — comes from `POST /chats/{id}/messages/batch`, whose
+  `data[id]` is a full message object: `content` (prompts), `content_blocks`
+  (replies: `text` / `reasoning` / `tool_calls`) and `files` (attachments).
+  In `files`, `url` is the file's RECORD (`/api/v1/files/{id}`, ~600 bytes
+  of JSON); the file itself is at `{url}/content`.
 - Backups on disk:
   - **Python-CLI schema**: full API detail with `content_detail` merged into
     each tree node (lossless, restore-ready).
-  - **Enriched v2** (`schema: zai-recovery/2`): linear ordered messages with
+  - **Enriched** (`schema: zai-recovery/2`; `zai-recovery/3` since
+    v2026.12.23): linear ordered messages with
     role/stamp/text/thinking/tools/attachments — built for the reader; the
-    restore path synthesizes a tree from it when needed.
+    restore path synthesizes a tree from it when needed. A `/2` file written
+    by the desktop app before v2026.12.23 holds prompts only (§18); `/3`
+    also keeps each reply's `tool_calls` in full (name, arguments, results).
   - **Markdown twin**: human format; parsed back as a fallback for old
     app backups whose JSON predates content merging.
 
@@ -262,7 +272,10 @@ browser; `--visible` opens a real window for six seconds; report in
 the user closing the window and requires that it is noticed at once), `--ui-smoke` (renders every
 tab, then checks every hero button by label — `%TEMP%/zai-uismoke.txt`),
 `--signin-dialog-smoke` (the real sign-in dialog against a real browser
-window, closed as Cancel does), `--open-reader
+window, closed as Cancel does), `--save-selftest` (offline: the save path
+against the API's real shapes — §18), `--save-check <id prefix>` (the real
+save path on one chat; counts only, nothing kept — §18); `--save` takes
+`--no-window` to suppress the sign-in window (§17), `--open-reader
 <folder>`, `--fetch-attachments <chat.json>`, `--restore <chat.json>`,
 `--reopen-page <folder>` (build the reopen page for any backup folder,
 headless — path is left in `%TEMP%/zai-reopenpage.txt`).
@@ -699,3 +712,97 @@ Residual: the success path of the window fallback (sign-in captured →
 save continues) is the same glue the ordinary save uses, but was not
 end-to-end tested with a *real* login for the terminal context - only
 the cancel path and the storage-discovery path were.
+
+## 18. Backups without replies (2026-12-13, same day)
+
+The user opened a saved chat and saw a few sentences. Not a reader
+problem. Measured on the backup itself (counts only), **all 59 chats held
+exactly one message, a USER prompt** - no answers, no reasoning, no tool
+calls, no attachments, in both snapshots of that day. "SAVED: 59 chats"
+had been reporting files written, not conversations saved.
+
+**Root cause.** A port bug that no test could see. The Python CLI reads a
+message's blocks at `content_detail.content_blocks`. The desktop port
+stored each batch reply on the node under a name the API does not use
+(`content_detail_v`) and handed the WHOLE OBJECT to `RenderBlocks`, which
+expects the block ARRAY inside it. It found nothing. A prompt survived
+only because the first prompt's text sits on the tree node itself; a
+reply has no node text, so the `continue` on "all parts empty" dropped it
+- and every later prompt with it. The reader's loader for CLI-made
+backups read the right key all along, which is part of why this hid:
+nothing ever ran the desktop save path against realistically shaped data.
+
+**The fix** (`Recovery.ReadMessage` - one reader for both formats and for
+the save): blocks from `content_detail.content_blocks` (a bare array on
+the node is still accepted: the shape the port had assumed); text falls
+back to the node's `content`, then to the batch reply's; attachments from
+the batch reply's `files`. Schema bumped to `zai-recovery/3`, which also
+keeps each reply's `tool_calls` in full (name, arguments, results).
+
+**Four more latent bugs, in attachment code that had never executed.**
+Each was found by the new self-test or by the first live run, in this
+order:
+
+1. `ExtensionOf` crashed on a plain file name - it treated `spec.pdf` as
+   a URI and asked for a path component, which .NET refuses for a
+   relative URI.
+2. Resolving the site-relative URL against the API base gave
+   `…/api/v1/api/v1/files/…`: the URL is already rooted at `/api/v1`, so
+   it resolves against the ORIGIN.
+3. `Uri.TryCreate("/api/v1/files/x", UriKind.Absolute)` returns **true**
+   on .NET - as a `file:///…` URI. "Is it absolute?" is the wrong
+   question; `IsHttpUrl` asks the right one.
+4. `files[].url` is the file's RECORD (`/api/v1/files/{id}`, ~600 bytes
+   of JSON), not the file. The first live run reported "8 attachments,
+   5,036 bytes" for a chat whose PDF alone is 95,889 bytes. The file is at
+   `{url}/content` - and as a permanent guard, **every download is checked
+   against the size the website states** (`files[].size`). A mismatch is
+   recorded as MISSING, never stored as saved.
+
+**Dealing honestly with the reply-less backups already on disk.**
+`BackupReader` counts assistant replies per chat; a chat with messages and
+no reply is `Replyless`. Then:
+
+- the Recover verdict (now a pure function, `BackupVerdict`) says "59
+  chats saved without their replies" instead of "Backup is up to date",
+  with **Save all my chats** as the action;
+- the reader's repair strip names it, and **Update from website** fetches
+  those chats whole (it already refused to overwrite a backup with an
+  empty reply);
+- a chat that renders zero messages counts as FAILED, not saved; and the
+  save hero says "59 of 60 chats saved" when something failed, instead of
+  "59 chats saved" (the 60th had timed out in the user's real run).
+
+**Tests.**
+
+- `--save-selftest` (offline): synthetic replies whose key names are
+  copied verbatim from the API, through the REAL parse-and-write code
+  (network stood in), read back through the REAL reader. **Red on the
+  shipped parser** - it reproduced the incident exactly ("1 messages
+  written, 1 read back [USER]", "0 attachments") - then green. It also
+  covers the legacy bare-array shape, an empty assistant turn, a later
+  prompt, a tool call kept in full, attachment URLs ending in `/content`,
+  the stored size equal to the declared one, and a wrong-size download
+  coming out missing. Mutation-checked: with the `/content` rule and the
+  size guard removed, it reports the record URL, a 12-byte "PDF", and the
+  wrong file written to disk.
+- `--ui-smoke` checks `BackupVerdict` and the strip text with real
+  numbers.
+- `--save-check <id prefix>`: the real save path on ONE real chat into a
+  temporary folder - counts only, folder deleted. For bug reports.
+
+**Verified live** (the user's own account; counts only; nothing kept): a
+single-turn chat that had been saved as 1 message / 3,618 chars comes out
+as 2 messages / 5,108 chars of text and 7,270 of reasoning. The
+28-message chat that had timed out comes out as 27 messages (14 prompts,
+13 replies, one empty generation skipped) / 116,638 chars of text and
+235,730 of reasoning / 2 tool-using replies / 8 attachments at 3,982,611
+bytes - exactly the size the website declares.
+
+**Not verified:** a full re-save of the account through the app (the
+user's to run; these checks wrote nothing of theirs). Branches other than
+the current one are not saved, by design: the website shows one branch.
+
+**The Python CLI** had two smaller cousins of the same bug, fixed with the
+same reader (`message_parts`): later prompts were dropped from its
+transcript and briefs, and its brief's file list could not see `files`.

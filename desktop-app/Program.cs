@@ -70,6 +70,8 @@ internal static class Program
             return SelfTest.Run();
         if (args.Contains("--brief-selftest", StringComparer.OrdinalIgnoreCase))
             return BriefSelfTest.Run();   // offline: brief builder only, no token scan, no network
+        if (args.Contains("--save-selftest", StringComparer.OrdinalIgnoreCase))
+            return SaveSelfTest.Run();    // offline: the save path against the API's real shapes
         if (args.Contains("--check", StringComparer.OrdinalIgnoreCase))
             return CheckHeadless();       // a lone flag: the loop below only handles flags that take a value
         if (args.Contains("--save", StringComparer.OrdinalIgnoreCase))
@@ -96,6 +98,8 @@ internal static class Program
                 return RestoreHeadless(args[i + 1]);
             if (args[i].Equals("--verify", StringComparison.OrdinalIgnoreCase))
                 return VerifyHeadless(args[i + 1]);
+            if (args[i].Equals("--save-check", StringComparison.OrdinalIgnoreCase))
+                return SaveSelfTest.Check(args[i + 1]);   // the real save path on ONE chat; counts only
             if (args[i].Equals("--manifest", StringComparison.OrdinalIgnoreCase))
             {
                 Snapshots.WriteManifest(args[i + 1]);
@@ -877,6 +881,57 @@ internal sealed class MainWindow : Window
         bool quiet = !(_heroBody.Text ?? "").Contains("needs it again", StringComparison.Ordinal);
         report.Add(nudged && quiet ? "update nudge: ok" : $"update nudge: MISSING (shown after update={nudged}, hidden otherwise={quiet})");
 
+        // The verdict about an existing backup, with real numbers: a chat that
+        // is in the backup WITHOUT its replies is not backed up.
+        {
+            var up = BackupVerdict("a@b", 60, 0, 0, "2026-12-13 1142");
+            var thin = BackupVerdict("a@b", 60, 0, 59, "2026-12-13 1142");
+            var one = BackupVerdict("a@b", 3, 0, 1, "x");
+            var gaps = BackupVerdict("a@b", 60, 5, 40, "x");
+            bool ok = up.UpToDate && up.PrimaryText == "Save again anyway"
+                && !thin.UpToDate && thin.PrimaryText == "Save all my chats"
+                && thin.Title.StartsWith("59 chats saved without their replies", StringComparison.Ordinal)
+                && one.Title.StartsWith("1 chat saved without its replies", StringComparison.Ordinal)
+                && gaps.Title.StartsWith("5 chats not saved yet", StringComparison.Ordinal)
+                && gaps.Body.Contains("40", StringComparison.Ordinal) && gaps.PrimaryText == "Save all my chats";
+            report.Add(ok ? "backup verdict: ok [up to date | 59 without replies | 1 without replies | 5 not saved]"
+                : $"backup verdict: MISSING up='{up.Title}/{up.PrimaryText}' thin='{thin.Title}/{thin.PrimaryText}' one='{one.Title}' gaps='{gaps.Title}'");
+        }
+        {
+            string both = ReaderView.RepairStripText(3, 2), files = ReaderView.RepairStripText(1, 0),
+                   chats = ReaderView.RepairStripText(0, 4), oneChat = ReaderView.RepairStripText(0, 1);
+            bool ok = both.Contains("2 chats were saved without their replies", StringComparison.Ordinal)
+                && both.Contains("3 files are missing", StringComparison.Ordinal)
+                && files == "1 file is missing - its link on the website expired."
+                && chats.StartsWith("4 chats were saved without their replies", StringComparison.Ordinal)
+                && oneChat.StartsWith("This chat was saved without its replies", StringComparison.Ordinal);
+            report.Add(ok ? "repair strip: ok [files only | replies only | both | one chat]" : "repair strip: MISSING");
+        }
+
+        // The READER on a reply-complete backup. Until v2026.12.23 no such
+        // backup existed: a reply with reasoning, a tool call or an
+        // attachment had never once been displayed.
+        string fixtureDir = "";
+        try
+        {
+            // off the UI thread, exactly as the app runs a save: the writer
+            // blocks on async work, and on the UI thread its continuations
+            // would wait for the thread that is waiting for them (a hang -
+            // the first version of this check did exactly that)
+            var fx = await Task.Run(() => SaveSelfTest.WriteFixtures());
+            fixtureDir = fx.Dir;
+            var reader2 = new ReaderView(fx.Dir);
+            var list2 = BackupReader.ScanBackupFolder(fx.Dir);
+            int big = reader2.ShowForSmoke(list2.First(s => s.Messages == 4));      // reasoning + a tool call + two attachments
+            int small = reader2.ShowForSmoke(list2.First(s => s.Messages == 2));
+            int thin = reader2.ShowForSmoke(list2.First(s => s.Replyless));
+            report.Add(big == 4 && small == 2 && thin == 1
+                ? "reader shows replies: ok [4 bubbles (reasoning, tool call, files) | 2 | reply-less 1]"
+                : $"reader shows replies: MISSING bubbles={big}/{small}/{thin}");
+        }
+        catch (Exception ex) { report.Add($"reader shows replies: EXCEPTION {ex.GetType().Name}: {ex.Message}"); }
+        finally { try { if (fixtureDir.Length > 0) Directory.Delete(fixtureDir, recursive: true); } catch { } }
+
         // The reader's repair strip: after "no saved sign-in this app may
         // read" its button must BE Sign in, and that press must ask for a
         // sign-in - not start an update, and not be a dead end. An empty
@@ -1284,6 +1339,31 @@ internal sealed class MainWindow : Window
         return Task.CompletedTask;
     }
 
+    /// <summary>What the Recover screen concludes about an existing backup,
+    /// from the numbers alone. Pure, so the UI smoke checks every verdict
+    /// with real numbers instead of whatever backup this machine happens to
+    /// have. A chat that is in the backup WITHOUT its replies counts as not
+    /// backed up: every desktop save before v2026.12.23 stored prompts only.</summary>
+    internal readonly record struct Verdict(string Title, string Body, string PrimaryText, bool UpToDate, string Note);
+
+    internal static Verdict BackupVerdict(string email, int total, int missing, int replyless, string backupName)
+    {
+        static string Chats(int n) => n == 1 ? "chat" : "chats";
+        if (missing == 0 && replyless == 0)
+            return new Verdict("Backup is up to date", $"{total} chats · backup \"{backupName}\".", "Save again anyway", true,
+                $"Backup \"{backupName}\" is up to date ({total} chats on the website).");
+        if (missing == 0)
+            return new Verdict($"{replyless} {Chats(replyless)} saved without {(replyless == 1 ? "its" : "their")} replies",
+                $"Backup \"{backupName}\" holds only {(replyless == 1 ? "its prompt" : "their prompts")} - an earlier version could not read replies. "
+                + "Save again to complete " + (replyless == 1 ? "it" : "them") + " (unchanged files are shared, so it costs almost no space).",
+                "Save all my chats", false,
+                $"Backup \"{backupName}\": {replyless} of {total} chats were saved without their replies by an earlier version - save again.");
+        string extra = replyless > 0 ? $" {replyless} of the saved {Chats(replyless)} also lack their replies." : "";
+        return new Verdict($"{missing} {Chats(missing)} not saved yet", $"On the website as {email}.{extra}", "Save all my chats", false,
+            $"{missing} of {total} chats on the website are missing from backup \"{backupName}\"."
+            + (replyless > 0 ? $" {replyless} saved chats have no replies (earlier version)." : ""));
+    }
+
     /// <summary>The verdict hero for a working sign-in. Every variant offers
     /// "Use another account" (the sign-in window) when a browser is installed:
     /// on a machine with several accounts, the wrong-account case used to end
@@ -1324,10 +1404,10 @@ internal sealed class MainWindow : Window
         else
         {
             var latest = Snapshots.Latest() ?? _backupDir;
-            HashSet<string>? backedUp = null;
+            Dictionary<string, ChatSummary>? backedUp = null;
             if (latest is not null && Directory.Exists(latest))
                 backedUp = await Task.Run(() => BackupReader.ScanBackupFolder(latest)
-                    .Select(s => s.Id).ToHashSet());
+                    .GroupBy(s => s.Id).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal));
 
             if (backedUp is null)
             {
@@ -1339,21 +1419,15 @@ internal sealed class MainWindow : Window
             else
             {
                 string backupName = Path.GetFileName(latest!);   // non-null: backedUp branch returned otherwise
-                int missing = status.ChatIds.Count(id => !backedUp.Contains(id));
-                if (missing == 0)
-                {
-                    title = "Backup is up to date";
-                    body = $"{status.ChatIds.Count} chats · backup \"{backupName}\".";
-                    color = Ui.Good; primaryText = "Save again anyway"; primary = SaveAsync;
-                    Log($"Backup \"{backupName}\" is up to date ({status.ChatIds.Count} chats on the website).");
-                }
-                else
-                {
-                    title = $"{missing} chat{(missing == 1 ? "" : "s")} not saved yet";
-                    body = $"On the website as {status.Email}.";
-                    color = Ui.Good; primaryText = "Save all my chats"; primary = SaveAsync;
-                    Log($"{missing} of {status.ChatIds.Count} chats on the website are missing from backup \"{backupName}\".");
-                }
+                int missing = status.ChatIds.Count(id => !backedUp.ContainsKey(id));
+                // a chat that is in the backup but holds no reply was saved by a
+                // version that could not read replies: it is NOT backed up
+                int replyless = status.ChatIds.Count(id => backedUp.TryGetValue(id, out var s) && s.Replyless);
+                var v = BackupVerdict(status.Email, status.ChatIds.Count, missing, replyless, backupName);
+                title = v.Title; body = v.Body;
+                color = replyless > 0 ? Ui.Warn : Ui.Good;
+                primaryText = v.PrimaryText; primary = SaveAsync;
+                Log(v.Note);
             }
         }
         if (!primaryIsSignIn && CanSignIn) quietText = "Use another account";
@@ -1398,9 +1472,18 @@ internal sealed class MainWindow : Window
             _backupDir = _outDir;
             RememberBackup(_outDir);
             RememberChecked();   // a save queried the whole website just now
-            SetHero($"{summary.Done} chats saved",
-                $"Backup \"{Path.GetFileName(_outDir)}\" - older backups untouched.",
-                Ui.Good, "Read my chats", OpenReaderTabAsync);
+            string backupName = Path.GetFileName(_outDir);
+            if (summary.Failed == 0)
+                SetHero($"{summary.Done} chats saved",
+                    $"Backup \"{backupName}\" - older backups untouched."
+                    + (summary.Attachments > 0 ? $" {summary.Attachments} files saved with them." : ""),
+                    Ui.Good, "Read my chats", OpenReaderTabAsync);
+            else
+                // a chat that failed has NO file in this backup: say so, never round up
+                SetHero($"{summary.Done} of {summary.Done + summary.Failed} chats saved",
+                    $"Backup \"{backupName}\". {summary.Failed} chat{(summary.Failed == 1 ? "" : "s")} could not be saved - the website was slow or busy. "
+                    + "Save again to retry; what is saved stays saved.",
+                    Ui.Warn, "Save again", SaveAsync, secondary: ("Read my chats", OpenReaderTabAsync));
             Log($"Done. {summary.Done} chats, {summary.Failed} failed. Backup folder: {_outDir}");
             if (prev is not null)
                 Log($"  {linked} unchanged files shared with the previous backup (no extra space used).");

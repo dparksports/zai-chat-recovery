@@ -527,11 +527,14 @@ def pt_time(v):
 
 
 def blocks_to_text(blocks):
-    """Render content_blocks into (visible_text, thinking_text)."""
+    """Render content_blocks into (visible_text, thinking_text). Tool-call
+    blocks are neither - their names come from tool_names()."""
     vis, think = [], []
     for b in blocks if isinstance(blocks, list) else []:
         if isinstance(b, dict):
             t = b.get("type", "")
+            if t == "tool_calls":
+                continue
             txt = b.get("text") or b.get("content") or ""
             if not txt and t == "image_url":
                 txt = "[image]"
@@ -541,6 +544,58 @@ def blocks_to_text(blocks):
                 txt = json.dumps(txt, ensure_ascii=False)[:400]
             (think if t in ("thinking", "reasoning") else vis).append(txt)
     return "\n\n".join(vis), "\n\n".join(think)
+
+
+def tool_names(blocks):
+    """Names of the tools a reply called, in order, without repeats."""
+    names = []
+    for b in blocks if isinstance(blocks, list) else []:
+        if isinstance(b, dict) and b.get("type") == "tool_calls" \
+                and isinstance(b.get("content"), list):
+            for call in b["content"]:
+                fn = call.get("function") if isinstance(call, dict) else None
+                if isinstance(fn, dict) and fn.get("name") \
+                        and fn["name"] not in names:
+                    names.append(fn["name"])
+    return ", ".join(names)
+
+
+def file_extracts(files):
+    """(kind, name, url) triples for a message's `files` - where the API keeps
+    attachments (documents, images, other files), as site-relative URLs. The
+    file itself is served one segment further than the record (/content)."""
+    out = []
+    for f in files if isinstance(files, list) else []:
+        if not isinstance(f, dict):
+            continue
+        t = str(f.get("type") or f.get("media") or "file").lower()
+        kind = "image" if t == "image" else "audio" if t == "audio" else "file"
+        url = f.get("url")
+        if isinstance(url, str) and url.startswith("/api/v1/files/") \
+                and not url.endswith("/content"):
+            url = API.rsplit("/api/", 1)[0] + url + "/content"
+        out.append((kind, f.get("name") or f.get("filename") or "file", url))
+    return out
+
+
+def message_parts(m):
+    """(visible_text, thinking_text, tool_names, attachments) for ONE message
+    node, read from where the API actually keeps them. The batch reply is
+    merged under `content_detail`: `content` (prompts - later prompts live
+    ONLY here, not on the node), `content_blocks` (replies: text / reasoning
+    / tool_calls) and `files` (attachments). The node's own fields are the
+    fallback. (The desktop port read none of this - see TECHNICAL_NOTES §18.)"""
+    cm = m.get("content_detail") or {}
+    blocks = cm.get("content_blocks") or m.get("content_blocks") or []
+    vis, think = blocks_to_text(blocks)
+    if not vis:
+        for holder in (cm, m):
+            if isinstance(holder.get("content"), str) and holder["content"]:
+                vis = holder["content"]
+                break
+    return (vis, think, tool_names(blocks),
+            attachment_extracts(blocks)
+            + file_extracts(cm.get("files") or m.get("files")))
 
 
 def _block_url(b, key):
@@ -865,11 +920,7 @@ def render_chat(chat_meta, detail, outdir):
         fh.write(f"- updated: {pt_time(chat_meta.get('updated_at'))}\n\n---\n\n")
         for k in order:
             m = messages.get(k, {})
-            cm = m.get("content_detail") or {}
-            blocks = cm.get("content_blocks") or m.get("content_blocks") or []
-            vis, think = blocks_to_text(blocks)
-            if not vis and isinstance(m.get("content"), str):
-                vis = m["content"]
+            vis, think, tools, _atts = message_parts(m)
             if not vis and not think:
                 continue
             n += 1
@@ -878,6 +929,8 @@ def render_chat(chat_meta, detail, outdir):
                      f"{'  (' + tstamp + ')' if tstamp else ''}\n\n")
             if think:
                 fh.write(f"<details><summary>thinking</summary>\n\n{think[:4000]}\n\n</details>\n\n")
+            if tools:
+                fh.write(f"> tools used: {tools}\n\n")
             if vis:
                 fh.write(vis + "\n\n")
     return fname, n
@@ -985,18 +1038,15 @@ def run_brief(args):
     rows = []
     for k in linearize(messages):
         m = messages.get(k, {})
-        cm = m.get("content_detail") or {}
-        blocks = cm.get("content_blocks") or m.get("content_blocks") or []
-        vis, think = blocks_to_text(blocks)
-        if not vis and isinstance(m.get("content"), str):
-            vis = m["content"]
+        vis, think, tools, atts = message_parts(m)
         if not vis and not think:
             continue
         rows.append({
             "role": (m.get("role") or "?").upper(),
             "text": vis,
             "think": think,
-            "atts": attachment_extracts(blocks),
+            "tools": tools,
+            "atts": atts,
         })
     if not rows:
         print("This chat has no message content to distill.")

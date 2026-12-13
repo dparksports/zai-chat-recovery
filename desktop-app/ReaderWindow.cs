@@ -214,22 +214,23 @@ internal sealed class ReaderView : UserControl
         }
         top.Children.Add(toolbar);
 
-        // attachment repair strip: visible only while something is actually
-        // missing, one verb, gone when done (the old Photos & files tab)
+        // repair strip: visible only while something is actually missing,
+        // one verb, gone when done (the old Photos & files tab). Since
+        // v2026.12.23 it has a second job: chats saved WITHOUT their replies
+        // by the broken versions - "Update from website" fetches those whole.
         var missingTotal = _all.Sum(s => s.MissingAtts);
-        if (missingTotal > 0)
+        var replyless = _all.Count(s => s.Replyless);
+        if (missingTotal > 0 || replyless > 0)
         {
             _attsStrip.Background = Ui.Brush(Ui.InfoBg);
             var stripRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-            _attsStripText.Text = missingTotal == 1
-                ? "1 file is missing - its link on the website expired."
-                : $"{missingTotal} files are missing - their links on the website expired.";
+            _attsStripText.Text = RepairStripText(missingTotal, replyless);
             stripRow.Children.Add(_attsStripText);
             _attsStripBtn.VerticalAlignment = VerticalAlignment.Center;
             stripRow.Children.Add(_attsStripBtn);
             _attsStrip.Child = stripRow;
             _attsStrip.IsVisible = true;
-            ToolTip.SetTip(_attsStripBtn, "Re-download the missing files from the website into this backup");
+            ToolTip.SetTip(_attsStripBtn, "Fetch what this backup is missing from the website");
             top.Children.Add(_attsStrip);
         }
 
@@ -426,13 +427,28 @@ internal sealed class ReaderView : UserControl
         catch { }
     }
 
+    /// <summary>What the repair strip says. Its own method so the UI smoke
+    /// can check every combination with numbers.</summary>
+    internal static string RepairStripText(int missing, int replyless) => (missing, replyless) switch
+    {
+        (_, 0) => missing == 1
+            ? "1 file is missing - its link on the website expired."
+            : $"{missing} files are missing - their links on the website expired.",
+        (0, 1) => "This chat was saved without its replies - an earlier version could not read them.",
+        (0, _) => $"{replyless} chats were saved without their replies - an earlier version could not read them.",
+        _ => $"{replyless} chats were saved without their replies, and {missing} files are missing - an earlier version could not read them.",
+    };
+
     /// <summary>Re-download missing attachments into the CURRENT backup, then
     /// re-stamp its integrity manifest so "Check my backups" stays green.
-    /// (The repair half of the old Photos & files tab.)</summary>
+    /// Chats saved without their replies are fetched whole. (The repair half
+    /// of the old Photos & files tab.)</summary>
     private async Task UpdateMissingFromWebsiteAsync()
     {
         UpdatesStarted++;   // UI smoke: proves whether a click got this far
-        if (_attsBusy || _all.Sum(s => s.MissingAtts) == 0) return;
+        if (_attsBusy) return;
+        var todo = _all.Where(s => s.MissingAtts > 0 || s.Replyless).ToList();
+        if (todo.Count == 0) return;
         _attsBusy = true;
         _attsStripBtn.IsEnabled = false;
         try
@@ -454,7 +470,6 @@ internal sealed class ReaderView : UserControl
                     return;
                 }
             }
-            var todo = _all.Where(s => s.MissingAtts > 0).ToList();
             int files = 0, failed = 0;
             for (int i = 0; i < todo.Count; i++)
             {
@@ -553,6 +568,14 @@ internal sealed class ReaderView : UserControl
             _msgs.Children.Add(Bubble(v));
         _scroller.Offset = Vector.Zero;
         _scroller.ScrollToEnd();
+    }
+
+    // UI smoke only: show one chat in the real reader and report how many
+    // message bubbles it produced
+    internal int ShowForSmoke(ChatSummary s)
+    {
+        Show(s);
+        return _msgs.Children.Count;
     }
 
     private Control Bubble(MessageView v)

@@ -102,7 +102,7 @@ internal static class BrowserMatrix
     }
 }
 
-internal sealed record AttachmentExtract(string Kind, string? Url, string? Name);
+internal sealed record AttachmentExtract(string Kind, string? Url, string? Name, long Size = 0);
 
 /// <summary>Minimal LevelDB .ldb reader: footer -> index block -> per-block
 /// Snappy decompression. Chrome compacts localStorage out of the raw-readable
@@ -736,7 +736,16 @@ internal static class Recovery
         List<AttachmentExtract> Attachments)
     {
         public List<AttachmentView> Saved { get; } = new();
+        /// <summary>Tool calls in full (name, arguments, results) - the
+        /// reader shows names only; this keeps the "lossless copy" honest.</summary>
+        public JsonNode? ToolDetail { get; set; }
     }
+
+    // self-test hooks (nothing else uses them): stand-ins for the two network
+    // steps of a save, so the parse-and-write path can be exercised offline
+    // against the API's real shapes (--save-selftest)
+    internal static Func<string, IEnumerable<string>, Task<Dictionary<string, JsonElement>>>? BatchOverride;
+    internal static Func<string, Task<byte[]>>? DownloadOverride;
 
     internal static BlockRender RenderBlocks(JsonElement? blocks)
     {
@@ -796,12 +805,127 @@ internal static class Recovery
         }
     }
 
+    /// <summary>Everything one message is made of, read from where the API
+    /// actually keeps it. The batch reply for a message is a full message
+    /// object: <c>content</c> (prompts), <c>content_blocks</c> (replies: text,
+    /// reasoning, tool_calls) and <c>files</c> (attachments, as site-relative
+    /// URLs). The desktop port looked for the block array under a name the API
+    /// does not use, inside that object - found nothing, and dropped every
+    /// assistant reply: 59 chats were reported "saved" as 59 lone prompts
+    /// (2026-12-13). A bare block array on the node is still accepted: that is
+    /// the shape the port had assumed.</summary>
+    internal sealed record MessageParts(string Text, string Think, string Tools, JsonNode? ToolDetail,
+        List<AttachmentExtract> Attachments);
+
+    internal static MessageParts ReadMessage(JsonElement node)
+    {
+        JsonElement? detail = null;
+        foreach (var holder in new[] { "content_detail", "content_detail_v" })
+            if (node.TryGetProperty(holder, out var h) && h.ValueKind == JsonValueKind.Object) { detail = h; break; }
+        var blocks = ContentBlocks(node, detail);
+        var br = RenderBlocks(blocks);
+        string text = br.Vis;
+        if (text.Length == 0)
+            text = Str(node, "content") ?? (detail is { } d ? Str(d, "content") : null) ?? "";
+        var atts = new List<AttachmentExtract>(br.Attachments);
+        if (detail is { } dd) atts.AddRange(FilesOf(dd));
+        return new MessageParts(text, br.Think, br.Tools, ToolDetailOf(blocks), atts);
+    }
+
+    /// <summary>The block array, wherever a version of the API has put it.</summary>
+    private static JsonElement? ContentBlocks(JsonElement node, JsonElement? detail)
+    {
+        if (detail is { } d)
+        {
+            if (d.TryGetProperty("content_blocks", out var b1) && b1.ValueKind == JsonValueKind.Array) return b1;
+            if (d.TryGetProperty("content_detail_v", out var b2) && b2.ValueKind == JsonValueKind.Array) return b2;
+        }
+        if (node.TryGetProperty("content_blocks", out var b3) && b3.ValueKind == JsonValueKind.Array) return b3;
+        if (node.TryGetProperty("content_detail_v", out var b4) && b4.ValueKind == JsonValueKind.Array) return b4;
+        return null;
+    }
+
+    /// <summary>Attachments of one message, from the batch reply's `files`:
+    /// type doc / file / image / audio, a name, and a URL RELATIVE to the site
+    /// (/api/v1/files/…). Resolved here, so the downloader only ever sees an
+    /// absolute z.ai URL and the host-scoped auth rule stays simple.</summary>
+    /// <summary>http(s), and nothing else. A site path like /api/v1/… parses
+    /// as a *file* URI on .NET ("absolute", IsFile) - so "is it absolute?" is
+    /// the wrong question to ask of a URL that may be relative.</summary>
+    private static bool IsHttpUrl(string s) =>
+        Uri.TryCreate(s, UriKind.Absolute, out var u) && (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps);
+
+    private static List<AttachmentExtract> FilesOf(JsonElement detail)
+    {
+        var list = new List<AttachmentExtract>();
+        if (!detail.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array) return list;
+        foreach (var f in files.EnumerateArray())
+        {
+            if (f.ValueKind != JsonValueKind.Object) continue;
+            string? url = Str(f, "url");
+            if (string.IsNullOrEmpty(url) && f.TryGetProperty("file", out var meta) && meta.ValueKind == JsonValueKind.Object
+                && meta.TryGetProperty("meta", out var m2) && m2.ValueKind == JsonValueKind.Object)
+                url = Str(m2, "cdn_url");
+            // site-relative and already rooted at /api/v1: resolve against the
+            // ORIGIN, not against the API base (…/api/v1/api/v1/…)
+            if (!string.IsNullOrEmpty(url) && !IsHttpUrl(url))
+                url = new Uri(Api).GetLeftPart(UriPartial.Authority) + "/" + url.TrimStart('/');
+            // `/api/v1/files/{id}` serves the file's JSON RECORD (~600 bytes) -
+            // the file itself is one segment further. Found the hard way: the
+            // first real save stored eight such records as "8 attachments".
+            if (url is not null && url.Contains("/api/v1/files/", StringComparison.Ordinal)
+                && !url.EndsWith("/content", StringComparison.Ordinal))
+                url += "/content";
+            string kind = (Str(f, "type") ?? Str(f, "media") ?? "file").ToLowerInvariant() switch
+            {
+                "image" => "image",
+                "audio" => "audio",
+                _ => "file",
+            };
+            long size = f.TryGetProperty("size", out var sz) && sz.ValueKind == JsonValueKind.Number ? sz.GetInt64() : 0;
+            list.Add(new AttachmentExtract(kind, url, Str(f, "name") ?? Str(f, "filename"), size));
+        }
+        return list;
+    }
+
+    /// <summary>Tool calls in full: name, arguments, and what the tool
+    /// returned. The transcript shows names only ("tools used: search"); the
+    /// results a reply was built on are context worth keeping.</summary>
+    private static JsonNode? ToolDetailOf(JsonElement? blocks)
+    {
+        if (blocks is not { ValueKind: JsonValueKind.Array } arr) return null;
+        JsonArray? calls = null;
+        foreach (var b in arr.EnumerateArray())
+        {
+            if (Str(b, "type") != "tool_calls" || !b.TryGetProperty("content", out var content)
+                || content.ValueKind != JsonValueKind.Array)
+                continue;
+            foreach (var call in content.EnumerateArray())
+            {
+                if (!call.TryGetProperty("function", out var fn) || fn.ValueKind != JsonValueKind.Object) continue;
+                string? name = Str(fn, "name");
+                if (name is null) continue;
+                calls ??= new JsonArray();
+                var o = new JsonObject { ["name"] = name };
+                if (fn.TryGetProperty("arguments", out var args)) o["arguments"] = JsonNode.Parse(args.GetRawText());
+                if (b.TryGetProperty("results", out var results)) o["results"] = JsonNode.Parse(results.GetRawText());
+                calls.Add(o);
+            }
+        }
+        return calls;
+    }
+
     internal static string? Str(JsonElement o, string k) =>
         o.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     private static string ExtensionOf(string source, string kind)
     {
-        var ext = Path.GetExtension(new Uri(source, UriKind.RelativeOrAbsolute).GetComponents(UriComponents.Path, UriFormat.Unescaped));
+        // A plain file name is a RELATIVE uri, and GetComponents refuses those
+        // (it threw on the first real attachment this path ever saw).
+        string path = Uri.TryCreate(source, UriKind.Absolute, out var absolute)
+            ? absolute.GetComponents(UriComponents.Path, UriFormat.Unescaped)
+            : source;
+        var ext = Path.GetExtension(path);
         if (string.IsNullOrEmpty(ext))
             ext = kind switch { "image" => ".png", "audio" => ".mp3", _ => ".bin" };
         return ext.Length > 1 && ext.Length <= 6 ? ext : ".bin";
@@ -857,7 +981,9 @@ internal static class Recovery
             foreach (var p in messagesEl.EnumerateObject())
                 messages[p.Name] = JsonSerializer.Deserialize<JsonElement>(p.Value.GetRawText());
 
-        var content = await GetMessagesBatchAsync(id, messages.Keys);
+        var content = BatchOverride is not null
+            ? await BatchOverride(id, messages.Keys)
+            : await GetMessagesBatchAsync(id, messages.Keys);
         foreach (var (k, cm) in content)
         {
             if (!messages.TryGetValue(k, out var node)) continue;
@@ -866,7 +992,7 @@ internal static class Recovery
             {
                 jw.WriteStartObject();
                 foreach (var prop in node.EnumerateObject()) prop.WriteTo(jw);
-                jw.WritePropertyName("content_detail_v");
+                jw.WritePropertyName("content_detail");   // the API's own name for it (the Python CLI uses the same)
                 cm.WriteTo(jw);
                 jw.WriteEndObject();
             }
@@ -881,16 +1007,14 @@ internal static class Recovery
         {
             if (!messages.TryGetValue(k, out var m)) continue;
             string role = m.TryGetProperty("role", out var r2) && r2.ValueKind == JsonValueKind.String ? r2.GetString() ?? "?" : "?";
-            JsonElement? blocks = m.TryGetProperty("content_detail_v", out var cd) ? cd : null;
-            var br = RenderBlocks(blocks);
-            var vis = br.Vis;
-            var think = br.Think;
-            if (vis.Length == 0 && m.TryGetProperty("content", out var c2) && c2.ValueKind == JsonValueKind.String)
-                vis = c2.GetString() ?? "";
-            if (vis.Length == 0 && think.Length == 0 && br.Tools.Length == 0 && br.Attachments.Count == 0) continue;
+            var parts = ReadMessage(m);
+            if (parts.Text.Length == 0 && parts.Think.Length == 0 && parts.Tools.Length == 0 && parts.Attachments.Count == 0) continue;
             n++;
-            string stamp = m.TryGetProperty("timestamp", out var ts) ? PtTimeMs(ts.GetInt64()) : "";
-            rows.Add(new Row(role.ToUpperInvariant(), stamp, vis, think, br.Tools, br.Attachments));
+            string stamp = m.TryGetProperty("timestamp", out var ts) && ts.ValueKind == JsonValueKind.Number ? PtTimeMs(ts.GetInt64()) : "";
+            rows.Add(new Row(role.ToUpperInvariant(), stamp, parts.Text, parts.Think, parts.Tools, parts.Attachments)
+            {
+                ToolDetail = parts.ToolDetail,
+            });
         }
 
         // download attachments now, while the session sign-in is alive
@@ -914,9 +1038,16 @@ internal static class Recovery
                 try
                 {
                     var rel = $"{attDir.Replace('\\', '/')}/{seq:000}_{fileName}";
-                    var bytes = await ApiDownloadAsync(a.Url, Token!);
+                    var bytes = DownloadOverride is not null
+                        ? await DownloadOverride(a.Url)
+                        : await ApiDownloadAsync(a.Url, Token!);
                     if (bytes.Length == 0 || bytes.Length > 200L * 1024 * 1024)
                         throw new HttpRequestException("empty or oversized download");
+                    // The website states each file's size. A body of another
+                    // length is not the file - and must never be stored as if
+                    // it were: it goes down as missing, to be fetched again.
+                    if (a.Size > 0 && bytes.Length != a.Size)
+                        throw new HttpRequestException($"download is {bytes.Length:N0} bytes, the website says {a.Size:N0}");
                     Directory.CreateDirectory(Path.Combine(outDir, attDir));
                     await File.WriteAllBytesAsync(Path.Combine(outDir, rel.Replace('/', Path.DirectorySeparatorChar)), bytes);
                     row.Saved.Add(new AttachmentView(a.Kind, rel, fileName, bytes.Length, false));
@@ -970,6 +1101,7 @@ internal static class Recovery
                 ["thinking"] = row.Think,
                 ["tools"] = row.Tools,
             };
+            if (row.ToolDetail is not null) o["tool_calls"] = row.ToolDetail;
             if (row.Saved.Count > 0)
             {
                 var aa = new JsonArray();
@@ -986,7 +1118,7 @@ internal static class Recovery
         await File.WriteAllTextAsync(Path.Combine(outDir, $"{id}.json"),
             new JsonObject
             {
-                ["schema"] = "zai-recovery/2",
+                ["schema"] = "zai-recovery/3",
                 ["id"] = id,
                 ["title"] = title,
                 ["updated_at"] = meta.TryGetProperty("updated_at", out var ua3) && ua3.ValueKind == JsonValueKind.Number ? ua3.GetInt64() : 0,
@@ -1048,6 +1180,11 @@ internal static class Recovery
         throw new HttpRequestException("download failed (redirect loop or no location)");
     }
 
+    /// <summary>Does the chat's message tree hold anything at all?</summary>
+    private static bool HasTreeNodes(JsonElement detail) =>
+        detail.TryGetProperty("chat", out var ch) && ch.TryGetProperty("history", out var h)
+        && h.TryGetProperty("messages", out var ms) && ms.ValueKind == JsonValueKind.Object && ms.EnumerateObject().Any();
+
     public sealed record RecoverySummary(int Done, int Failed, string OutDir, string MostRecentTitle, int Attachments);
 
     public static async Task<RecoverySummary> RecoverAllAsync(string outDir, int limit,
@@ -1074,6 +1211,11 @@ internal static class Recovery
             {
                 var detail = await GetChatDetailAsync(id);
                 var (fname, n, nAtt) = await RenderChatAsync(c, detail, outDir);
+                // messages on the website but nothing written = a degraded
+                // reply (rate limit, timeout): that chat is NOT saved, and
+                // must not be counted as saved
+                if (n == 0 && HasTreeNodes(detail))
+                    throw new HttpRequestException("no message content came back (possibly rate-limited)");
                 done++;
                 totalAtt += nAtt;
                 indexLines.Add($"- [{title}]({fname}) - {n} messages, updated {upd}");
@@ -1106,7 +1248,13 @@ internal static class Recovery
 // ---------------------------------------------------------------------------
 
 internal sealed record ChatSummary(string Id, string Title, string UpdatedText, int Messages, string JsonPath,
-    int SavedAtts = 0, int MissingAtts = 0);
+    int SavedAtts = 0, int MissingAtts = 0, int Replies = 0)
+{
+    /// <summary>Messages but not one assistant reply: a backup made by a
+    /// version that could not read replies (every desktop save before
+    /// v2026.12.23 - see SaveSelfTest). Such a chat needs saving again.</summary>
+    public bool Replyless => Messages > 0 && Replies == 0;
+}
 
 internal sealed record MessageView(string Role, string Stamp, string Text, string Thinking, string Tools,
     List<AttachmentView> Attachments);
@@ -1135,7 +1283,7 @@ internal static class BackupReader
                 long upd = r.TryGetProperty("updated_at", out var u) && u.ValueKind == JsonValueKind.Number
                     ? u.GetInt64() : 0;
                 int count = 0;
-                int savedAtts = 0, missingAtts = 0;
+                int savedAtts = 0, missingAtts = 0, replies = 0;
                 if (r.TryGetProperty("messages", out var ms))
                 {
                     if (ms.ValueKind == JsonValueKind.Array)
@@ -1144,17 +1292,29 @@ internal static class BackupReader
                         // attachment health rides along with the same parse -
                         // python-schema backups have no records and read as zero
                         foreach (var m in ms.EnumerateArray())
+                        {
+                            if (Recovery.Str(m, "role") is { } role && role.Equals("ASSISTANT", StringComparison.OrdinalIgnoreCase)) replies++;
                             if (m.TryGetProperty("attachments", out var aa) && aa.ValueKind == JsonValueKind.Array)
                                 foreach (var a in aa.EnumerateArray())
                                     if (a.TryGetProperty("missing", out var mi) && mi.ValueKind == JsonValueKind.True) missingAtts++;
                                     else savedAtts++;
+                        }
                     }
                     else if (ms.ValueKind == JsonValueKind.Object) count = ms.EnumerateObject().Count();
                 }
                 else if (r.TryGetProperty("chat", out var ch) && ch.TryGetProperty("history", out var h)
                          && h.TryGetProperty("messages", out var m2) && m2.ValueKind == JsonValueKind.Object)
+                {
                     count = m2.EnumerateObject().Count();
-                list.Add(new ChatSummary(id, title, Recovery.PtTimeMs(upd), count, f, savedAtts, missingAtts));
+                    // the tree holds every branch, incl. abandoned ones; count
+                    // replies on the branch the reader will show
+                    var tree = new Dictionary<string, JsonElement>();
+                    foreach (var p in m2.EnumerateObject()) tree[p.Name] = p.Value.Clone();
+                    foreach (var k in Recovery.Linearize(tree))
+                        if (tree.TryGetValue(k, out var node) && Recovery.Str(node, "role") is { } role
+                            && role.Equals("assistant", StringComparison.OrdinalIgnoreCase)) replies++;
+                }
+                list.Add(new ChatSummary(id, title, Recovery.PtTimeMs(upd), count, f, savedAtts, missingAtts, replies));
             }
             catch (Exception) { /* not one of ours */ }
         }
@@ -1203,20 +1363,15 @@ internal static class BackupReader
                 {
                     if (!messages.TryGetValue(k, out var m)) continue;
                     string role = m.TryGetProperty("role", out var ro) ? (ro.GetString() ?? "?").ToUpperInvariant() : "?";
-                    string stamp = m.TryGetProperty("timestamp", out var ts) ? Recovery.PtTimeMs(ts.GetInt64()) : "";
-                    JsonElement? blocks = null;
-                    if (m.TryGetProperty("content_detail", out var cd) && cd.ValueKind == JsonValueKind.Object
-                        && cd.TryGetProperty("content_blocks", out var cb)) blocks = cb;
-                    else if (m.TryGetProperty("content_blocks", out var cb2)) blocks = cb2;
-                    var br = Recovery.RenderBlocks(blocks);
-                    var vis = br.Vis;
-                    if (vis.Length == 0 && m.TryGetProperty("content", out var c2) && c2.ValueKind == JsonValueKind.String)
-                        vis = c2.GetString() ?? "";
-                    var atts = br.Attachments
+                    string stamp = m.TryGetProperty("timestamp", out var ts) && ts.ValueKind == JsonValueKind.Number ? Recovery.PtTimeMs(ts.GetInt64()) : "";
+                    // one reader for both formats: later prompts live only in
+                    // the batch reply, not on the node
+                    var parts = Recovery.ReadMessage(m);
+                    var atts = parts.Attachments
                         .Select(a => new AttachmentView(a.Kind, null, a.Name ?? "attachment", 0, true))
                         .ToList();
-                    if (vis.Length == 0 && br.Think.Length == 0 && atts.Count == 0) continue;
-                    views.Add(new MessageView(role, stamp, vis, br.Think, br.Tools, atts));
+                    if (parts.Text.Length == 0 && parts.Think.Length == 0 && atts.Count == 0) continue;
+                    views.Add(new MessageView(role, stamp, parts.Text, parts.Think, parts.Tools, atts));
                 }
                 if (views.Count > 0) return views;
             }
