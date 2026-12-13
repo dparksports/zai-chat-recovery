@@ -56,6 +56,29 @@ otherwise.
   Per-file scanning also catches everything (not just `IOException`) —
   macOS TCC denials surface as `UnauthorizedAccessException` and one
   unreadable file must not sink the scan into a generic error.
+- **The launch-context trap (2026-12-13, live incident — the real cause of
+  five failed "fixes"):** on current macOS (seen on 27.2), TCC classifies a
+  browser's profile folder as *data from other apps*. A process launched by
+  Finder/`open` gets `Operation not permitted` on
+  `~/Library/Application Support/BraveSoftware/Brave-Browser` (the parent
+  folder lists fine; `stat` on the folder succeeds, `opendir`/`open` do not),
+  and macOS never prompts for it — its own wording is "tried to access your
+  data from other apps and was blocked. You can manage this at any time in
+  Files & Folders settings" (`kTCCServiceSystemPolicyAppData`). A terminal
+  whose parent app holds that grant is **exempt**, so every terminal-run
+  test found the sign-ins and passed while the user's window found nothing.
+  The scan's silent skip then reported zero candidates and the app said
+  "Sign in first". Now: `BrowserMatrix`/`FindTokenCandidates` record an
+  off-limits browser in `Recovery.BlockedBrowsers`; `QueryWebsiteNowAsync`
+  returns an explicit `Recovery.Outcome` (`Ok` / `AccessBlocked` /
+  `RateLimited` / `Unreachable` / `NoWorkingSignIn` / `NothingFound` /
+  `PastedSignInRejected`) instead of collapsing every failure into `null`;
+  the hero shows "This Mac is keeping Brave's sign-in private" with a button
+  that opens Privacy & Security, plus **Paste sign-in instead** (chat.z.ai →
+  developer console → `copy(localStorage.token)`; kept in memory for the
+  session only) for anyone who will not change settings. **Rule:** verify
+  anything touching discovery in the app's real launch context —
+  `open -a ZaiChatRecovery.app --args --check` — never from a terminal.
 
 ## 2. API
 
@@ -85,7 +108,11 @@ so real downloads are unaffected.
 The CDN (Alibaba ESA fronting an Open-WebUI-derived backend) also rate-limits
 aggressive polling — pace requests and treat "no content" responses as
 transient. **429 handling (2026-12-15):** `ApiSendAsync` honors `Retry-After`
-(or 8s/16s backoff) and retries twice before failing, and candidate
+(capped at 10 s — the server's number is a suggestion, and an uncapped
+wait parks the window on "Checking…"; 4 s/8 s when the header is absent)
+and retries twice before failing; each API request carries a 30 s timeout,
+and a non-HTTP failure (timeout, no connection, DNS) is its own
+`Unreachable` outcome that stops the candidate loop, and candidate
 validations pace 1.2s apart — repeated button presses were tripping the
 limiter and surfacing as a generic "couldn't reach chat.z.ai" instead of
 "the site is limiting rapid check-ins". `PlainError` maps 429 to that plain
@@ -223,7 +250,9 @@ Avalonia gotchas paid for in bug reports, so you don't have to:
 ## 7. Command-line reference
 
 Desktop app: `--selftest` (headless engine + graphics probe), `--brief-selftest`
-(offline handoff-brief checks — no token scan, no network), `--open-reader
+(offline handoff-brief checks — no token scan, no network), `--check` (the
+Recover tab's check button, headless — outcome in `%TEMP%/zai-check.txt`;
+launch the .app with it to see what the *window* sees), `--open-reader
 <folder>`, `--fetch-attachments <chat.json>`, `--restore <chat.json>`,
 `--reopen-page <folder>` (build the reopen page for any backup folder,
 headless — path is left in `%TEMP%/zai-reopenpage.txt`).

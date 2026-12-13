@@ -346,14 +346,29 @@ def ldb_snappy_blocks(path):
         return
 
 
+# Browsers found on this machine whose data the OS refused to let this script
+# read. macOS keeps other apps' data private ("Operation not permitted" on the
+# browser's profile folder); a silent skip used to print "no candidate tokens
+# found" and send the user after a sign-in problem they did not have.
+ACCESS_BLOCKED = []
+
+
 def find_token_candidates():
     """Scan Chromium local-storage leveldb files for JWT-shaped tokens.
 
     Returns candidates sorted best-first: real (non-guest) identities first,
     then by most recently written file and highest byte offset (latest write).
     """
+    ACCESS_BLOCKED.clear()
     found = []
     for root, name in browser_roots():
+        try:
+            os.listdir(root)          # installed, and we may look inside?
+        except PermissionError:
+            ACCESS_BLOCKED.append(name)   # installed, but off-limits: say so
+            continue
+        except OSError:
+            continue
         for prof in (glob.glob(os.path.join(root, "User Data", "*", "Local Storage", "leveldb"))
                      + glob.glob(os.path.join(root, "*", "Local Storage", "leveldb"))):
             profile = os.path.basename(os.path.dirname(os.path.dirname(prof)))
@@ -400,6 +415,9 @@ def find_token_candidates():
                 continue
             try:
                 data = open(db, "rb").read()
+            except PermissionError:
+                ACCESS_BLOCKED.append("Firefox")
+                continue
             except OSError:
                 continue
             hits = set()
@@ -422,6 +440,18 @@ def find_token_candidates():
         dedup.add(c["token"])
         out.append(c)
     return out
+
+
+def _blocked_hint():
+    """Name the permission problem - never let it read as "sign in first"."""
+    if not ACCESS_BLOCKED:
+        return
+    print(f"\nThis computer would not let the script read {', '.join(ACCESS_BLOCKED)}'s data, "
+          "so it could not look for your sign-in there.")
+    if sys.platform == "darwin":
+        print("macOS keeps browser data private. Allow the app running this script (your Terminal)"
+              " under System Settings > Privacy & Security > Files & Folders (or Full Disk Access),"
+              " then rerun - or pass the sign-in with --token.")
 
 
 def validate_token(tok):
@@ -880,6 +910,7 @@ def resolve_token(tok_arg):
         return None, "rejected"
     print("Looking for a chat.z.ai session token in local browser storage...")
     cands = find_token_candidates()
+    _blocked_hint()
     if not cands:
         print("  no candidate tokens found in any Chromium browser profile.")
     offline = None

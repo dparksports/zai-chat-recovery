@@ -21,8 +21,13 @@ internal static class BrowserMatrix
 {
     /// <summary>All Chromium-family "Local Storage/leveldb" directories, any OS.
     /// Layout: Windows nests profiles under "User Data"; macOS/Linux put them
-    /// directly under the browser root; snap Chromium lives under ~/snap.</summary>
-    public static IEnumerable<(string leveldbDir, string label)> ChromiumLeveldbs()
+    /// directly under the browser root; snap Chromium lives under ~/snap.
+    /// <paramref name="onBlocked"/> receives the browser's name when it is
+    /// installed here but the OS refused to let us look inside. That is a
+    /// permission problem, NOT "no sign-in": macOS keeps other apps' data
+    /// private ("Operation not permitted" on the profile folder) and never
+    /// says so unless we do.</summary>
+    public static IEnumerable<(string leveldbDir, string label)> ChromiumLeveldbs(Action<string>? onBlocked = null)
     {
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var roots = new List<(string root, string name, bool userDataLayer)>();
@@ -62,7 +67,8 @@ internal static class BrowserMatrix
             if (!Directory.Exists(profileParent)) continue;
             string[] profiles;
             try { profiles = Directory.GetDirectories(profileParent); }
-            catch (Exception) { continue; }   // unreadable browser root: skip it
+            catch (UnauthorizedAccessException) { onBlocked?.Invoke(name); continue; }   // installed, but off-limits
+            catch (Exception) { continue; }   // unreadable for another reason: skip it
             foreach (var prof in profiles)
             {
                 var nm = Path.GetFileName(prof);
@@ -394,14 +400,20 @@ internal static class Recovery
     public static List<TokenCandidate> FindTokenCandidates()
     {
         var found = new List<TokenCandidate>();
-        foreach (var (leveldb, label) in BrowserMatrix.ChromiumLeveldbs())
+        BlockedBrowsers = new();
+        // An off-limits browser must be REMEMBERED, not just skipped: a silent
+        // skip made the scan report zero sign-ins, and the app then told the
+        // user to sign in - for a problem only a macOS setting could fix.
+        void Block(string browser)
         {
-            // a profile the OS refuses to enumerate (macOS TCC denial, files
-            // mid-rewrite) must be skipped quietly, not abort the whole scan
-            // into a generic "couldn't check" error
+            if (!BlockedBrowsers.Contains(browser)) BlockedBrowsers.Add(browser);
+        }
+        foreach (var (leveldb, label) in BrowserMatrix.ChromiumLeveldbs(Block))
+        {
             string[] files;
             try { files = Directory.GetFiles(leveldb); }
-            catch (Exception) { continue; }
+            catch (UnauthorizedAccessException) { Block(label.Split('/')[0]); continue; }   // installed, but off-limits
+            catch (Exception) { continue; }   // locked or mid-rewrite: skip this profile
             foreach (var f in files)
             {
                 var name = Path.GetFileName(f);
@@ -427,7 +439,10 @@ internal static class Recovery
         foreach (var (sqlite, label) in BrowserMatrix.FirefoxStorage())
         {
             try { ScanFile(ReadAllSharing(sqlite), label, new FileInfo(sqlite).LastWriteTimeUtc.Ticks, 0, found); }
-            catch (IOException) { }
+            // an off-limits store is UnauthorizedAccessException, which the old
+            // IOException-only catch let escape into a whole-check failure
+            catch (UnauthorizedAccessException) { Block(label.Split('/')[0]); }
+            catch (Exception) { }
         }
         // best first: real (non-guest) identities, newest file, highest offset
         return found
@@ -460,7 +475,10 @@ internal static class Recovery
                 req.Headers.Accept.ParseAdd("application/json");
                 if (jsonBody is not null)
                     req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
-                using var resp = await Http.SendAsync(req);
+                // a stalled connection must not park the window for minutes
+                // (downloads keep the client's own, longer default)
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                using var resp = await Http.SendAsync(req, cts.Token);
                 if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308)
                 {
                     var loc = resp.Headers.Location;
@@ -476,8 +494,12 @@ internal static class Recovery
                 }
                 if ((int)resp.StatusCode == 429 && attempt < 3)
                 {
-                    var wait = resp.Headers.RetryAfter?.Delta
-                        ?? TimeSpan.FromSeconds(8 * attempt);   // 8s, then 16s
+                    // the server's Retry-After is a suggestion, not a license to
+                    // hang the window: an uncapped wait once sat on "Checking…"
+                    // for minutes, which is exactly how a button reads as dead
+                    var wait = resp.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(4 * attempt);
+                    if (wait > TimeSpan.FromSeconds(10)) wait = TimeSpan.FromSeconds(10);
+                    else if (wait < TimeSpan.FromSeconds(2)) wait = TimeSpan.FromSeconds(2);
                     await Task.Delay(wait);
                     break;   // rebuild request from scratch, same url
                 }
@@ -534,27 +556,40 @@ internal static class Recovery
     /// incident: Brave held two accounts, newest valid one wasn't the user's).</summary>
     public static List<string> LastFoundEmails { get; private set; } = new();
 
-    /// <summary>True when the last check gave up because the site was limiting
-    /// check-ins - the UI must show "wait a minute", NOT "sign in first"
-    /// (a 429 fails validation exactly like an expired token, and saying
-    /// "none of your sign-ins work" while the limiter is the cause is a lie).</summary>
-    public static bool ValidationWasBlocked { get; private set; }
+    /// <summary>Browsers installed on this machine whose saved sign-ins the OS
+    /// refused to let this app read (filled by FindTokenCandidates).</summary>
+    public static List<string> BlockedBrowsers { get; private set; } = new();
+
+    /// <summary>How the last check ended. The UI switches on this instead of
+    /// treating every null as "sign in first" - that collapse hid a macOS
+    /// permission block behind a sign-in message for five releases.</summary>
+    public enum CheckOutcome { Ok, AccessBlocked, RateLimited, Unreachable, NoWorkingSignIn, NothingFound, PastedSignInRejected }
+
+    public static CheckOutcome Outcome { get; private set; } = CheckOutcome.NothingFound;
 
     /// <summary>One on-demand query: find a working sign-in in browser storage,
     /// ask the website for the chat list, return just enough to compare with
     /// the newest backup. The only caller is a button press - the app never
-    /// runs this on its own. Null means no working non-guest sign-in.
+    /// runs this on its own. Null means "read Outcome".
     /// Validation is capped at 8 non-guest candidates: each try sends that
     /// token to chat.z.ai, and leveldb holds JWTs from unrelated sites too -
     /// validating the whole list would ship other sites' tokens there.</summary>
     public static async Task<WebsiteStatus?> QueryWebsiteNowAsync(Action<string>? log = null)
     {
-        ValidationWasBlocked = false;
         var all = FindTokenCandidates();
         LastFoundEmails = all.Select(c => c.Email)
             .Where(e => !e.StartsWith("guest-", StringComparison.Ordinal))
             .Distinct(StringComparer.Ordinal)
             .ToList();
+        // A browser we were not allowed to read outranks "sign in first": the
+        // working sign-in may well be the one behind that door.
+        CheckOutcome Failed() => BlockedBrowsers.Count > 0 ? CheckOutcome.AccessBlocked
+            : all.Count > 0 ? CheckOutcome.NoWorkingSignIn : CheckOutcome.NothingFound;
+        if (all.Count == 0)
+        {
+            Outcome = Failed();
+            return null;
+        }
         int tried = 0;
         foreach (var c in all)
         {
@@ -576,9 +611,18 @@ internal static class Recovery
                 {
                     // one limiter trip means more tries right now only make it
                     // worse - stop early and let the UI say "wait a minute"
-                    ValidationWasBlocked = true;
+                    Outcome = CheckOutcome.RateLimited;
                     log?.Invoke("  the site is limiting check-ins - stopping early");
-                    break;
+                    return null;
+                }
+                if (!LastAuthError.StartsWith("HttpRequestException: HTTP ", StringComparison.Ordinal))
+                {
+                    // not an answer from the site at all (timeout, no
+                    // connection, DNS): every other candidate hits the same
+                    // wall, and this is NOT "your sign-in expired"
+                    Outcome = CheckOutcome.Unreachable;
+                    log?.Invoke("  couldn't reach chat.z.ai - stopping early");
+                    return null;
                 }
                 // gentle pacing: repeated presses + immediate retries are what
                 // trips the site's rate limiter in the first place
@@ -586,19 +630,48 @@ internal static class Recovery
                 continue;
             }
             log?.Invoke($"Signed in as {AccountEmail}.");
-            var chats = await ListAllChatsAsync();
-            long newest = 0;
-            foreach (var ch in chats)
-                if (ch.TryGetProperty("updated_at", out var u) && u.ValueKind == JsonValueKind.Number
-                        && u.GetInt64() > newest)
-                    newest = u.GetInt64();
-            return new WebsiteStatus(AccountEmail ?? "(unknown)",
-                chats.Select(c => c.GetProperty("id").GetString() ?? "").ToList(), PtTimeMs(newest),
-                LastFoundEmails
-                    .Where(e => !string.Equals(e, AccountEmail, StringComparison.OrdinalIgnoreCase))
-                    .ToList());
+            Outcome = CheckOutcome.Ok;
+            return await WebsiteStatusForCurrentSignInAsync();
         }
+        Outcome = Failed();
         return null;
+    }
+
+    /// <summary>The no-permission path. The user copies the sign-in out of
+    /// their browser by hand (chat.z.ai -> developer console ->
+    /// <c>copy(localStorage.token)</c>) and pastes it here. It lives in
+    /// memory for this session only - never written to disk - and goes to
+    /// chat.z.ai alone (auth is host-scoped), exactly like a discovered one.</summary>
+    public static async Task<WebsiteStatus?> UsePastedSignInAsync(string pasted, Action<string>? log = null)
+    {
+        Outcome = CheckOutcome.PastedSignInRejected;
+        var token = pasted.Trim().Trim('"', '\'').Trim();
+        if (token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) token = token["Bearer ".Length..].Trim();
+        if (token.Length < 20 || token.Any(char.IsWhiteSpace)) return null;
+        if (!await TryUseTokenAsync(token))
+        {
+            if (LastAuthError.Contains("429")) Outcome = CheckOutcome.RateLimited;
+            else if (!LastAuthError.StartsWith("HttpRequestException: HTTP ", StringComparison.Ordinal)) Outcome = CheckOutcome.Unreachable;
+            return null;
+        }
+        log?.Invoke($"Using the pasted sign-in as {AccountEmail}.");
+        Outcome = CheckOutcome.Ok;
+        return await WebsiteStatusForCurrentSignInAsync();
+    }
+
+    private static async Task<WebsiteStatus> WebsiteStatusForCurrentSignInAsync()
+    {
+        var chats = await ListAllChatsAsync();
+        long newest = 0;
+        foreach (var ch in chats)
+            if (ch.TryGetProperty("updated_at", out var u) && u.ValueKind == JsonValueKind.Number
+                    && u.GetInt64() > newest)
+                newest = u.GetInt64();
+        return new WebsiteStatus(AccountEmail ?? "(unknown)",
+            chats.Select(c => c.GetProperty("id").GetString() ?? "").ToList(), PtTimeMs(newest),
+            LastFoundEmails
+                .Where(e => !string.Equals(e, AccountEmail, StringComparison.OrdinalIgnoreCase))
+                .ToList());
     }
 
     public static async Task<JsonElement> GetChatDetailAsync(string id)

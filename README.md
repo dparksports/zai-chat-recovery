@@ -59,6 +59,17 @@ The Mac blocks apps it doesn't recognize, including this one — that's Gatekeep
 
 **If "Open Anyway" doesn't appear:** make sure you did Step 1 first (the button only shows up after the Mac has blocked the app once), then close and reopen System Settings.
 
+### One more thing on newer macOS: allow access to your browser's sign-in
+
+Recent macOS keeps each app's data private from other apps. The app needs your OK **once** to read the sign-in your browser already saved for chat.z.ai (it reads nothing else there and changes nothing):
+
+1. Keep **ZaiChatRecovery in the Applications folder** (not in Downloads).
+2. If the app says *"This Mac is keeping Brave's sign-in private"*, press **Open Privacy & Security**.
+3. Under **Files & Folders**, switch on **ZaiChatRecovery**. Not listed there? Add it under **Full Disk Access** instead.
+4. Quit and reopen the app, then press **Check again**.
+
+Rather not change settings? Press **Paste sign-in instead** — the app walks you through copying the sign-in out of your browser yourself. It is used for that session only, never saved, and sent to chat.z.ai only.
+
 ## If you're worried right now
 
 ![Do and don't](assets/do-dont-tips.svg)
@@ -125,6 +136,7 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 |---|---|
 | "Sign in first" | Open chat.z.ai in your browser, log in (not as guest), come back and press **Try again**. If the app names accounts it found, none of them still work — log in fresh. |
 | "This account has no chats" / wrong account | Check the email at the top of the chat.z.ai website — Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in. If another account is named in the message, log in with that one on the website, then press Try again. |
+| "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Open Privacy & Security** → **Files & Folders** → switch on ZaiChatRecovery (or add it under Full Disk Access), quit and reopen the app. Or press **Paste sign-in instead**. |
 | "limiting check-ins" | You pressed a few times in a row — the website rate-limits. The app stops early, backs off, and tells you; wait a minute, then press Try again. While it checks, the line under the button shows what it's doing. |
 | "Couldn't check just now" (generic) | Look at Settings → Technical details: the `ERROR:` line names the real cause. If it mentions macOS permissions, grant the app Full Disk Access and retry. The app scans **all** browsers regardless of which is the system default. |
 | Mac says the app can't be opened | Follow **"Mac: how to open it the first time"** above — you approve the app once in Privacy & Security, then it opens normally. |

@@ -65,6 +65,8 @@ internal static class Program
             return SelfTest.Run();
         if (args.Contains("--brief-selftest", StringComparer.OrdinalIgnoreCase))
             return BriefSelfTest.Run();   // offline: brief builder only, no token scan, no network
+        if (args.Contains("--check", StringComparer.OrdinalIgnoreCase))
+            return CheckHeadless();       // a lone flag: the loop below only handles flags that take a value
         if (args.Contains("--ui-smoke", StringComparer.OrdinalIgnoreCase))
             return UiSmoke();
         for (int i = 0; i < args.Length - 1; i++)
@@ -125,6 +127,33 @@ internal static class Program
         catch (Exception ex)
         {
             WriteResult("zai-reopenpage.txt", new StringBuilder("EXCEPTION " + ex.Message));
+            return 3;
+        }
+    }
+
+    /// <summary>Headless run of the Recover tab's check - the exact code the
+    /// button runs, with its outcome written to %TEMP%/zai-check.txt. It exists
+    /// because a terminal is often EXEMPT from the OS's browser-data protection
+    /// while a Finder-launched app is not: a bug report from the window needs
+    /// this run the same way (launch the .app with --check), or the terminal
+    /// "confirms" a fix that the user cannot see.</summary>
+    private static int CheckHeadless()
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            var status = Recovery.QueryWebsiteNowAsync(s => sb.AppendLine(s)).GetAwaiter().GetResult();
+            sb.AppendLine($"outcome: {Recovery.Outcome}");
+            sb.AppendLine($"blocked browsers: {(Recovery.BlockedBrowsers.Count == 0 ? "none" : string.Join(", ", Recovery.BlockedBrowsers))}");
+            sb.AppendLine(status is null
+                ? "result: no chats listed"
+                : $"result: OK, account={status.Email}, chats={status.ChatIds.Count}");
+            WriteResult("zai-check.txt", sb);
+            return status is null ? 2 : 0;
+        }
+        catch (Exception ex)
+        {
+            WriteResult("zai-check.txt", new StringBuilder("EXCEPTION " + ex.Message));
             return 3;
         }
     }
@@ -275,6 +304,11 @@ internal sealed class MainWindow : Window
     private string _outDir = "";
     private bool _busy;
     private Func<Task>? _primaryAction;
+    // only some states need a second action / a quiet way out (see SetHero)
+    private Func<Task>? _secondaryAction;
+    private Func<Task>? _quietAction;
+    private readonly Button _heroSecondBtn = new() { IsVisible = false };
+    private readonly Button _heroQuietBtn = new() { IsVisible = false };
 
     // Four tabs (2026-13 calm pass): Photos & files became the reader's repair
     // strip; Dos and don'ts became the rail's ? Help dialog.
@@ -299,6 +333,8 @@ internal sealed class MainWindow : Window
         _openBtn.IsEnabled = false;
 
         _primaryBtn.Click += async (_, _) => { if (_primaryAction is { } a && !_busy) await a(); };
+        _heroSecondBtn.Click += async (_, _) => { if (_secondaryAction is { } a && !_busy) await a(); };
+        _heroQuietBtn.Click += async (_, _) => { if (_quietAction is { } a && !_busy) await a(); };
         _openBtn.Click += (_, _) => OpenFolder();
         _verifyBtn.Click += async (_, _) => await VerifyBackupsAsync();
         _scaleBtn.Click += (_, _) => { Ui.CycleScale(); Render(); };
@@ -337,8 +373,11 @@ internal sealed class MainWindow : Window
     }
 
     /// <summary>Set the hero card: the reassurance, the explanation, and the
-    /// single next action. Technical detail lives in the Settings tab.</summary>
-    private void SetHero(string title, string body, Color titleColor, string primaryText, Func<Task>? primary)
+    /// single next action - plus, only where a state genuinely needs it, one
+    /// secondary action and one quiet link. Technical detail lives in the
+    /// Settings tab.</summary>
+    private void SetHero(string title, string body, Color titleColor, string primaryText, Func<Task>? primary,
+        (string text, Func<Task> action)? secondary = null, (string text, Func<Task> action)? quiet = null)
     {
         _heroTitle.Text = title;
         _heroTitle.Foreground = Ui.Brush(titleColor);
@@ -347,6 +386,12 @@ internal sealed class MainWindow : Window
         _primaryBtn.Content = primaryText;
         _primaryBtn.IsEnabled = primary is not null;
         _primaryAction = primary;
+        _heroSecondBtn.Content = secondary?.text ?? "";
+        _heroSecondBtn.IsVisible = secondary is not null;
+        _secondaryAction = secondary?.action;
+        _heroQuietBtn.Content = quiet?.text ?? "";
+        _heroQuietBtn.IsVisible = quiet is not null;
+        _quietAction = quiet?.action;
     }
 
     /// <summary>Compose the whole window: a left tab rail and the selected
@@ -359,14 +404,16 @@ internal sealed class MainWindow : Window
         // the top of the old tree, so detach our persistent controls first.
         // Without this, any tab revisit crashed the app (found the hard way).
         foreach (var c in new Control[] { _heroTitle, _heroBody, _bar, _progressWords,
-                                          _primaryBtn, _openBtn, _verifyBtn, _scaleBtn, _autoBox,
+                                          _primaryBtn, _heroSecondBtn, _heroQuietBtn,
+                                          _openBtn, _verifyBtn, _scaleBtn, _autoBox,
                                           _folderLabel, _log, _verifyOut, _lastChecked })
             DetachHosted(c);
         if (_reader is { } r) DetachHosted(r);
 
         _scaleBtn.Content = "Text size: " + Ui.ScaleName;
         Ui.StylePrimary(_primaryBtn);
-        foreach (var b in new[] { _openBtn, _verifyBtn, _scaleBtn }) Ui.StyleSecondary(b);
+        foreach (var b in new[] { _heroSecondBtn, _openBtn, _verifyBtn, _scaleBtn }) Ui.StyleSecondary(b);
+        Ui.StyleQuiet(_heroQuietBtn);
 
         var side = new StackPanel { Spacing = 4 };
         var brand = Ui.SmallCaps("Z.AI CHAT RECOVERY");
@@ -465,7 +512,10 @@ internal sealed class MainWindow : Window
         heroStack.Children.Add(_heroTitle);
         heroStack.Children.Add(_heroBody);
         heroStack.Children.Add(new StackPanel { Spacing = 6, Children = { _bar, _progressWords } });
-        heroStack.Children.Add(_primaryBtn);
+        _heroSecondBtn.HorizontalAlignment = HorizontalAlignment.Left;
+        _heroQuietBtn.HorizontalAlignment = HorizontalAlignment.Left;
+        heroStack.Children.Add(_heroSecondBtn);
+        heroStack.Children.Add(_heroQuietBtn);
         _lastChecked.Opacity = 0.8;
         heroStack.Children.Add(_lastChecked);
         hero.Child = heroStack;
@@ -533,6 +583,12 @@ internal sealed class MainWindow : Window
                 Render();
                 await Task.Delay(30);
             }
+            // states only a blocked macOS produces for real: render them here
+            // so the new hero controls are proven to survive a re-render
+            ShowAccessBlocked();
+            Render();
+            ShowPastedSignInRejected();
+            Render();
             SetWelcome();
             Render();
         }
@@ -621,80 +677,7 @@ internal sealed class MainWindow : Window
             var status = await Task.Run(() => Recovery.QueryWebsiteNowAsync(
                 s => Dispatcher.UIThread.Post(() => { Log(s); _progressWords.Text = s.Trim(); }))
                 .GetAwaiter().GetResult());
-
-            if (status is null)
-            {
-                // a rate-limited check is NOT a sign-in problem - saying
-                // "none of your sign-ins work" while the limiter is the
-                // cause sends the user chasing the wrong fix
-                if (Recovery.ValidationWasBlocked)
-                {
-                    SetHero("chat.z.ai is limiting check-ins",
-                        "It's answering too fast requests from this computer - the app backed off. Wait a minute, then press Try again.",
-                        Ui.Warn, "Try again", CheckAsync);
-                    Log("Rate limited by chat.z.ai - stopped early.");
-                    return;
-                }
-                // name what WAS found so "sign in first" doesn't read as
-                // "your browser was invisible" (2026-12-13 incident)
-                var found = Recovery.LastFoundEmails;
-                SetHero("Sign in first",
-                    found.Count > 0
-                        ? $"Found saved sign-ins for {string.Join(", ", found.Take(3))}, but none still work. Log in to chat.z.ai in your browser, then retry."
-                        : "Log in to chat.z.ai in your browser, then retry.",
-                    Ui.Warn, "Try again", CheckAsync);
-                Log("No working sign-in. Log in to chat.z.ai in the browser, then press Try again.");
-                return;
-            }
-            RememberChecked();
-
-            // machines hold several browser accounts; the newest VALID one was
-            // used. If another account is saved here too, say so - the user's
-            // chats may live under it (names the wrong-account case instantly)
-            string otherHint = status.OtherEmails.Count > 0
-                ? $"\n\nAlso saved on this computer: {string.Join(", ", status.OtherEmails.Take(3))}. If your chats live there, log in with that account on chat.z.ai, then check again."
-                : "";
-
-            if (status.ChatIds.Count == 0)
-            {
-                SetHero("This account has no chats",
-                    $"Signed in as {status.Email}. Your chats may be under a different login." + otherHint,
-                    Ui.Warn, "Try again", CheckAsync);
-                Log($"Signed in as {status.Email} (no chats visible).");
-                return;
-            }
-
-            var latest = Snapshots.Latest() ?? _backupDir;
-            HashSet<string>? backedUp = null;
-            if (latest is not null && Directory.Exists(latest))
-                backedUp = await Task.Run(() => BackupReader.ScanBackupFolder(latest)
-                    .Select(s => s.Id).ToHashSet());
-
-            if (backedUp is null)
-            {
-                SetHero($"Your {status.ChatIds.Count} chats are safe",
-                    $"On chat.z.ai as {status.Email}. Save a copy here." + otherHint,
-                    Ui.Good, "Save all my chats", SaveAsync);
-                Log($"Signed in as {status.Email} ({status.ChatIds.Count} chats visible, no backup on this computer yet).");
-                return;
-            }
-
-            string backupName = Path.GetFileName(latest!);   // non-null: backedUp branch returned otherwise
-            int missing = status.ChatIds.Count(id => !backedUp.Contains(id));
-            if (missing == 0)
-            {
-                SetHero("Backup is up to date",
-                    $"{status.ChatIds.Count} chats · backup \"{backupName}\"." + otherHint,
-                    Ui.Good, "Save again anyway", SaveAsync);
-                Log($"Backup \"{backupName}\" is up to date ({status.ChatIds.Count} chats on the website).");
-            }
-            else
-            {
-                SetHero($"{missing} chat{(missing == 1 ? "" : "s")} not saved yet",
-                    $"On the website as {status.Email}." + otherHint,
-                    Ui.Good, "Save all my chats", SaveAsync);
-                Log($"{missing} of {status.ChatIds.Count} chats on the website are missing from backup \"{backupName}\".");
-            }
+            await FinishCheckAsync(status);
         }
         catch (Exception ex)
         {
@@ -707,6 +690,204 @@ internal sealed class MainWindow : Window
             _busy = false;
         }
     }
+
+    /// <summary>The route that needs no permission at all: copy the sign-in
+    /// out of the browser by hand and paste it. For anyone who cannot, or
+    /// does not want to, change privacy settings.</summary>
+    private async Task PasteSignInAsync()
+    {
+        if (_busy) return;
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var pasted = await PasteSignInDialog.PickAsync(owner);
+        if (string.IsNullOrWhiteSpace(pasted) || _busy) return;
+        _busy = true;
+        SetHero("Checking the pasted sign-in…", "", Ui.Muted, "Checking…", null);
+        try
+        {
+            var status = await Task.Run(() => Recovery.UsePastedSignInAsync(pasted).GetAwaiter().GetResult());
+            await FinishCheckAsync(status);
+        }
+        catch (Exception ex)
+        {
+            SetHero("Couldn't check just now", Ui.PlainError(ex), Ui.Bad, "Try again", CheckAsync);
+            Log("ERROR: " + ex.Message);
+        }
+        finally { _busy = false; }
+    }
+
+    /// <summary>Shared tail of the check and pasted-sign-in paths: a null
+    /// status is explained by Recovery.Outcome - never collapsed into "sign
+    /// in first" again - and a real status becomes the verdict hero.</summary>
+    private async Task FinishCheckAsync(Recovery.WebsiteStatus? status)
+    {
+        if (status is null)
+        {
+            ShowWhyNoSignIn();
+            return;
+        }
+        RememberChecked();
+        await ShowStatusAsync(status);
+    }
+
+    private void ShowWhyNoSignIn()
+    {
+        var found = Recovery.LastFoundEmails;
+        switch (Recovery.Outcome)
+        {
+            case Recovery.CheckOutcome.AccessBlocked:
+                ShowAccessBlocked();
+                break;
+            case Recovery.CheckOutcome.RateLimited:
+                // a rate-limited check is NOT a sign-in problem: a 429 fails
+                // validation exactly like an expired token
+                SetHero("chat.z.ai is limiting check-ins",
+                    "The site is getting too many requests from this computer, so the app backed off. Wait a minute, then press Try again.",
+                    Ui.Warn, "Try again", CheckAsync);
+                Log("Rate limited by chat.z.ai - stopped early.");
+                break;
+            case Recovery.CheckOutcome.Unreachable:
+                // no answer from the site at all - nothing to do with the sign-in
+                SetHero("Couldn't reach chat.z.ai",
+                    "Check your internet connection, then press Try again.",
+                    Ui.Bad, "Try again", CheckAsync);
+                Log("No answer from chat.z.ai (timeout or no connection).");
+                break;
+            case Recovery.CheckOutcome.PastedSignInRejected:
+                ShowPastedSignInRejected();
+                break;
+            default:
+                // name what WAS found so "sign in first" doesn't read as
+                // "your browser was invisible"
+                SetHero("Sign in first",
+                    found.Count > 0
+                        ? $"Found saved sign-ins for {string.Join(", ", found.Take(3))}, but none still work. Log in to chat.z.ai in your browser, then retry."
+                        : "Log in to chat.z.ai in your browser, then retry.",
+                    Ui.Warn, "Try again", CheckAsync);
+                Log("No working sign-in. Log in to chat.z.ai in the browser, then press Try again.");
+                break;
+        }
+    }
+
+    private void ShowPastedSignInRejected()
+    {
+        SetHero("That sign-in wasn't accepted",
+            "It may be incomplete or out of date. Sign in to chat.z.ai in your browser first, then copy it again.",
+            Ui.Warn, "Check again", CheckAsync, quiet: ("Paste sign-in again", PasteSignInAsync));
+        Log("The pasted sign-in was rejected by chat.z.ai.");
+    }
+
+    /// <summary>The honest version of what used to read "sign in first": the
+    /// browser is installed here and its saved sign-in is simply off-limits to
+    /// this app. macOS keeps other apps' data private and manages the
+    /// exception under Privacy & Security → Files & Folders - its own
+    /// wording: "tried to access your data from other apps and was blocked.
+    /// You can manage this at any time in Files & Folders settings."
+    /// (2026-12-13 incident: a terminal-run test is exempt, a Finder-launched
+    /// app is not, so the block only ever showed up for the user.)</summary>
+    private void ShowAccessBlocked()
+    {
+        bool mac = OperatingSystem.IsMacOS();
+        string who = mac ? "This Mac" : "The system";
+        string browsers = string.Join(", ", Recovery.BlockedBrowsers);
+        string title = Recovery.BlockedBrowsers.Count == 1
+            ? $"{who} is keeping {browsers}'s sign-in private"
+            : $"{who} is keeping your browsers' sign-ins private";
+        string how = mac
+            ? "1. Move ZaiChatRecovery into the Applications folder (if it is still in Downloads).\n"
+              + "2. Press \"Open Privacy & Security\". Under Files & Folders, switch on ZaiChatRecovery. Not listed there? Add it under Full Disk Access instead.\n"
+              + "3. Quit and reopen this app, then press Check again."
+            : "1. Press \"Open privacy settings\" and let ZaiChatRecovery read files from other apps.\n"
+              + "2. Press Check again.";
+        var found = Recovery.LastFoundEmails;
+        if (found.Count > 0)
+            how += $"\n\nAlso found on this computer: {string.Join(", ", found.Take(3))} (no longer working).";
+        SetHero(title,
+            "Nothing is wrong with your sign-in. "
+            + (mac ? "macOS keeps browser data private from new apps - it is doing its job. Allow it once:"
+                   : "The system would not let the app open your browser's data folder. Allow it once:")
+            + "\n\n" + how,
+            Ui.Warn,
+            mac ? "Open Privacy & Security" : "Open privacy settings", OpenPrivacySettingsAsync,
+            secondary: ("Check again", CheckAsync),
+            quiet: ("Paste sign-in instead", PasteSignInAsync));
+        Log($"The OS would not let the app read {browsers}'s saved sign-in (access blocked). On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch.");
+    }
+
+    /// <summary>Opens the OS privacy pane that holds the "data from other
+    /// apps" switch. Only macOS has this protection in practice.</summary>
+    private Task OpenPrivacySettingsAsync()
+    {
+        try
+        {
+            if (OperatingSystem.IsMacOS())
+                System.Diagnostics.Process.Start("open", "x-apple.systempreferences:com.apple.preference.security");
+            else if (OperatingSystem.IsWindows())
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:privacy") { UseShellExecute = true });
+            else
+                Log("Open your system's privacy settings and let ZaiChatRecovery read other apps' data.");
+        }
+        catch (Exception ex) { Log("Could not open privacy settings: " + ex.Message); }
+        return Task.CompletedTask;
+    }
+
+    private async Task ShowStatusAsync(Recovery.WebsiteStatus status)
+    {
+        // machines hold several browser accounts; the newest VALID one was
+        // used. If another account is saved here too, say so - the user's
+        // chats may live under it (names the wrong-account case instantly)
+        string otherHint = status.OtherEmails.Count > 0
+            ? $"\n\nAlso saved on this computer: {string.Join(", ", status.OtherEmails.Take(3))}. If your chats live there, log in with that account on chat.z.ai, then check again."
+            : "";
+        // and a browser that is still off-limits, even though this sign-in worked
+        string blockedHint = BlockedHint();
+
+        if (status.ChatIds.Count == 0)
+        {
+            SetHero("This account has no chats",
+                $"Signed in as {status.Email}. Your chats may be under a different login." + otherHint + blockedHint,
+                Ui.Warn, "Try again", CheckAsync);
+            Log($"Signed in as {status.Email} (no chats visible).");
+            return;
+        }
+
+        var latest = Snapshots.Latest() ?? _backupDir;
+        HashSet<string>? backedUp = null;
+        if (latest is not null && Directory.Exists(latest))
+            backedUp = await Task.Run(() => BackupReader.ScanBackupFolder(latest)
+                .Select(s => s.Id).ToHashSet());
+
+        if (backedUp is null)
+        {
+            SetHero($"Your {status.ChatIds.Count} chats are safe",
+                $"On chat.z.ai as {status.Email}. Save a copy here." + otherHint + blockedHint,
+                Ui.Good, "Save all my chats", SaveAsync);
+            Log($"Signed in as {status.Email} ({status.ChatIds.Count} chats visible, no backup on this computer yet).");
+            return;
+        }
+
+        string backupName = Path.GetFileName(latest!);   // non-null: backedUp branch returned otherwise
+        int missing = status.ChatIds.Count(id => !backedUp.Contains(id));
+        if (missing == 0)
+        {
+            SetHero("Backup is up to date",
+                $"{status.ChatIds.Count} chats · backup \"{backupName}\"." + otherHint + blockedHint,
+                Ui.Good, "Save again anyway", SaveAsync);
+            Log($"Backup \"{backupName}\" is up to date ({status.ChatIds.Count} chats on the website).");
+        }
+        else
+        {
+            SetHero($"{missing} chat{(missing == 1 ? "" : "s")} not saved yet",
+                $"On the website as {status.Email}." + otherHint + blockedHint,
+                Ui.Good, "Save all my chats", SaveAsync);
+            Log($"{missing} of {status.ChatIds.Count} chats on the website are missing from backup \"{backupName}\".");
+        }
+    }
+
+    /// <summary>One quiet line when a browser is still off-limits although the
+    /// check succeeded through another sign-in.</summary>
+    private static string BlockedHint() => Recovery.BlockedBrowsers.Count == 0 ? ""
+        : $"\n\n{(OperatingSystem.IsMacOS() ? "This Mac is" : "The system is")} keeping {string.Join(", ", Recovery.BlockedBrowsers)}'s sign-in private."
+         + (OperatingSystem.IsMacOS() ? " Allow it under Privacy & Security → Files & Folders if your chats are there." : "");
 
     private async Task SaveAsync()
     {
@@ -908,6 +1089,9 @@ internal static class SelfTest
         {
             var cands = Recovery.FindTokenCandidates();
             sb.AppendLine($"token candidates: {cands.Count}");
+            if (Recovery.BlockedBrowsers.Count > 0)
+                sb.AppendLine($"ACCESS BLOCKED by the OS for: {string.Join(", ", Recovery.BlockedBrowsers)}. "
+                    + "On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch.");
             string? working = null;
             foreach (var c in cands.Take(8))
             {
@@ -920,7 +1104,9 @@ internal static class SelfTest
                 working = cands[0].Token;
             if (working is null)
             {
-                sb.AppendLine($"result: NO VALID TOKEN (last error: {Recovery.LastAuthError})");
+                sb.AppendLine(Recovery.BlockedBrowsers.Count > 0
+                    ? "result: NO VALID TOKEN - outcome AccessBlocked (the OS would not let the app read the browser's saved sign-in)"
+                    : $"result: NO VALID TOKEN - outcome {Recovery.Outcome} (last error: {Recovery.LastAuthError})");
                 Write(sb); return 2;
             }
             var chats = Recovery.ListAllChatsAsync().GetAwaiter().GetResult();

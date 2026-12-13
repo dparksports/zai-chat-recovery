@@ -94,7 +94,7 @@ internal static class Ui
         HttpRequestException h when h.Message.Contains("429") =>
             "chat.z.ai is limiting rapid check-ins right now - wait a minute, then try again.",
         HttpRequestException => "We couldn't reach chat.z.ai just now. Check your internet connection, then try again.",
-        UnauthorizedAccessException => "macOS is blocking this app from reading browser data. Grant it Full Disk Access (System Settings → Privacy & Security), then try again.",
+        UnauthorizedAccessException => "The system is keeping this app from reading browser data. On macOS: System Settings → Privacy & Security → Files & Folders (or Full Disk Access) → switch on ZaiChatRecovery, then reopen it.",
         TaskCanceledException => "chat.z.ai took too long to answer. Wait a moment, then try again.",
         _ => "Something went wrong - nothing on your account was changed. Try again, and if it repeats, see the details below.",
     };
