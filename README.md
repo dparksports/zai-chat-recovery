@@ -176,6 +176,8 @@ open -n -W -a ZaiChatRecovery --args --signin-selftest   # report: $TMPDIR/zai-s
 /Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery --signin-selftest   # same, printed in Terminal
 ```
 
-## License
+---
 
-Apache-2.0 — see [LICENSE](LICENSE). Free to use, share, and modify.
+Copyright © 2026 Dan Park.
+Released under the [Apache License 2.0](LICENSE).
+Made with ❤️ in California.
