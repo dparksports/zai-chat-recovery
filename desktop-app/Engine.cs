@@ -399,13 +399,20 @@ internal static class Recovery
                 bool isLdb = name.EndsWith(".ldb", StringComparison.OrdinalIgnoreCase);
                 if (!isLdb && !name.EndsWith(".log", StringComparison.OrdinalIgnoreCase)) continue;
                 long mtime = new FileInfo(f).LastWriteTimeUtc.Ticks;
+                // catch-all, not just IOException: an unreadable file (macOS
+                // TCC surfaces as UnauthorizedAccessException) must never sink
+                // the whole scan and turn "check" into a generic error
                 try { ScanFile(ReadAllSharing(f), $"{label}/{name}", mtime, 0, found); }
-                catch (IOException) { }
+                catch (Exception) { }
                 if (!isLdb) continue;
                 // compacted records live in Snappy-compressed table blocks
                 int bi = 0;
-                foreach (var blk in Leveldb.SnappyBlocks(f))
-                    ScanFile(blk, $"{label}/{name}", mtime, ++bi * 1_000_000, found);
+                try
+                {
+                    foreach (var blk in Leveldb.SnappyBlocks(f))
+                        ScanFile(blk, $"{label}/{name}", mtime, ++bi * 1_000_000, found);
+                }
+                catch (Exception) { }
             }
         }
         foreach (var (sqlite, label) in BrowserMatrix.FirefoxStorage())
@@ -496,7 +503,14 @@ internal static class Recovery
         return chats;
     }
 
-    public sealed record WebsiteStatus(string Email, List<string> ChatIds, string NewestUpdated);
+    public sealed record WebsiteStatus(string Email, List<string> ChatIds, string NewestUpdated, List<string> OtherEmails);
+
+    /// <summary>Distinct non-guest emails seen in the last discovery scan, even
+    /// expired ones. Machines routinely hold several browser accounts; the app
+    /// uses the newest VALID session, and this list is how the UI surfaces
+    /// "your chats may live under one of these other accounts" (2026-12-13
+    /// incident: Brave held two accounts, newest valid one wasn't the user's).</summary>
+    public static List<string> LastFoundEmails { get; private set; } = new();
 
     /// <summary>One on-demand query: find a working sign-in in browser storage,
     /// ask the website for the chat list, return just enough to compare with
@@ -507,8 +521,13 @@ internal static class Recovery
     /// validating the whole list would ship other sites' tokens there.</summary>
     public static async Task<WebsiteStatus?> QueryWebsiteNowAsync(Action<string>? log = null)
     {
+        var all = FindTokenCandidates();
+        LastFoundEmails = all.Select(c => c.Email)
+            .Where(e => !e.StartsWith("guest-", StringComparison.Ordinal))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
         int tried = 0;
-        foreach (var c in FindTokenCandidates())
+        foreach (var c in all)
         {
             if (c.Email.StartsWith("guest-", StringComparison.Ordinal))
             {
@@ -531,7 +550,10 @@ internal static class Recovery
                         && u.GetInt64() > newest)
                     newest = u.GetInt64();
             return new WebsiteStatus(AccountEmail ?? "(unknown)",
-                chats.Select(c => c.GetProperty("id").GetString() ?? "").ToList(), PtTimeMs(newest));
+                chats.Select(c => c.GetProperty("id").GetString() ?? "").ToList(), PtTimeMs(newest),
+                LastFoundEmails
+                    .Where(e => !string.Equals(e, AccountEmail, StringComparison.OrdinalIgnoreCase))
+                    .ToList());
         }
         return null;
     }

@@ -123,8 +123,8 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 
 | What you see | What to do |
 |---|---|
-| "Sign in first" | Open chat.z.ai in your browser, log in (not as guest), come back and press **Try again**. |
-| "This account has no chats" | Check the email at the top of the chat.z.ai website — Google and email sign-ins can be different accounts. Log in with the one that had your chats, then press Try again. |
+| "Sign in first" | Open chat.z.ai in your browser, log in (not as guest), come back and press **Try again**. If the app names accounts it found, none of them still work — log in fresh. |
+| "This account has no chats" / wrong account | Check the email at the top of the chat.z.ai website — Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in. If another account is named in the message, log in with that one on the website, then press Try again. |
 | Mac says the app can't be opened | Follow **"Mac: how to open it the first time"** above — you approve the app once in Privacy & Security, then it opens normally. |
 | Where did my chats go? | Almost always: nowhere. It's a website display problem. This app proves it in ten seconds. |
 | A chat tab asked me to sign in | The browser you opened the page in wasn't signed in to chat.z.ai. Sign in there as the same account, then press the chat's Open button again. |

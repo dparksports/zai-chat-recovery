@@ -44,6 +44,18 @@ otherwise.
   "3 candidates, no valid token" to "17 candidates, account found, 23 chats".
 - Guest trap: the web app silently falls back to a `guest-…@guest.com`
   session whose empty chat list looks exactly like total history loss.
+- **Multi-account trap (2026-12-13, live incident):** machines hold several
+  browser accounts; the scanner ranks by newest valid session, so it may
+  sign in as the "wrong" one (Brave held a fresh `leedanada@…` token while
+  the user's `dpark.sports@…` session had expired on disk — both found,
+  one stale). `QueryWebsiteNowAsync` now records every distinct non-guest
+  email seen (`LastFoundEmails`, `WebsiteStatus.OtherEmails`) and the hero
+  names the others: "Also saved on this computer: … — if your chats live
+  there, log in with that account." The failure path names what was found
+  too, so "Sign in first" never reads as "your browser was invisible".
+  Per-file scanning also catches everything (not just `IOException`) —
+  macOS TCC denials surface as `UnauthorizedAccessException` and one
+  unreadable file must not sink the scan into a generic error.
 
 ## 2. API
 

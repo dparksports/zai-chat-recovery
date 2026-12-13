@@ -619,18 +619,30 @@ internal sealed class MainWindow : Window
 
             if (status is null)
             {
+                // name what WAS found so "sign in first" doesn't read as
+                // "your browser was invisible" (2026-12-13 incident)
+                var found = Recovery.LastFoundEmails;
                 SetHero("Sign in first",
-                    "Log in to chat.z.ai in your browser, then retry.",
+                    found.Count > 0
+                        ? $"Found saved sign-ins for {string.Join(", ", found.Take(3))}, but none still work. Log in to chat.z.ai in your browser, then retry."
+                        : "Log in to chat.z.ai in your browser, then retry.",
                     Ui.Warn, "Try again", CheckAsync);
                 Log("No working sign-in. Log in to chat.z.ai in the browser, then press Try again.");
                 return;
             }
             RememberChecked();
 
+            // machines hold several browser accounts; the newest VALID one was
+            // used. If another account is saved here too, say so - the user's
+            // chats may live under it (names the wrong-account case instantly)
+            string otherHint = status.OtherEmails.Count > 0
+                ? $"\n\nAlso saved on this computer: {string.Join(", ", status.OtherEmails.Take(3))}. If your chats live there, log in with that account on chat.z.ai, then check again."
+                : "";
+
             if (status.ChatIds.Count == 0)
             {
                 SetHero("This account has no chats",
-                    $"Signed in as {status.Email}. Your chats may be under a different login.",
+                    $"Signed in as {status.Email}. Your chats may be under a different login." + otherHint,
                     Ui.Warn, "Try again", CheckAsync);
                 Log($"Signed in as {status.Email} (no chats visible).");
                 return;
@@ -645,7 +657,7 @@ internal sealed class MainWindow : Window
             if (backedUp is null)
             {
                 SetHero($"Your {status.ChatIds.Count} chats are safe",
-                    $"On chat.z.ai as {status.Email}. Save a copy here.",
+                    $"On chat.z.ai as {status.Email}. Save a copy here." + otherHint,
                     Ui.Good, "Save all my chats", SaveAsync);
                 Log($"Signed in as {status.Email} ({status.ChatIds.Count} chats visible, no backup on this computer yet).");
                 return;
@@ -656,14 +668,14 @@ internal sealed class MainWindow : Window
             if (missing == 0)
             {
                 SetHero("Backup is up to date",
-                    $"{status.ChatIds.Count} chats · backup \"{backupName}\".",
+                    $"{status.ChatIds.Count} chats · backup \"{backupName}\"." + otherHint,
                     Ui.Good, "Save again anyway", SaveAsync);
                 Log($"Backup \"{backupName}\" is up to date ({status.ChatIds.Count} chats on the website).");
             }
             else
             {
                 SetHero($"{missing} chat{(missing == 1 ? "" : "s")} not saved yet",
-                    $"On the website as {status.Email}.",
+                    $"On the website as {status.Email}." + otherHint,
                     Ui.Good, "Save all my chats", SaveAsync);
                 Log($"{missing} of {status.ChatIds.Count} chats on the website are missing from backup \"{backupName}\".");
             }

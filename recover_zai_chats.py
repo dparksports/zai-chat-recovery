@@ -899,8 +899,15 @@ def resolve_token(tok_arg):
               " Check your connection and rerun.")
         return None, "offline"
     if cands:
-        print("\nOnly guest/invalid tokens found. Log in to chat.z.ai in your"
-              " browser (fresh login), then rerun this script.")
+        seen = [c["email"] for c in cands
+                if not c["email"].startswith("guest-")][:3]
+        if seen:
+            print(f"\nFound saved sign-ins for {', '.join(seen)}, but none still"
+                  " work. Log in to chat.z.ai in your browser (fresh login),"
+                  " then rerun this script.")
+        else:
+            print("\nOnly guest tokens found. Log in to chat.z.ai in your"
+                  " browser (fresh login), then rerun this script.")
         print("Or extract the token manually: chat.z.ai -> F12 -> Application"
               " -> Local Storage -> https://chat.z.ai -> key \"token\".")
         return None, "invalid"
