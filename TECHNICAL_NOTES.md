@@ -252,7 +252,10 @@ Avalonia gotchas paid for in bug reports, so you don't have to:
 Desktop app: `--selftest` (headless engine + graphics probe), `--brief-selftest`
 (offline handoff-brief checks — no token scan, no network), `--check` (the
 Recover tab's check button, headless — outcome in `%TEMP%/zai-check.txt`;
-launch the .app with it to see what the *window* sees), `--open-reader
+launch the .app with it to see what the *window* sees), `--save` (the Save
+button, headless — the line the blocked screen's **Run from Terminal
+instead** hands out; `--save --dry-run` checks and names the destination
+without writing; result also in `%TEMP%/zai-save.txt`), `--open-reader
 <folder>`, `--fetch-attachments <chat.json>`, `--restore <chat.json>`,
 `--reopen-page <folder>` (build the reopen page for any backup folder,
 headless — path is left in `%TEMP%/zai-reopenpage.txt`).
@@ -407,3 +410,41 @@ everywhere teaches nothing. Rules now enforced in code:
 - Tab rail 6 → 4 (Recover / My chats / Backups / Settings); Dos and don'ts
   lives in the `?` dialog (`TipsDialog`, tips list shared via `Tips.List`).
   `--ui-smoke` updated to walk the new tabs in several orders.
+
+## 14. The dropped button (2026-12-13)
+
+v2026.12.17 shipped a Recover screen with **no button at all**. A scripted
+edit meant to add two new hero controls *replaced*
+`heroStack.Children.Add(_primaryBtn)` instead of inserting beside it — the
+one control the whole app depends on. `--ui-smoke` still reported OK: it
+only asserted that rendering did not throw. Two rules came out of it:
+
+- **A UI test must assert presence, not absence of exceptions.**
+  `--ui-smoke` now switches to the Recover tab (the hero lives only there —
+  the first version of the probe looked at the My chats tab and its
+  "no parent" reading proved nothing) and checks, in the blocked,
+  pasted-sign-in-rejected and welcome states, that every button the state
+  promises is effectively visible with a real height, and that the others
+  are hidden. It was confirmed **red on the broken code** before the fix
+  went in.
+- **Diff the removed lines of a scripted edit.** `git diff <old> <new> |
+  grep '^-[^-]'` on v2026.12.17 showed exactly one casualty.
+
+### Ad-hoc signing: every build is a new app to the permission system
+
+The release is ad-hoc signed, so its designated requirement is
+`cdhash H"…"` — a fingerprint of that exact build (2026.12.16 and
+2026.12.17 have different ones). macOS ties a permission grant to that
+requirement, so **a grant does not carry over to the next build**: after
+every update the user is blocked again and must allow access again. The
+per-build re-grant was not observed directly (it needs the user's
+password); the differing identities were.
+
+The **Run from Terminal instead** route sidesteps it: the app hands the
+user one line (`Recovery.TerminalCommand()` → `"<app>/Contents/MacOS/
+ZaiChatRecovery" --save`) and never drives Terminal itself — having the
+app script Terminal would borrow Terminal's permission behind the
+system's back. Run by the user, the read happens under Terminal's own
+permission, which survives app updates. `--save` is the headless twin of
+the Save button; `--save --dry-run` is safe to test with, since a real
+save writes an account's chats to disk.

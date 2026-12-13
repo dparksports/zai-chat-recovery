@@ -659,6 +659,22 @@ internal static class Recovery
         return await WebsiteStatusForCurrentSignInAsync();
     }
 
+    /// <summary>The one line a user can paste into Terminal to run this app
+    /// headless - for when Terminal holds a permission this app does not. Uses
+    /// the real install location: a translocated (randomized) path would be
+    /// stale by the next launch.</summary>
+    public static string TerminalCommand()
+    {
+        var exe = Environment.ProcessPath ?? "";
+        if (exe.Length == 0 || exe.Contains("AppTranslocation", StringComparison.Ordinal))
+            exe = OperatingSystem.IsMacOS()
+                ? "/Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery"
+                : OperatingSystem.IsWindows()
+                    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ZaiChatRecovery", "ZaiChatRecovery.exe")
+                    : exe;
+        return $"\"{exe}\" --save";
+    }
+
     private static async Task<WebsiteStatus> WebsiteStatusForCurrentSignInAsync()
     {
         var chats = await ListAllChatsAsync();

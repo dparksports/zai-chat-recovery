@@ -67,6 +67,8 @@ internal static class Program
             return BriefSelfTest.Run();   // offline: brief builder only, no token scan, no network
         if (args.Contains("--check", StringComparer.OrdinalIgnoreCase))
             return CheckHeadless();       // a lone flag: the loop below only handles flags that take a value
+        if (args.Contains("--save", StringComparer.OrdinalIgnoreCase))
+            return SaveHeadless(dryRun: args.Contains("--dry-run", StringComparer.OrdinalIgnoreCase));
         if (args.Contains("--ui-smoke", StringComparer.OrdinalIgnoreCase))
             return UiSmoke();
         for (int i = 0; i < args.Length - 1; i++)
@@ -145,8 +147,9 @@ internal static class Program
             var status = Recovery.QueryWebsiteNowAsync(s => sb.AppendLine(s)).GetAwaiter().GetResult();
             sb.AppendLine($"outcome: {Recovery.Outcome}");
             sb.AppendLine($"blocked browsers: {(Recovery.BlockedBrowsers.Count == 0 ? "none" : string.Join(", ", Recovery.BlockedBrowsers))}");
+            sb.AppendLine($"terminal line: {Recovery.TerminalCommand()}");
             sb.AppendLine(status is null
-                ? "result: no chats listed"
+                ? $"result: no sign-in - {Why(Recovery.Outcome)}"
                 : $"result: OK, account={status.Email}, chats={status.ChatIds.Count}");
             WriteResult("zai-check.txt", sb);
             return status is null ? 2 : 0;
@@ -157,6 +160,74 @@ internal static class Program
             return 3;
         }
     }
+
+    /// <summary>Headless twin of "Save all my chats", meant for Terminal: the
+    /// line the blocked screen hands out (`--save`). Run by the user, so the
+    /// browser-data read happens under Terminal's permission. `--dry-run`
+    /// does the check and names the destination without writing anything.
+    /// Result goes to the terminal and to %TEMP%/zai-save.txt.</summary>
+    private static int SaveHeadless(bool dryRun)
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            var status = Recovery.QueryWebsiteNowAsync(s => sb.AppendLine(s)).GetAwaiter().GetResult();
+            if (status is null)
+            {
+                sb.AppendLine($"NOT SAVED - {Why(Recovery.Outcome)}");
+                WriteResult("zai-save.txt", sb); TryWrite(sb); return 2;
+            }
+            if (status.ChatIds.Count == 0)
+            {
+                sb.AppendLine($"NOT SAVED - {status.Email} has no chats. Your chats may be under a different login.");
+                WriteResult("zai-save.txt", sb); TryWrite(sb); return 2;
+            }
+            var prev = Snapshots.Latest();
+            var outDir = Snapshots.NextSnapshotDir();
+            if (dryRun)
+            {
+                sb.AppendLine($"DRY RUN - would save {status.ChatIds.Count} chats as {status.Email} to {outDir} (nothing was written)");
+                WriteResult("zai-save.txt", sb); TryWrite(sb); return 0;
+            }
+            Directory.CreateDirectory(outDir);
+            TryWrite(new StringBuilder($"Saving {status.ChatIds.Count} chats as {status.Email} to {outDir}\n"));
+            // exactly what the window's Save button does
+            var summary = Recovery.RecoverAllAsync(outDir, 0,
+                s => sb.AppendLine(s),
+                (i, total, title) =>
+                {
+                    TryWrite(new StringBuilder($"  saved {i} of {total}\n"));
+                    return Task.CompletedTask;
+                }).GetAwaiter().GetResult();
+            Snapshots.Deduplicate(outDir, prev);
+            Snapshots.WriteManifest(outDir);
+            sb.Insert(0, $"SAVED: {summary.Done} chats ({summary.Failed} failed) as {status.Email}\n  folder: {outDir}\n");
+            WriteResult("zai-save.txt", sb); TryWrite(sb);
+            return summary.Done > 0 ? 0 : 4;
+        }
+        catch (Exception ex)
+        {
+            sb.Insert(0, $"NOT SAVED - {ex.Message}\n");
+            WriteResult("zai-save.txt", sb); TryWrite(sb); return 3;
+        }
+    }
+
+    private static void TryWrite(StringBuilder sb)
+    {
+        try { Console.Out.Write(sb.ToString()); Console.Out.Flush(); } catch { }
+    }
+
+    /// <summary>A failed check in one plain sentence, for the headless modes.</summary>
+    private static string Why(Recovery.CheckOutcome o) => o switch
+    {
+        Recovery.CheckOutcome.AccessBlocked => $"the OS would not let it read {string.Join(", ", Recovery.BlockedBrowsers)}'s saved sign-in"
+            + (OperatingSystem.IsMacOS() ? " - allow it under System Settings > Privacy & Security > Files & Folders (or Full Disk Access), then try again" : ""),
+        Recovery.CheckOutcome.RateLimited => "chat.z.ai is limiting check-ins - wait a minute",
+        Recovery.CheckOutcome.Unreachable => "no answer from chat.z.ai - check the internet connection",
+        Recovery.CheckOutcome.NoWorkingSignIn => $"the saved sign-ins for {string.Join(", ", Recovery.LastFoundEmails.Take(3))} no longer work - log in to chat.z.ai in the browser first",
+        Recovery.CheckOutcome.PastedSignInRejected => "that sign-in was not accepted",
+        _ => "no saved chat.z.ai sign-in found - log in to chat.z.ai in the browser first",
+    };
 
     private static void WriteResult(string file, StringBuilder sb)
     {
@@ -309,6 +380,8 @@ internal sealed class MainWindow : Window
     private Func<Task>? _quietAction;
     private readonly Button _heroSecondBtn = new() { IsVisible = false };
     private readonly Button _heroQuietBtn = new() { IsVisible = false };
+    private Func<Task>? _quiet2Action;
+    private readonly Button _heroQuiet2Btn = new() { IsVisible = false };
 
     // Four tabs (2026-13 calm pass): Photos & files became the reader's repair
     // strip; Dos and don'ts became the rail's ? Help dialog.
@@ -335,6 +408,7 @@ internal sealed class MainWindow : Window
         _primaryBtn.Click += async (_, _) => { if (_primaryAction is { } a && !_busy) await a(); };
         _heroSecondBtn.Click += async (_, _) => { if (_secondaryAction is { } a && !_busy) await a(); };
         _heroQuietBtn.Click += async (_, _) => { if (_quietAction is { } a && !_busy) await a(); };
+        _heroQuiet2Btn.Click += async (_, _) => { if (_quiet2Action is { } a && !_busy) await a(); };
         _openBtn.Click += (_, _) => OpenFolder();
         _verifyBtn.Click += async (_, _) => await VerifyBackupsAsync();
         _scaleBtn.Click += (_, _) => { Ui.CycleScale(); Render(); };
@@ -377,7 +451,8 @@ internal sealed class MainWindow : Window
     /// secondary action and one quiet link. Technical detail lives in the
     /// Settings tab.</summary>
     private void SetHero(string title, string body, Color titleColor, string primaryText, Func<Task>? primary,
-        (string text, Func<Task> action)? secondary = null, (string text, Func<Task> action)? quiet = null)
+        (string text, Func<Task> action)? secondary = null, (string text, Func<Task> action)? quiet = null,
+        (string text, Func<Task> action)? quiet2 = null)
     {
         _heroTitle.Text = title;
         _heroTitle.Foreground = Ui.Brush(titleColor);
@@ -392,6 +467,9 @@ internal sealed class MainWindow : Window
         _heroQuietBtn.Content = quiet?.text ?? "";
         _heroQuietBtn.IsVisible = quiet is not null;
         _quietAction = quiet?.action;
+        _heroQuiet2Btn.Content = quiet2?.text ?? "";
+        _heroQuiet2Btn.IsVisible = quiet2 is not null;
+        _quiet2Action = quiet2?.action;
     }
 
     /// <summary>Compose the whole window: a left tab rail and the selected
@@ -404,7 +482,7 @@ internal sealed class MainWindow : Window
         // the top of the old tree, so detach our persistent controls first.
         // Without this, any tab revisit crashed the app (found the hard way).
         foreach (var c in new Control[] { _heroTitle, _heroBody, _bar, _progressWords,
-                                          _primaryBtn, _heroSecondBtn, _heroQuietBtn,
+                                          _primaryBtn, _heroSecondBtn, _heroQuietBtn, _heroQuiet2Btn,
                                           _openBtn, _verifyBtn, _scaleBtn, _autoBox,
                                           _folderLabel, _log, _verifyOut, _lastChecked })
             DetachHosted(c);
@@ -414,6 +492,7 @@ internal sealed class MainWindow : Window
         Ui.StylePrimary(_primaryBtn);
         foreach (var b in new[] { _heroSecondBtn, _openBtn, _verifyBtn, _scaleBtn }) Ui.StyleSecondary(b);
         Ui.StyleQuiet(_heroQuietBtn);
+        Ui.StyleQuiet(_heroQuiet2Btn);
 
         var side = new StackPanel { Spacing = 4 };
         var brand = Ui.SmallCaps("Z.AI CHAT RECOVERY");
@@ -512,10 +591,15 @@ internal sealed class MainWindow : Window
         heroStack.Children.Add(_heroTitle);
         heroStack.Children.Add(_heroBody);
         heroStack.Children.Add(new StackPanel { Spacing = 6, Children = { _bar, _progressWords } });
-        _heroSecondBtn.HorizontalAlignment = HorizontalAlignment.Left;
-        _heroQuietBtn.HorizontalAlignment = HorizontalAlignment.Left;
-        heroStack.Children.Add(_heroSecondBtn);
-        heroStack.Children.Add(_heroQuietBtn);
+        // THE button. v2026.12.17 lost exactly this line and shipped a Recover
+        // screen with nothing to press; --ui-smoke now fails without it.
+        _primaryBtn.HorizontalAlignment = HorizontalAlignment.Left;
+        heroStack.Children.Add(_primaryBtn);
+        foreach (var b in new[] { _heroSecondBtn, _heroQuietBtn, _heroQuiet2Btn })
+        {
+            b.HorizontalAlignment = HorizontalAlignment.Left;
+            heroStack.Children.Add(b);
+        }
         _lastChecked.Opacity = 0.8;
         heroStack.Children.Add(_lastChecked);
         hero.Child = heroStack;
@@ -583,14 +667,32 @@ internal sealed class MainWindow : Window
                 Render();
                 await Task.Delay(30);
             }
-            // states only a blocked macOS produces for real: render them here
-            // so the new hero controls are proven to survive a re-render
-            ShowAccessBlocked();
-            Render();
-            ShowPastedSignInRejected();
-            Render();
-            SetWelcome();
-            Render();
+            // Every hero state must actually OFFER its buttons. v2026.12.17
+            // shipped a Recover screen with no button at all and this smoke
+            // still said OK, because it only checked that nothing threw. The
+            // hero lives on the Recover tab only - probe it there.
+            _tab = Tab.Recover;
+            var report = new List<string>();
+            async Task Expect(string state, bool primary, bool second, bool quiet, bool quiet2)
+            {
+                await Task.Delay(300);
+                var problems = new List<string>();
+                static string NameOf(Button which) => which.Content?.ToString() ?? "";
+                if (primary && !(_primaryBtn.IsEffectivelyVisible && _primaryBtn.Bounds.Height >= 40)) problems.Add("primary");
+                if (second && !(_heroSecondBtn.IsEffectivelyVisible && _heroSecondBtn.Bounds.Height >= 30)) problems.Add("secondary");
+                if (quiet && !(_heroQuietBtn.IsEffectivelyVisible && _heroQuietBtn.Bounds.Height >= 30)) problems.Add("quiet");
+                if (quiet2 && !(_heroQuiet2Btn.IsEffectivelyVisible && _heroQuiet2Btn.Bounds.Height >= 30)) problems.Add("quiet2");
+                if (!second && _heroSecondBtn.IsEffectivelyVisible) problems.Add("secondary should be hidden");
+                if (!quiet && _heroQuietBtn.IsEffectivelyVisible) problems.Add("quiet should be hidden");
+                if (!quiet2 && _heroQuiet2Btn.IsEffectivelyVisible) problems.Add("quiet2 should be hidden");
+                report.Add(problems.Count == 0
+                    ? $"{state}: ok [{NameOf(_primaryBtn)} / {(_heroSecondBtn.IsEffectivelyVisible ? NameOf(_heroSecondBtn) : "-")} / {(_heroQuietBtn.IsEffectivelyVisible ? NameOf(_heroQuietBtn) : "-")} / {(_heroQuiet2Btn.IsEffectivelyVisible ? NameOf(_heroQuiet2Btn) : "-")}]"
+                    : $"{state}: MISSING {string.Join(", ", problems)}");
+            }
+            ShowAccessBlocked(); Render(); await Expect("blocked", true, true, true, true);
+            ShowPastedSignInRejected(); Render(); await Expect("pasted-rejected", true, false, true, false);
+            SetWelcome(); Render(); await Expect("welcome", true, false, false, false);
+            result = (report.Any(r => r.Contains("MISSING")) ? "EXCEPTION hero buttons missing" : "OK") + " | " + string.Join(" | ", report);
         }
         catch (Exception ex)
         {
@@ -598,6 +700,14 @@ internal sealed class MainWindow : Window
         }
         try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "zai-uismoke.txt"), result); } catch { }
         Environment.Exit(0);
+    }
+
+    /// <summary>The hero's primary button exactly as laid out right now.</summary>
+    internal string HeroProbe()
+    {
+        var chain = new List<string>();
+        for (Control? v = _primaryBtn; v is not null; v = v.Parent as Control) chain.Add($"{v.GetType().Name}[{v.Bounds.Width:0}x{v.Bounds.Height:0}{(v.IsVisible ? "" : ",hidden")}]");
+        return $"text='{_primaryBtn.Content}' effectivelyVisible={_primaryBtn.IsEffectivelyVisible} enabled={_primaryBtn.IsEffectivelyEnabled} chain={string.Join(" < ", chain)}";
     }
 
     private Task OpenReaderTabAsync()
@@ -715,6 +825,17 @@ internal sealed class MainWindow : Window
         finally { _busy = false; }
     }
 
+    /// <summary>Terminal often holds a permission this app does not. Rather
+    /// than have the app drive Terminal itself - borrowing that permission
+    /// behind the system's back - it hands the user ONE line to paste: this
+    /// same binary, run by them, under Terminal's own permission, with the
+    /// output in front of them. Nothing is run unless the user runs it.</summary>
+    private async Task RunFromTerminalAsync()
+    {
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        await TerminalDialog.ShowAsync(owner);
+    }
+
     /// <summary>Shared tail of the check and pasted-sign-in paths: a null
     /// status is explained by Recovery.Outcome - never collapsed into "sign
     /// in first" again - and a real status becomes the verdict hero.</summary>
@@ -809,7 +930,8 @@ internal sealed class MainWindow : Window
             Ui.Warn,
             mac ? "Open Privacy & Security" : "Open privacy settings", OpenPrivacySettingsAsync,
             secondary: ("Check again", CheckAsync),
-            quiet: ("Paste sign-in instead", PasteSignInAsync));
+            quiet: ("Paste sign-in instead", PasteSignInAsync),
+            quiet2: ("Run from Terminal instead", RunFromTerminalAsync));
         Log($"The OS would not let the app read {browsers}'s saved sign-in (access blocked). On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch.");
     }
 

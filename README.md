@@ -68,7 +68,12 @@ Recent macOS keeps each app's data private from other apps. The app needs your O
 3. Under **Files & Folders**, switch on **ZaiChatRecovery**. Not listed there? Add it under **Full Disk Access** instead.
 4. Quit and reopen the app, then press **Check again**.
 
-Rather not change settings? Press **Paste sign-in instead** — the app walks you through copying the sign-in out of your browser yourself. It is used for that session only, never saved, and sent to chat.z.ai only.
+Rather not change settings? Two ways:
+
+- **Paste sign-in instead** — the app walks you through copying the sign-in out of your browser yourself. It is used for that session only, never saved, and sent to chat.z.ai only.
+- **Run from Terminal instead** — the app gives you one line to paste into Terminal. It runs the same recovery with Terminal's permission and saves to Documents/Z.ai Backups. Reopen the app to read them under "My chats".
+
+**After updating the app, allow access again.** macOS identifies each build of this app by its exact contents, so it treats a new version as a new app — the switch you turned on applies only to the version you turned it on for. The two routes above don't depend on that.
 
 ## If you're worried right now
 
@@ -137,6 +142,7 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 | "Sign in first" | Open chat.z.ai in your browser, log in (not as guest), come back and press **Try again**. If the app names accounts it found, none of them still work — log in fresh. |
 | "This account has no chats" / wrong account | Check the email at the top of the chat.z.ai website — Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in. If another account is named in the message, log in with that one on the website, then press Try again. |
 | "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Open Privacy & Security** → **Files & Folders** → switch on ZaiChatRecovery (or add it under Full Disk Access), quit and reopen the app. Or press **Paste sign-in instead**. |
+| "Run from Terminal instead" | The app shows one line. Press **Copy the line**, then **Open Terminal**, paste it, press Return. Allow Terminal if macOS asks. Reopen the app to read the chats under "My chats". |
 | "limiting check-ins" | You pressed a few times in a row — the website rate-limits. The app stops early, backs off, and tells you; wait a minute, then press Try again. While it checks, the line under the button shows what it's doing. |
 | "Couldn't check just now" (generic) | Look at Settings → Technical details: the `ERROR:` line names the real cause. If it mentions macOS permissions, grant the app Full Disk Access and retry. The app scans **all** browsers regardless of which is the system default. |
 | Mac says the app can't be opened | Follow **"Mac: how to open it the first time"** above — you approve the app once in Privacy & Security, then it opens normally. |
