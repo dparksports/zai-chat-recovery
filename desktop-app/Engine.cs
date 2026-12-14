@@ -828,7 +828,9 @@ internal static class Recovery
         if (text.Length == 0)
             text = Str(node, "content") ?? (detail is { } d ? Str(d, "content") : null) ?? "";
         var atts = new List<AttachmentExtract>(br.Attachments);
-        if (detail is { } dd) atts.AddRange(FilesOf(dd));
+        var files = detail is { } dd ? FilesOf(dd) : new List<AttachmentExtract>();
+        if (files.Count == 0) files = FilesOf(node);
+        atts.AddRange(files);
         return new MessageParts(text, br.Think, br.Tools, ToolDetailOf(blocks), atts);
     }
 
@@ -862,10 +864,20 @@ internal static class Recovery
         foreach (var f in files.EnumerateArray())
         {
             if (f.ValueKind != JsonValueKind.Object) continue;
+            JsonElement? fileObj = f.TryGetProperty("file", out var fo) && fo.ValueKind == JsonValueKind.Object ? fo : null;
+            JsonElement? metaObj = fileObj is { } fo2 && fo2.TryGetProperty("meta", out var mo) && mo.ValueKind == JsonValueKind.Object ? mo : null;
             string? url = Str(f, "url");
-            if (string.IsNullOrEmpty(url) && f.TryGetProperty("file", out var meta) && meta.ValueKind == JsonValueKind.Object
-                && meta.TryGetProperty("meta", out var m2) && m2.ValueKind == JsonValueKind.Object)
+            if (string.IsNullOrEmpty(url) && metaObj is { } m2)
                 url = Str(m2, "cdn_url");
+            // Some uploaded files (.zip, .HEIC) arrive with no `url` and no
+            // `cdn_url`, only an `id` - the website still serves the file at
+            // `/api/v1/files/{id}/content` (verified live on 4 of 4 real files).
+            if (string.IsNullOrEmpty(url))
+            {
+                string? fid = Str(f, "id") ?? (fileObj is { } fo3 ? Str(fo3, "id") : null);
+                if (!string.IsNullOrEmpty(fid))
+                    url = $"/api/v1/files/{Uri.EscapeDataString(fid)}/content";
+            }
             // site-relative and already rooted at /api/v1: resolve against the
             // ORIGIN, not against the API base (…/api/v1/api/v1/…)
             if (!string.IsNullOrEmpty(url) && !IsHttpUrl(url))
@@ -882,8 +894,11 @@ internal static class Recovery
                 "audio" => "audio",
                 _ => "file",
             };
-            long size = f.TryGetProperty("size", out var sz) && sz.ValueKind == JsonValueKind.Number ? sz.GetInt64() : 0;
-            list.Add(new AttachmentExtract(kind, url, Str(f, "name") ?? Str(f, "filename"), size));
+            long size = f.TryGetProperty("size", out var sz) && sz.ValueKind == JsonValueKind.Number ? sz.GetInt64()
+                : metaObj is { } m3 && m3.TryGetProperty("size", out var msz) && msz.ValueKind == JsonValueKind.Number ? msz.GetInt64()
+                : 0;
+            list.Add(new AttachmentExtract(kind, url,
+                Str(f, "name") ?? Str(f, "filename") ?? (fileObj is { } fo4 ? Str(fo4, "filename") : null), size));
         }
         return list;
     }
@@ -931,8 +946,28 @@ internal static class Recovery
         return ext.Length > 1 && ext.Length <= 6 ? ext : ".bin";
     }
 
-    internal static List<string> Linearize(Dictionary<string, JsonElement> messages)
+    internal static List<string> Linearize(Dictionary<string, JsonElement> messages, string? currentId = null)
     {
+        // When the website names its active leaf (chat.history.currentId), walk
+        // backward via parentId and reverse: that is the exact branch shown on
+        // chat.z.ai. Walking children[^1] in JSON object order followed an
+        // abandoned side branch on a real 65-node chat (28 of 62 messages).
+        if (!string.IsNullOrEmpty(currentId) && messages.ContainsKey(currentId))
+        {
+            var chain = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            string? cur = currentId;
+            while (cur is not null && messages.ContainsKey(cur) && seen.Add(cur))
+            {
+                chain.Add(cur);
+                var m = messages[cur];
+                cur = m.TryGetProperty("parentId", out var p) && p.ValueKind == JsonValueKind.String
+                    ? p.GetString() : null;
+                if (string.IsNullOrEmpty(cur)) break;
+            }
+            chain.Reverse();
+            return chain;
+        }
         var children = new Dictionary<string, List<string>>(); // "" = no parent
         foreach (var (k, m) in messages)
         {
@@ -976,10 +1011,14 @@ internal static class Recovery
         string title = meta.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() ?? "untitled" : "untitled";
 
         var messages = new Dictionary<string, JsonElement>();
-        if (detail.TryGetProperty("chat", out var chat) && chat.TryGetProperty("history", out var hist)
-            && hist.TryGetProperty("messages", out var messagesEl) && messagesEl.ValueKind == JsonValueKind.Object)
-            foreach (var p in messagesEl.EnumerateObject())
-                messages[p.Name] = JsonSerializer.Deserialize<JsonElement>(p.Value.GetRawText());
+        string? currentId = null;
+        if (detail.TryGetProperty("chat", out var chat) && chat.TryGetProperty("history", out var hist))
+        {
+            currentId = Str(hist, "currentId");
+            if (hist.TryGetProperty("messages", out var messagesEl) && messagesEl.ValueKind == JsonValueKind.Object)
+                foreach (var p in messagesEl.EnumerateObject())
+                    messages[p.Name] = JsonSerializer.Deserialize<JsonElement>(p.Value.GetRawText());
+        }
 
         var content = BatchOverride is not null
             ? await BatchOverride(id, messages.Keys)
@@ -999,7 +1038,7 @@ internal static class Recovery
             messages[k] = JsonSerializer.Deserialize<JsonElement>(ms.ToArray());
         }
 
-        var order = Linearize(messages);
+        var order = Linearize(messages, currentId);
         string fname = $"{SafeName(title)}__{id[..8]}.md";
         int n = 0;
         var rows = new List<Row>();
@@ -1132,11 +1171,28 @@ internal static class Recovery
     /// (transcript + attachments). Used by the reader's "Fetch attachments".
     /// Refuses to overwrite an existing backup when the API returns no message
     /// content (rate-limited or degraded responses must never destroy data).</summary>
+    /// <summary>Keep the chat's created_at / updated_at when re-fetching a
+    /// single chat (the reader's "Update from website"). Without these, a
+    /// repaired chat landed with updated_at=0 and sank to the bottom of the list.</summary>
+    internal static JsonObject BuildMetaFromDetail(string chatId, string fallbackTitle, JsonElement detail)
+    {
+        var meta = new JsonObject
+        {
+            ["id"] = chatId,
+            ["title"] = Str(detail, "title") ?? fallbackTitle,
+        };
+        if (detail.TryGetProperty("created_at", out var ca) && ca.ValueKind == JsonValueKind.Number)
+            meta["created_at"] = ca.GetInt64();
+        if (detail.TryGetProperty("updated_at", out var ua) && ua.ValueKind == JsonValueKind.Number)
+            meta["updated_at"] = ua.GetInt64();
+        return meta;
+    }
+
     public static async Task<(int messages, int attachments, string title)> RefetchChatAsync(string chatId, string title, string outDir)
     {
-        var meta = new JsonObject { ["id"] = chatId, ["title"] = title };
-        using var doc = JsonDocument.Parse(meta.ToJsonString());
         var detail = await GetChatDetailAsync(chatId);
+        var meta = BuildMetaFromDetail(chatId, title, detail);
+        using var doc = JsonDocument.Parse(meta.ToJsonString());
         var treeIds = new List<string>();
         if (detail.TryGetProperty("chat", out var ch) && ch.TryGetProperty("history", out var h)
             && h.TryGetProperty("messages", out var ms) && ms.ValueKind == JsonValueKind.Object)
@@ -1148,36 +1204,50 @@ internal static class Recovery
                 throw new HttpRequestException("the API returned no message content (possibly rate-limited) - existing backup left untouched");
         }
         var (_, n, att) = await RenderChatAsync(doc.RootElement.Clone(), detail, outDir);
-        return (n, att, title);
+        return (n, att, Str(doc.RootElement, "title") ?? title);
     }
 
     public static async Task<byte[]> ApiDownloadAsync(string url, string token)
     {
-        Uri u = new(url, UriKind.Absolute);
-        Uri? previous = null;
-        bool authed = IsZaiHost(u);
-        for (int hop = 0; hop < 6; hop++)
+        for (int attempt = 1; attempt <= 3; attempt++)
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, u);
-            if (MaySendAuth(u, previous, authed))
-                req.Headers.Authorization = new("Bearer", token);
-            req.Headers.TryAddWithoutValidation("User-Agent", Ua);
-            using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
-            if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308)
+            Uri u = new(url, UriKind.Absolute);
+            Uri? previous = null;
+            bool authed = IsZaiHost(u);
+            bool retry = false;
+            for (int hop = 0; hop < 6; hop++)
             {
-                var loc = resp.Headers.Location;
-                if (loc is null) break;
-                var next = loc.IsAbsoluteUri ? loc : new Uri(u, loc);
-                if (next.Scheme == "http") next = new UriBuilder(next) { Scheme = "https", Port = 443 }.Uri;
-                previous = u;
-                authed = MaySendAuth(next, u, authed);
-                u = next;
-                continue;
+                using var req = new HttpRequestMessage(HttpMethod.Get, u);
+                if (MaySendAuth(u, previous, authed))
+                    req.Headers.Authorization = new("Bearer", token);
+                req.Headers.TryAddWithoutValidation("User-Agent", Ua);
+                using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308)
+                {
+                    var loc = resp.Headers.Location;
+                    if (loc is null) break;
+                    var next = loc.IsAbsoluteUri ? loc : new Uri(u, loc);
+                    if (next.Scheme == "http") next = new UriBuilder(next) { Scheme = "https", Port = 443 }.Uri;
+                    previous = u;
+                    authed = MaySendAuth(next, u, authed);
+                    u = next;
+                    continue;
+                }
+                if ((int)resp.StatusCode == 429 && attempt < 3)
+                {
+                    var wait = resp.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(4 * attempt);
+                    if (wait > TimeSpan.FromSeconds(10)) wait = TimeSpan.FromSeconds(10);
+                    else if (wait < TimeSpan.FromSeconds(2)) wait = TimeSpan.FromSeconds(2);
+                    await Task.Delay(wait);
+                    retry = true;
+                    break;
+                }
+                resp.EnsureSuccessStatusCode();
+                return await resp.Content.ReadAsByteArrayAsync();
             }
-            resp.EnsureSuccessStatusCode();
-            return await resp.Content.ReadAsByteArrayAsync();
+            if (!retry) break;
         }
-        throw new HttpRequestException("download failed (redirect loop or no location)");
+        throw new HttpRequestException("download failed (redirect loop or repeated rate limiting)");
     }
 
     /// <summary>Does the chat's message tree hold anything at all?</summary>
@@ -1310,7 +1380,7 @@ internal static class BackupReader
                     // replies on the branch the reader will show
                     var tree = new Dictionary<string, JsonElement>();
                     foreach (var p in m2.EnumerateObject()) tree[p.Name] = p.Value.Clone();
-                    foreach (var k in Recovery.Linearize(tree))
+                    foreach (var k in Recovery.Linearize(tree, Recovery.Str(h, "currentId")))
                         if (tree.TryGetValue(k, out var node) && Recovery.Str(node, "role") is { } role
                             && role.Equals("assistant", StringComparison.OrdinalIgnoreCase)) replies++;
                 }
@@ -1359,7 +1429,7 @@ internal static class BackupReader
                 foreach (var p in tree.EnumerateObject())
                     messages[p.Name] = JsonSerializer.Deserialize<JsonElement>(p.Value.GetRawText());
                 var views = new List<MessageView>();
-                foreach (var k in Recovery.Linearize(messages))
+                foreach (var k in Recovery.Linearize(messages, Recovery.Str(hist, "currentId")))
                 {
                     if (!messages.TryGetValue(k, out var m)) continue;
                     string role = m.TryGetProperty("role", out var ro) ? (ro.GetString() ?? "?").ToUpperInvariant() : "?";

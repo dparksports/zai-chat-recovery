@@ -806,3 +806,45 @@ the current one are not saved, by design: the website shows one branch.
 **The Python CLI** had two smaller cousins of the same bug, fixed with the
 same reader (`message_parts`): later prompts were dropped from its
 transcript and briefs, and its brief's file list could not see `files`.
+
+## 19. What the first full 60-chat save surfaced (2026-12-13, same day)
+
+Running v2026.12.23 across all 60 real chats (856 messages, 57 saved files)
+left two quiet data-loss gaps and two usability bugs — each invisible until
+a full account save was audited:
+
+- **Active branch via `chat.history.currentId` (34 messages dropped in one
+  real chat).** `Linearize` walked `children[^1]` by JSON object iteration
+  order and ignored `chat.history.currentId`. On a 65-node conversation
+  (`44d8cb43`) whose active leaf was NOT on the last-listed child branch,
+  the save followed an abandoned 28-message branch instead of the active
+  62-message one. Both `Engine.Linearize` and Python `linearize` now trace
+  `currentId → parentId → root` and reverse whenever `currentId` resolves in
+  `messages`, falling back to the last-child walk only when `currentId` is
+  absent.
+- **URL-less attachments (`id` only — 4 of 61 real files falsely marked
+  missing).** Uploaded `.zip` and `.HEIC` files arrived in `files[]` with
+  `url: null` and no `file.meta.cdn_url`, carrying only `id` / `file.id`.
+  `FilesOf` (and Python `file_extracts`) recorded all 4 (12.3 MB) as
+  "missing / expired", even though `GET /api/v1/files/{id}/content` served
+  all 4 with HTTP 200 at their exact declared byte sizes. `FilesOf` now
+  falls back `url → file.meta.cdn_url → /api/v1/files/{id}/content` (and
+  `size → file.meta.size`, `files → node.files`), and `ApiDownloadAsync`
+  retries 429s with bounded backoff (2–10 s, up to 3 attempts) like
+  `ApiSendAsync`.
+- **"Update from website" zeroed timestamps.** `RefetchChatAsync` built a
+  synthetic `meta` with only `id` and `title`, writing `updated_at: 0` into
+  the repaired chat's JSON and sorting it to the bottom of the reader list.
+  `BuildMetaFromDetail` now copies `created_at`, `updated_at`, and `title`
+  from `GET /chats/{id}`.
+- **macOS `open` broke on paths with spaces.** The default backup directory
+  (`~/Documents/Z.ai Backups/<yyyy-MM-dd HHmm>`) contains spaces; passing a
+  single argument string to `Process.Start("open", …)` split the path on
+  whitespace so **Open**, **Show in folder**, and **Open backup folder**
+  failed silently on macOS. All OS opener calls now use `ProcessStartInfo`
+  with `ArgumentList` and `/usr/bin/open` on macOS.
+
+Regression tests for `currentId` branching, url-less `id`-only files, and
+`BuildMetaFromDetail` were added to `--save-selftest` and
+`test_python_fixes.py` — confirmed **red** before the fix and green after.
+

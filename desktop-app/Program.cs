@@ -1329,7 +1329,11 @@ internal sealed class MainWindow : Window
         try
         {
             if (OperatingSystem.IsMacOS())
-                System.Diagnostics.Process.Start("open", "x-apple.systempreferences:com.apple.preference.security");
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/open");
+                psi.ArgumentList.Add("x-apple.systempreferences:com.apple.preference.security");
+                System.Diagnostics.Process.Start(psi);
+            }
             else if (OperatingSystem.IsWindows())
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:privacy") { UseShellExecute = true });
             else
@@ -1536,12 +1540,13 @@ internal sealed class MainWindow : Window
         if (!Directory.Exists(_outDir)) return;
         try
         {
-            if (OperatingSystem.IsWindows())
-                System.Diagnostics.Process.Start("explorer.exe", _outDir);
-            else if (OperatingSystem.IsMacOS())
-                System.Diagnostics.Process.Start("open", _outDir);
-            else
-                System.Diagnostics.Process.Start("xdg-open", _outDir);
+            var psi = OperatingSystem.IsWindows()
+                ? new System.Diagnostics.ProcessStartInfo("explorer.exe")
+                : OperatingSystem.IsMacOS()
+                    ? new System.Diagnostics.ProcessStartInfo("/usr/bin/open")
+                    : new System.Diagnostics.ProcessStartInfo("xdg-open");
+            psi.ArgumentList.Add(_outDir);
+            System.Diagnostics.Process.Start(psi);
         }
         catch (Exception ex) { Log("Could not open folder: " + ex.Message); }
     }

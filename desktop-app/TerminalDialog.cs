@@ -75,7 +75,13 @@ internal sealed class TerminalDialog : Window
             var openTerminal = Ui.Secondary("Open Terminal");
             openTerminal.Click += (_, _) =>
             {
-                try { System.Diagnostics.Process.Start("open", "-a Terminal"); }
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/open");
+                    psi.ArgumentList.Add("-a");
+                    psi.ArgumentList.Add("Terminal");
+                    System.Diagnostics.Process.Start(psi);
+                }
                 catch (Exception ex) { status.Text = "Could not open Terminal - it is in Applications > Utilities. " + ex.Message; }
             };
             row.Children.Add(openTerminal);

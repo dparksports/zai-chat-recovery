@@ -417,12 +417,14 @@ internal sealed class ReaderView : UserControl
         try
         {
             if (!Directory.Exists(_dir)) return;
-            if (OperatingSystem.IsWindows())
-                System.Diagnostics.Process.Start("explorer.exe", _dir);
-            else if (OperatingSystem.IsMacOS())
-                System.Diagnostics.Process.Start("open", _dir);
-            else
-                System.Diagnostics.Process.Start("xdg-open", _dir);
+            var psi = OperatingSystem.IsWindows()
+                ? new System.Diagnostics.ProcessStartInfo("explorer.exe")
+                : OperatingSystem.IsMacOS()
+                    ? new System.Diagnostics.ProcessStartInfo("/usr/bin/open")
+                    : new System.Diagnostics.ProcessStartInfo("xdg-open");
+            // ArgumentList avoids whitespace splitting on paths like "Z.ai Backups/2026-12-13 2137"
+            psi.ArgumentList.Add(_dir);
+            System.Diagnostics.Process.Start(psi);
         }
         catch { }
     }
@@ -706,13 +708,22 @@ internal sealed class ReaderView : UserControl
             if (OperatingSystem.IsWindows())
             {
                 System.Diagnostics.Process.Start("explorer.exe",
-                    reveal ? $"/select,\"{full}\"" : full);
+                    reveal ? $"/select,\"{full}\"" : $"\"{full}\"");
             }
             else if (OperatingSystem.IsMacOS())
-                System.Diagnostics.Process.Start("open", reveal ? $"-R {full}" : full);
+            {
+                // ArgumentList keeps spaces in "Z.ai Backups/<date>" intact
+                var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/open");
+                if (reveal) psi.ArgumentList.Add("-R");
+                psi.ArgumentList.Add(full);
+                System.Diagnostics.Process.Start(psi);
+            }
             else
-                System.Diagnostics.Process.Start("xdg-open",
-                    reveal ? Path.GetDirectoryName(full) ?? full : full);
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("xdg-open");
+                psi.ArgumentList.Add(reveal ? Path.GetDirectoryName(full) ?? full : full);
+                System.Diagnostics.Process.Start(psi);
+            }
         }
         catch { }
     }
@@ -806,9 +817,17 @@ internal sealed class ReaderView : UserControl
                 System.Diagnostics.Process.Start(psi);
             }
             else if (OperatingSystem.IsMacOS())
-                System.Diagnostics.Process.Start("open", url);
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/open");
+                psi.ArgumentList.Add(url);
+                System.Diagnostics.Process.Start(psi);
+            }
             else
-                System.Diagnostics.Process.Start("xdg-open", url);
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo("xdg-open");
+                psi.ArgumentList.Add(url);
+                System.Diagnostics.Process.Start(psi);
+            }
         }
         catch { }
     }

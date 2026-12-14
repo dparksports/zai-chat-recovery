@@ -563,18 +563,27 @@ def tool_names(blocks):
 def file_extracts(files):
     """(kind, name, url) triples for a message's `files` - where the API keeps
     attachments (documents, images, other files), as site-relative URLs. The
-    file itself is served one segment further than the record (/content)."""
+    file itself is served one segment further than the record (/content).
+    Some uploads (.zip, .HEIC) omit `url` and carry only `id`."""
     out = []
+    origin = API.rsplit("/api/", 1)[0]
     for f in files if isinstance(files, list) else []:
         if not isinstance(f, dict):
             continue
         t = str(f.get("type") or f.get("media") or "file").lower()
         kind = "image" if t == "image" else "audio" if t == "audio" else "file"
-        url = f.get("url")
-        if isinstance(url, str) and url.startswith("/api/v1/files/") \
+        file_obj = f.get("file") if isinstance(f.get("file"), dict) else {}
+        meta_obj = file_obj.get("meta") if isinstance(file_obj.get("meta"), dict) else {}
+        url = f.get("url") or meta_obj.get("cdn_url")
+        if not url:
+            fid = f.get("id") or file_obj.get("id")
+            if isinstance(fid, str) and fid:
+                url = f"{origin}/api/v1/files/{fid}/content"
+        elif isinstance(url, str) and url.startswith("/api/v1/files/") \
                 and not url.endswith("/content"):
-            url = API.rsplit("/api/", 1)[0] + url + "/content"
-        out.append((kind, f.get("name") or f.get("filename") or "file", url))
+            url = origin + url + "/content"
+        name = f.get("name") or f.get("filename") or file_obj.get("filename") or "file"
+        out.append((kind, name, url))
     return out
 
 
@@ -842,12 +851,22 @@ def build_brief_markdown(title, updated_text, rows, depth):
     return "\n".join(head) + text
 
 
-def linearize(messages):
-    """Order message ids root->leaf, preferring the latest branch at forks.
+def linearize(messages, current_id=None):
+    """Order message ids root->leaf along the active branch.
 
-    Iterative on purpose: the recursive walk overflowed Python's stack on
-    linear chats of ~1000+ messages - exactly the heavy-user case this tool
-    serves."""
+    When chat.history.currentId is present and resolves in messages, walk
+    backward via parentId and reverse - that is the exact branch the website
+    displays (falling back to the last-child walk only when currentId is
+    absent). Iterative on purpose: the recursive walk overflowed Python's
+    stack on linear chats of ~1000+ messages."""
+    if current_id and current_id in messages:
+        chain, seen, node = [], set(), current_id
+        while node is not None and node in messages and node not in seen:
+            seen.add(node)
+            chain.append(node)
+            node = messages[node].get("parentId")
+        chain.reverse()
+        return chain
     children = {}
     for k, m in messages.items():
         children.setdefault(m.get("parentId"), []).append(k)
@@ -907,8 +926,9 @@ def render_reopen_page(chats, outdir, email, msg_counts=None):
 
 
 def render_chat(chat_meta, detail, outdir):
-    messages = (detail.get("chat") or {}).get("history", {}).get("messages", {})
-    order = linearize(messages)
+    hist = (detail.get("chat") or {}).get("history") or {}
+    messages = hist.get("messages") or {}
+    order = linearize(messages, hist.get("currentId"))
     cid = chat_meta["id"]
     fname = f"{safe_name(chat_meta.get('title'))}__{cid[:8]}.md"
     n = 0
@@ -1025,7 +1045,8 @@ def run_brief(args):
     title = sel.get("title") or "(untitled)"
     print(f"Building a {args.depth} handoff brief for \"{title}\"...")
     detail = api("GET", f"/chats/{cid}", tok)
-    messages = (detail.get("chat") or {}).get("history", {}).get("messages", {})
+    hist = (detail.get("chat") or {}).get("history") or {}
+    messages = hist.get("messages") or {}
     ids = list(messages)
     for i in range(0, len(ids), 100):
         r = api("POST", f"/chats/{cid}/messages/batch", tok,
@@ -1036,7 +1057,7 @@ def run_brief(args):
                 messages[k]["content_detail"] = cm
         time.sleep(0.4)
     rows = []
-    for k in linearize(messages):
+    for k in linearize(messages, hist.get("currentId")):
         m = messages.get(k, {})
         vis, think, tools, atts = message_parts(m)
         if not vis and not think:
