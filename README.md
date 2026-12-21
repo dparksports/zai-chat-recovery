@@ -41,7 +41,7 @@ Calm advice for the bad day lives behind the **"? Dos and don'ts"** button at th
 | `ZaiChatRecovery-mac-arm64.zip` | Mac with Apple chip (M1/M2/M3…) — see "Mac: how to open it the first time" below |
 | `ZaiChatRecovery-mac-x64.zip` | Intel Mac — same one-time open step below |
 | `ZaiChatRecovery-linux-x64.tar.gz` | Linux |
-| `recover_zai_chats.py` | For people who like terminals: one Python file, no installs |
+| `recover_zai_chats.py` (in this repository) | For people who like terminals: one Python file, no installs |
 
 **Windows note:** Windows may show a blue "protected your PC" screen because the app isn't from a big company. Click **More info → Run anyway**. (The app is open source — anyone can read exactly what it does.)
 
@@ -129,7 +129,7 @@ Every time you save, the app creates a **new backup folder with the date on it**
 - **"Check the website now"** — back from a trip? This button (the Recover tab's main button, once you have a backup) compares the website with your newest backup and tells you in plain words how many chats aren't saved yet. It asks only when you press it, and shows when you last asked.
 - **Unchanged chats cost nothing.** If a chat is the same as last month, the two backups share it quietly under the hood — you still see complete, independent folders for every date.
 - **"Check my backups"** — its own tab. It re-checks every file in every dated backup against its built-in integrity list and tells you in plain words: *"All 100 files across 2 backups verified — everything is intact."* It runs by itself the first time you look. If anything ever gets damaged or deleted, it names the file and the date it can be recovered from.
-- **Go back in time.** In the reader, the **Backup date** picker shows every saved date. Pick an older one to see your chats exactly as they were that day — and everything works there too: reading, copying, even restoring a chat back to your account from any date.
+- **Go back in time.** In the reader, the **Backup date** picker shows every saved date. Pick an older one to see your chats exactly as they were that day — and everything works there too: reading, copying, handoff briefs.
 
 ## If the letters feel small
 
@@ -188,6 +188,8 @@ The desktop app can check itself (nothing is saved by any of these): `--selftest
 open -n -W -a ZaiChatRecovery --args --signin-selftest   # report: $TMPDIR/zai-signin-selftest.txt
 /Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery --signin-selftest   # same, printed in Terminal
 ```
+
+The cross-platform **desktop app** lives in `desktop-app/` (Avalonia, .NET 10). The repository also keeps the original Windows-only WinForms app from v1.0.0 under `windows-app/` — it is superseded by the desktop app and no longer ships in releases.
 
 ---
 
