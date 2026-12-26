@@ -993,7 +993,7 @@ enum IsolatedBrowserSignIn {
 
     private static func bidiCall(task: URLSessionWebSocketTask, id: Int, method: String, params: [String: Any]) async -> [String: Any]? {
         let obj: [String: Any] = ["id": id, "method": method, "params": params]
-        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+        guard let data = try? SafeJSON.encode(obj),
               let json = String(data: data, encoding: .utf8) else { return nil }
         do {
             try await task.send(.string(json))

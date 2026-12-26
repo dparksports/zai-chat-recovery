@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="490" viewBox="0 0 1240 490" role="img" aria-label="Version history, calendar time travel, meaning search, and conversation compression">
+  <rect width="1240" height="490" rx="20" fill="#F5F7FA" stroke="#DCE3EE" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif">
+    <text x="620" y="46" fill="#1D1D1F" font-size="28" font-weight="800" text-anchor="middle">Manage Hundreds of Conversations Without Getting Lost</text>
+    <text x="620" y="74" fill="#6E6E73" font-size="16" text-anchor="middle">Go back to any day, see every edit, search by meaning inside files, and shrink long threads into crisp pages.</text>
+
+    <!-- Panel 1: Versioning & Calendar Time Travel -->
+    <rect x="40" y="100" width="372" height="356" rx="16" fill="#FFFFFF" stroke="#D8E0EC"/>
+    <rect x="60" y="120" width="188" height="24" rx="12" fill="#FFF7ED"/>
+    <text x="154" y="137" fill="#C2410C" font-size="11.5" font-weight="700" text-anchor="middle">TIME TRAVEL &amp; VERSIONS</text>
+    <text x="60" y="170" fill="#1D1D1F" font-size="19" font-weight="800">Rewind to Any Day</text>
+    <text x="60" y="194" fill="#6E6E73" font-size="13.5">Pick a date on the calendar in two ways:</text>
+
+    <!-- Calendar Pills -->
+    <rect x="60" y="210" width="96" height="32" rx="8" fill="#F3F4F6"/>
+    <text x="108" y="231" fill="#374151" font-size="12.5" font-weight="600" text-anchor="middle">Oct 14 &#183; v1</text>
+    <rect x="166" y="210" width="96" height="32" rx="8" fill="#F3F4F6"/>
+    <text x="214" y="231" fill="#374151" font-size="12.5" font-weight="600" text-anchor="middle">Nov 08 &#183; v2</text>
+    <rect x="272" y="210" width="118" height="32" rx="8" fill="#007AFF"/>
+    <text x="331" y="231" fill="#FFFFFF" font-size="12.5" font-weight="700" text-anchor="middle">Dec 25 &#183; Latest</text>
+
+    <rect x="60" y="256" width="332" height="84" rx="10" fill="#FFFBEB" stroke="#FDE68A"/>
+    <text x="74" y="278" fill="#92400E" font-size="12" font-weight="700">WHAT CHANGED IN VERSION 3:</text>
+    <text x="74" y="298" fill="#1D1D1F" font-size="12.5">&#8226; Title renamed &amp; 2 new turns added</text>
+    <text x="74" y="317" fill="#1D1D1F" font-size="12.5">&#8226; 1 edited reply (click pill to view old wording)</text>
+    <text x="74" y="334" fill="#15803D" font-size="12" font-weight="600">&#8226; &lt; 1/2 &gt; switcher keeps every regenerated reply</text>
+
+    <text x="60" y="368" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; &#8220;Chats on This Day&#8221; &#8212; jumps to that day&#8217;s turns</text>
+    <text x="60" y="391" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; &#8220;Vault As of Day&#8221; &#8212; exact past snapshot state</text>
+    <text x="60" y="414" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; Older backups stay 100% read-only &amp; intact</text>
+
+    <!-- Panel 2: Hybrid Keyword + Semantic + OCR Search -->
+    <rect x="434" y="100" width="372" height="356" rx="16" fill="#FFFFFF" stroke="#D8E0EC"/>
+    <rect x="454" y="120" width="214" height="24" rx="12" fill="#EEF4FF"/>
+    <text x="561" y="137" fill="#0066CC" font-size="11.5" font-weight="700" text-anchor="middle">WORDS + MEANING + FILES</text>
+    <text x="454" y="170" fill="#1D1D1F" font-size="19" font-weight="800">Find It Without Exact Words</text>
+    <text x="454" y="194" fill="#6E6E73" font-size="13.5">Searches chat text, PDFs, and photo text at once:</text>
+
+    <!-- Search Input Mock -->
+    <rect x="454" y="210" width="332" height="34" rx="9" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="470" y="232" fill="#0F172A" font-size="13" font-weight="600">Search: &#8220;roofing contractor price&#8221;</text>
+
+    <!-- Hit Card -->
+    <rect x="454" y="256" width="332" height="84" rx="10" fill="#EEF4FF" stroke="#BFDBFE"/>
+    <text x="468" y="278" fill="#0066CC" font-size="11.5" font-weight="700">MATCHED BY MEANING + PDF TEXT</text>
+    <text x="468" y="299" fill="#1D1D1F" font-size="13.5" font-weight="700">Home Roof &amp; Warranty Plan</text>
+    <text x="468" y="320" fill="#475569" font-size="12">Inside roof_quote.pdf: &#8220;Cedar shingle $8,450...&#8221;</text>
+
+    <text x="454" y="368" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; Finds concepts even when zero words match</text>
+    <text x="454" y="391" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; Reads inside attached PDFs &amp; camera photos</text>
+    <text x="454" y="414" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; Runs 100% privately on your Mac &#8212; zero cloud</text>
+
+    <!-- Panel 3: Plain-Language Conversation Compression -->
+    <rect x="828" y="100" width="372" height="356" rx="16" fill="#FFFFFF" stroke="#D8E0EC"/>
+    <rect x="848" y="120" width="214" height="24" rx="12" fill="#DCFCE7"/>
+    <text x="955" y="137" fill="#15803D" font-size="11.5" font-weight="700" text-anchor="middle">PLAIN-ENGLISH COMPRESSION</text>
+    <text x="848" y="170" fill="#1D1D1F" font-size="19" font-weight="800">Shrink Huge Chats by ~85%</text>
+    <text x="848" y="194" fill="#6E6E73" font-size="13.5">Shown in everyday pages &#8212; not confusing jargon:</text>
+
+    <!-- Before / After Visual Meter -->
+    <rect x="848" y="212" width="332" height="26" rx="7" fill="#E2E8F0"/>
+    <text x="860" y="229" fill="#475569" font-size="12" font-weight="600">Before: 28 pages (full messy history)</text>
+
+    <rect x="848" y="246" width="332" height="28" rx="7" fill="#ECFDF5"/>
+    <rect x="848" y="246" width="68" height="28" rx="7" fill="#16A34A"/>
+    <text x="928" y="265" fill="#15803D" font-size="12.5" font-weight="800">After: 4 pages &#183; Shrunk by 86%!</text>
+
+    <rect x="848" y="286" width="332" height="54" rx="10" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="862" y="307" fill="#1D1D1F" font-size="12" font-weight="700">3 Simple Presets:</text>
+    <text x="862" y="326" fill="#475569" font-size="12">Quick Catch-Up &#183; Smart Balance &#183; Clean Full Copy</text>
+
+    <text x="848" y="368" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; Keeps all your questions &amp; final decisions</text>
+    <text x="848" y="391" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; Collapses older code/text drafts into latest</text>
+    <text x="848" y="414" fill="#3A3A3C" font-size="13" font-weight="600">&#10003; Flags unanswered questions at the bottom</text>
+  </g>
+</svg>

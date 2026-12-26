@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="540" viewBox="0 0 1240 540" role="img" aria-label="Cherry-pick across conversations, ask any AI, get a second opinion, and see source provenance">
+  <rect width="1240" height="540" rx="20" fill="#F5F7FA" stroke="#DCE3EE" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif">
+    <text x="620" y="46" fill="#1D1D1F" font-size="28" font-weight="800" text-anchor="middle">Cherry-Pick Any Pieces &#8594; Ask Any AI &#8594; Second Opinion &amp; Provenance</text>
+    <text x="620" y="74" fill="#6E6E73" font-size="16" text-anchor="middle">Always see which AI service spoke, who reviewed whom, and which exact snippet, photo, or PDF backed every point.</text>
+
+    <!-- Step 1: Pick Pieces Across Any Chats & Files -->
+    <rect x="36" y="100" width="356" height="404" rx="16" fill="#FFFFFF" stroke="#D8E0EC"/>
+    <circle cx="68" cy="132" r="15" fill="#007AFF"/>
+    <text x="68" y="137" fill="#FFFFFF" font-size="14" font-weight="800" text-anchor="middle">1</text>
+    <text x="94" y="138" fill="#1D1D1F" font-size="18" font-weight="800">Cherry-Pick Any Pieces</text>
+    <text x="56" y="164" fill="#6E6E73" font-size="13">Click &#8220;+ Pick&#8221; across any chats, files, or captures:</text>
+
+    <!-- Tagged Basket Items -->
+    <rect x="56" y="182" width="316" height="58" rx="10" fill="#EEF4FF" stroke="#BFDBFE"/>
+    <text x="70" y="204" fill="#0066CC" font-size="12" font-weight="800">[S1] Conversation Excerpt &#183; Said by You</text>
+    <text x="70" y="224" fill="#374151" font-size="12">From &#8220;Roof Quote Chat&#8221; &#8212; $8,450 total agreed</text>
+
+    <rect x="56" y="250" width="316" height="58" rx="10" fill="#EEF4FF" stroke="#BFDBFE"/>
+    <text x="70" y="272" fill="#4F46E5" font-size="12" font-weight="800">[S2] Code / Formula Block &#183; Z.ai GLM</text>
+    <text x="70" y="292" fill="#374151" font-size="12">From &#8220;Budget Model&#8221; &#8212; 50% deposit rule</text>
+
+    <rect x="56" y="318" width="316" height="58" rx="10" fill="#F0FDF4" stroke="#BBF7D0"/>
+    <text x="70" y="340" fill="#15803D" font-size="12" font-weight="800">[F1] PDF Document &#183; sample_invoice.pdf</text>
+    <text x="70" y="360" fill="#374151" font-size="12">Visual pages + text: &#8220;Invoice #99 &#183; $4,200&#8221;</text>
+
+    <rect x="56" y="386" width="316" height="58" rx="10" fill="#FFF7ED" stroke="#FED7AA"/>
+    <text x="70" y="408" fill="#C2410C" font-size="12" font-weight="800">[F2] Photo / Screen Crop &#183; Desk Receipt</text>
+    <text x="70" y="428" fill="#374151" font-size="12">Snapped via iPhone Desk View + OCR</text>
+
+    <text x="56" y="476" fill="#6E6E73" font-size="12.5">Trim any excerpt inline before sending.</text>
+
+    <!-- Arrow 1 -> 2 -->
+    <text x="412" y="306" fill="#007AFF" font-size="24" font-weight="800" text-anchor="middle">&#8594;</text>
+
+    <!-- Step 2: Ask Primary AI + Independent Second Opinion -->
+    <rect x="432" y="100" width="356" height="404" rx="16" fill="#FFFFFF" stroke="#D8E0EC"/>
+    <circle cx="464" cy="132" r="15" fill="#4F46E5"/>
+    <text x="464" y="137" fill="#FFFFFF" font-size="14" font-weight="800" text-anchor="middle">2</text>
+    <text x="490" y="138" fill="#1D1D1F" font-size="18" font-weight="800">Ask One AI, Review With Another</text>
+    <text x="452" y="164" fill="#6E6E73" font-size="13">Mix local private models and cloud providers freely:</text>
+
+    <!-- Provider Grid -->
+    <rect x="452" y="182" width="316" height="118" rx="12" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="468" y="205" fill="#1D1D1F" font-size="13" font-weight="700">Primary Answer (Pick Any Service):</text>
+    <rect x="468" y="216" width="136" height="26" rx="13" fill="#F3E8FF"/>
+    <text x="536" y="233" fill="#7E22CE" font-size="11.5" font-weight="700" text-anchor="middle">On-Device Mac AI</text>
+    <rect x="612" y="216" width="140" height="26" rx="13" fill="#E0E7FF"/>
+    <text x="682" y="233" fill="#4338CA" font-size="11.5" font-weight="700" text-anchor="middle">Z.ai GLM &#183; Ollama</text>
+    <rect x="468" y="250" width="90" height="26" rx="13" fill="#FFEDD5"/>
+    <text x="513" y="267" fill="#C2410C" font-size="11.5" font-weight="700" text-anchor="middle">Claude</text>
+    <rect x="566" y="250" width="90" height="26" rx="13" fill="#CCFBF1"/>
+    <text x="611" y="267" fill="#0F766E" font-size="11.5" font-weight="700" text-anchor="middle">ChatGPT</text>
+    <rect x="664" y="250" width="88" height="26" rx="13" fill="#DBEAFE"/>
+    <text x="708" y="267" fill="#1D4ED8" font-size="11.5" font-weight="700" text-anchor="middle">Gemini</text>
+
+    <!-- Down Arrow inside Card 2 -->
+    <text x="610" y="326" fill="#4F46E5" font-size="20" font-weight="800" text-anchor="middle">&#8595;</text>
+
+    <!-- Second Opinion Box -->
+    <rect x="452" y="340" width="316" height="138" rx="12" fill="#FFF7ED" stroke="#FDBA74"/>
+    <text x="468" y="365" fill="#9A3412" font-size="13.5" font-weight="800">1-Click &#8220;Second Opinion&#8221; Peer Review</text>
+    <text x="468" y="388" fill="#374151" font-size="12.5">Auto-selects a DIFFERENT AI provider to check:</text>
+    <text x="468" y="410" fill="#1D1D1F" font-size="12">&#8226; Factual accuracy, math &amp; blind spots</text>
+    <text x="468" y="430" fill="#1D1D1F" font-size="12">&#8226; Cross-check every claim vs. PDFs &amp; photos</text>
+    <text x="468" y="450" fill="#1D1D1F" font-size="12">&#8226; Alternative approaches &amp; stronger rewrites</text>
+
+    <!-- Arrow 2 -> 3 -->
+    <text x="808" y="306" fill="#007AFF" font-size="24" font-weight="800" text-anchor="middle">&#8594;</text>
+
+    <!-- Step 3: Annotated Speaker & Context Provenance -->
+    <rect x="828" y="100" width="376" height="404" rx="16" fill="#FFFFFF" stroke="#D8E0EC"/>
+    <circle cx="860" cy="132" r="15" fill="#15803D"/>
+    <text x="860" y="137" fill="#FFFFFF" font-size="14" font-weight="800" text-anchor="middle">3</text>
+    <text x="886" y="138" fill="#1D1D1F" font-size="18" font-weight="800">Clear Provenance Annotations</text>
+    <text x="848" y="164" fill="#6E6E73" font-size="13">Every reply labels speaker + clickable source chips:</text>
+
+    <!-- Annotated Answer Mockup -->
+    <rect x="848" y="182" width="336" height="296" rx="12" fill="#F9FAFB" stroke="#D1D5DB"/>
+    <rect x="862" y="196" width="224" height="22" rx="11" fill="#FFEDD5"/>
+    <text x="974" y="211" fill="#C2410C" font-size="11" font-weight="700" text-anchor="middle">Claude &#183; Reviewing Z.ai GLM [R1]</text>
+
+    <text x="862" y="240" fill="#1D1D1F" font-size="12.5">&#8220;Z.ai&#8217;s summary [R1] got the $8,450 roof</text>
+    <text x="862" y="259" fill="#1D1D1F" font-size="12.5">total right [S1], but missed that the $4,200</text>
+    <text x="862" y="278" fill="#1D1D1F" font-size="12.5">invoice [F1] is $25 below 50% [S2].&#8221;</text>
+
+    <!-- Provenance Attribution Sub-Card -->
+    <rect x="862" y="296" width="308" height="166" rx="10" fill="#FFFFFF" stroke="#FDBA74"/>
+    <text x="876" y="317" fill="#9A3412" font-size="11" font-weight="800">SAID BY CLAUDE &#183; BASED ON 4 PIECES:</text>
+
+    <rect x="876" y="328" width="136" height="22" rx="11" fill="#FFF7ED"/>
+    <text x="944" y="343" fill="#C2410C" font-size="10.5" font-weight="700" text-anchor="middle">[R1] Z.ai Reply</text>
+    <rect x="1020" y="328" width="136" height="22" rx="11" fill="#EEF4FF"/>
+    <text x="1088" y="343" fill="#0066CC" font-size="10.5" font-weight="700" text-anchor="middle">[S1] Roof Chat (You)</text>
+
+    <rect x="876" y="356" width="136" height="22" rx="11" fill="#F0FDF4"/>
+    <text x="944" y="371" fill="#15803D" font-size="10.5" font-weight="700" text-anchor="middle">[F1] invoice.pdf</text>
+    <rect x="1020" y="356" width="136" height="22" rx="11" fill="#EEF4FF"/>
+    <text x="1088" y="371" fill="#4F46E5" font-size="10.5" font-weight="700" text-anchor="middle">[S2] Deposit Formula</text>
+
+    <line x1="876" y1="390" x2="1156" y2="390" stroke="#F3F4F6"/>
+    <text x="876" y="409" fill="#4B5563" font-size="11" font-weight="600">Click any [S#] or [F#] chip to jump straight</text>
+    <text x="876" y="426" fill="#4B5563" font-size="11" font-weight="600">to that conversation turn or preview the file</text>
+    <text x="876" y="443" fill="#4B5563" font-size="11" font-weight="600">in macOS Quick Look!</text>
+  </g>
+</svg>

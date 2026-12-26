@@ -1026,6 +1026,9 @@ struct CherryPickWorkbenchSheet: View {
     @ViewState private var reviewBadge: String = ""
     @ViewState private var reviewProvenance: ResponseProvenance? = nil
     @ViewState private var savedChatId: String? = nil
+    @ViewState private var showInlineCamera: Bool = false
+    @ViewState private var showInlineScreenStudio: Bool = false
+    @ViewState private var croppingBasketIndex: Int? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1053,24 +1056,123 @@ struct CherryPickWorkbenchSheet: View {
                 selectedItemID = state.cherryPickBasket.first?.id
             }
         }
+        .sheet(isPresented: $showInlineCamera) {
+            CameraCaptureSheet(backupRoot: state.vault.backupRootURL) { urls in
+                state.addLocalFilesToBasket(urls)
+                if selectedItemID == nil { selectedItemID = state.cherryPickBasket.first?.id }
+            }
+        }
+        .sheet(isPresented: $showInlineScreenStudio) {
+            ScreenCaptureStudioSheet(backupRoot: state.vault.backupRootURL) { urls in
+                state.addLocalFilesToBasket(urls)
+                if selectedItemID == nil { selectedItemID = state.cherryPickBasket.first?.id }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { croppingBasketIndex != nil },
+            set: { if !$0 { croppingBasketIndex = nil } }
+        )) {
+            if let idx = croppingBasketIndex,
+               idx < state.cherryPickBasket.count,
+               let srcURL = state.cherryPickBasket[idx].fileURL {
+                ImageCropAndMarkupSheet(
+                    sourceURL: srcURL,
+                    backupRoot: state.vault.backupRootURL
+                ) { editedURL in
+                    let note = state.cherryPickBasket[idx].editableText
+                    state.cherryPickBasket[idx] = CherryPickItem(
+                        id: "file|\(editedURL.standardizedFileURL.path)",
+                        kind: .localMacFile(editedURL),
+                        editableText: note,
+                        isIncluded: state.cherryPickBasket[idx].isIncluded
+                    )
+                    selectedItemID = state.cherryPickBasket[idx].id
+                }
+            }
+        }
     }
 
     private var headerBar: some View {
-        HStack {
+        HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Cherry-Pick Workbench")
                     .font(.title3.bold())
-                Text("Combine excerpts, code blocks, photos, and PDFs from any conversations — ask one AI, and optionally have a second AI review the answer.")
+                Text("Combine excerpts, code blocks, screenshots, camera photos, and PDFs — ask one AI, and have another AI review the answer.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+
+            Menu {
+                Button {
+                    captureScreenIntoWorkbench(mode: .portionCrosshair)
+                } label: {
+                    Label("Select Portion of Any Display (Crosshair)", systemImage: "viewfinder.rectangular")
+                }
+                Button {
+                    captureScreenIntoWorkbench(mode: .singleWindow)
+                } label: {
+                    Label("Snap Single Window", systemImage: "macwindow")
+                }
+                let displays = MacScreenCaptureService.connectedDisplays()
+                if !displays.isEmpty {
+                    Divider()
+                    ForEach(displays) { disp in
+                        Button {
+                            state.captureFullDisplayForQuery(disp, destination: .cherryPickBasket)
+                        } label: {
+                            Label("Capture Entire \(disp.menuTitle)", systemImage: "display")
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    showInlineScreenStudio = true
+                } label: {
+                    Label("Screen Studio (Preview & Crop)…", systemImage: "crop")
+                }
+                if MacScreenCaptureService.clipboardContainsImage() {
+                    Button {
+                        state.pasteClipboardImage(destination: .cherryPickBasket)
+                    } label: {
+                        Label("Paste Clipboard Image", systemImage: "doc.on.clipboard")
+                    }
+                }
+            } label: {
+                Label("Screen", systemImage: "viewfinder.rectangular")
+            } primaryAction: {
+                captureScreenIntoWorkbench(mode: .portionCrosshair)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.bordered)
+
+            Button {
+                showInlineCamera = true
+            } label: {
+                Label("Camera…", systemImage: "camera")
+            }
+            .buttonStyle(.bordered)
+
             Button {
                 pickMacFiles()
             } label: {
-                Label("Add Photos / PDFs / Files…", systemImage: "plus.rectangle.on.folder")
+                Label("Files / PDFs…", systemImage: "plus.rectangle.on.folder")
             }
             .buttonStyle(.bordered)
+        }
+    }
+
+    private func captureScreenIntoWorkbench(mode: ScreenInteractiveMode) {
+        let root = state.vault.backupRootURL
+        Task { @MainActor in
+            if let url = try? await MacScreenCaptureService.captureInteractively(
+                mode: mode,
+                hideAppWhileSelecting: true,
+                backupRoot: root
+            ) {
+                state.addLocalFilesToBasket([url])
+                if selectedItemID == nil { selectedItemID = state.cherryPickBasket.first?.id }
+            }
         }
     }
 
@@ -1127,6 +1229,16 @@ struct CherryPickWorkbenchSheet: View {
                             Spacer()
 
                             if let url = item.fileURL {
+                                if AttachmentCategory.classify(name: url.lastPathComponent, kind: "file", mimeType: nil) == .image {
+                                    Button {
+                                        croppingBasketIndex = idx
+                                    } label: {
+                                        Image(systemName: "crop")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("Crop, rotate, or highlight a portion of this image")
+                                }
+
                                 Button {
                                     state.quickLookURL = url
                                 } label: {
@@ -1484,6 +1596,7 @@ struct PeerReviewSheet: View {
     @ViewState private var extraMacFiles: [URL] = []
     @ViewState private var isReviewing: Bool = false
     @ViewState private var errorMessage: String? = nil
+    @ViewState private var showPeerCamera: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1539,8 +1652,31 @@ struct PeerReviewSheet: View {
                            isOn: $includeConversationAttachments)
                 }
 
-                HStack {
-                    Button("Attach Extra Photo / PDF from Mac…") {
+                HStack(spacing: 8) {
+                    Button {
+                        let root = state.vault.backupRootURL
+                        Task { @MainActor in
+                            if let url = try? await MacScreenCaptureService.captureInteractively(
+                                mode: .portionCrosshair,
+                                hideAppWhileSelecting: true,
+                                backupRoot: root
+                            ) {
+                                extraMacFiles.append(url)
+                            }
+                        }
+                    } label: {
+                        Label("Screen Portion", systemImage: "viewfinder.rectangular")
+                    }
+                    .controlSize(.small)
+
+                    Button {
+                        showPeerCamera = true
+                    } label: {
+                        Label("Camera…", systemImage: "camera")
+                    }
+                    .controlSize(.small)
+
+                    Button("Attach File / PDF…") {
                         let panel = NSOpenPanel()
                         panel.canChooseFiles = true
                         panel.canChooseDirectories = false
@@ -1552,7 +1688,7 @@ struct PeerReviewSheet: View {
                     .controlSize(.small)
 
                     if !extraMacFiles.isEmpty {
-                        Text("\(extraMacFiles.count) extra file(s) attached")
+                        Text("\(extraMacFiles.count) extra capture/file(s)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1595,6 +1731,11 @@ struct PeerReviewSheet: View {
                 for: target.assistantNode.modelOrProvider,
                 preferred: state.providerSettings.preferredProvider
             )
+        }
+        .sheet(isPresented: $showPeerCamera) {
+            CameraCaptureSheet(backupRoot: state.vault.backupRootURL) { urls in
+                extraMacFiles.append(contentsOf: urls)
+            }
         }
     }
 

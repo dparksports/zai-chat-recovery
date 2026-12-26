@@ -8,7 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_VERSION="${1:-2026.12.25.2}"
+APP_VERSION="${1:-2026.12.25.3}"
 
 cd "$SCRIPT_DIR"
 
@@ -43,6 +43,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>${APP_VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSCameraUsageDescription</key><string>Used only when you take a photo with your Mac, USB, or iPhone Continuity Camera to include in a question.</string>
   <key>NSMicrophoneUsageDescription</key><string>Used only when you start a voice conversation with one of your saved chats.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Transcribes your spoken follow-up questions on this Mac.</string>
 </dict>

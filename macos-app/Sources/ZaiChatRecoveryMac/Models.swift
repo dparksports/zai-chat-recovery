@@ -564,3 +564,77 @@ struct ResponseProvenance: Codable, Hashable, Sendable {
     let sources: [ContextSourceRef]
     let attributions: [ClaimAttribution]
 }
+
+// MARK: - Objective-C Exception-Safe JSON Helpers
+//
+// Foundation's `+[NSJSONSerialization dataWithJSONObject:options:error:]` throws an
+// uncatchable Objective-C `NSInvalidArgumentException` (`SIGABRT`) instead of returning
+// an `NSError` whenever a top-level value is a String, Number, Bool, NSNull, bridged
+// Swift `Optional.none as Any`, or contains non-finite floats. Always sanitize and
+// check `JSONSerialization.isValidJSONObject` before encoding!
+
+enum SafeJSON {
+    /// Converts any decoded JSON fragment (`String`, `NSNull`, `NSNumber`, `Bool`, `[Any]`, `[String: Any]`)
+    /// into a compact JSON/string representation without ever throwing an Objective-C exception.
+    static func stringifyFragment(_ value: Any?) -> String? {
+        guard let value else { return nil }
+        if value is NSNull { return nil }
+        if let str = value as? String { return str }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue ? "true" : "false"
+            }
+            let d = num.doubleValue
+            return d.isFinite ? num.stringValue : nil
+        }
+        let cleaned = sanitizeValue(value)
+        if JSONSerialization.isValidJSONObject(cleaned),
+           let data = try? JSONSerialization.data(withJSONObject: cleaned),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return nil
+    }
+
+    /// Safely encodes a JSON container (`[String: Any]` or `[Any]`) to `Data`, converting
+    /// bridged Swift `nil`s and non-finite numbers cleanly and verifying `isValidJSONObject`
+    /// so `NSJSONSerialization` can never abort the process.
+    static func encode(_ object: Any, options: JSONSerialization.WritingOptions = []) throws -> Data {
+        let cleaned = sanitizeValue(object)
+        guard JSONSerialization.isValidJSONObject(cleaned) else {
+            throw NSError(domain: "SafeJSON", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid top-level or nested JSON value prevented unsafe serialization."
+            ])
+        }
+        return try JSONSerialization.data(withJSONObject: cleaned, options: options)
+    }
+
+    private static func sanitizeValue(_ raw: Any) -> Any {
+        let mirror = Mirror(reflecting: raw)
+        if mirror.displayStyle == .optional {
+            if let child = mirror.children.first {
+                return sanitizeValue(child.value)
+            }
+            return NSNull()
+        }
+        if raw is NSNull || raw is String {
+            return raw
+        }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return num }
+            return num.doubleValue.isFinite ? num : NSNull()
+        }
+        if let dict = raw as? [String: Any] {
+            var out: [String: Any] = [:]
+            out.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                out[k] = sanitizeValue(v)
+            }
+            return out
+        }
+        if let arr = raw as? [Any] {
+            return arr.map { sanitizeValue($0) }
+        }
+        return String(describing: raw)
+    }
+}

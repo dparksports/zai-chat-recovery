@@ -1,202 +1,251 @@
-# Z.ai Chat Recovery
+# Z.ai Chat Vault & Recovery
 
-![Z.ai Chat Recovery](assets/banner.svg)
+![Z.ai Chat Vault & Recovery Overview](assets/hero-vault-overview.svg)
 
-**Your chat list looks empty. Take a breath — your chats are almost certainly still there.**
+**Did your `chat.z.ai` sidebar suddenly look empty? Did an old photo or PDF link stop working? Or do you wish all your AI conversations lived safely on your own computer — searchable, visual, and ready to answer follow-up questions anytime?**
 
-Sometimes the chat.z.ai website stops showing your conversation list (it happened to many people on October 16, 2026). It looks like everything was deleted. It almost never is. The chats are still on the website's computers — only the list stopped showing.
+Take a breath: when `chat.z.ai` hides your conversation list, your chats are almost never gone — only the website's sidebar stopped showing them.
 
-This free, open-source app checks that for you, saves every conversation to your computer, and puts every chat one click away again.
+**Z.ai Chat Vault & Recovery** is a free, open-source app built for everyday, non-technical people first. It rescues and backs up every conversation and file onto your computer, keeps track of every version and date, lets you capture any part of your screen or any camera in one click, combines pieces across different chats to ask *any* AI service (with a second opinion from another AI!), and lets you talk to your chats out loud on your Mac or phone.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-## What do I do?
+---
 
-![Three steps](assets/steps.svg)
+## Everyday Pain Points — And How This App Eases Every One
 
-1. **Download** the app for your computer from [Releases](../../releases) (see the table below).
-2. **Press "Recover my chats."** The app looks for the sign-in your browser already saved (Chrome, Edge, Brave, Firefox, or Safari on a Mac) and tells you in plain words what it finds — like *"Your 23 chats are safe."*
-3. **Press "Save all my chats."** Everything is copied into a dated folder on your computer: readable pages, the direct links to each chat, and a safe full-fidelity copy.
+![Eight Everyday AI Pain Points and How the Vault Eases Them](assets/pain-points-relief.svg)
 
-That's it. One big button at a time.
+Jump straight to what you need right now:
 
-Everything lives behind four plain-word tabs on the left:
-
-| Tab | What it does |
+| What you're running into | How we make it effortless |
 |---|---|
-| **Recover** | Check, then save — one button at a time |
-| **My chats** | Read, search, handoff briefs; missing files flagged and re-downloadable |
-| **Backups** | Proves every saved file is intact |
-| **Settings** | Bigger text, a monthly reminder, technical details |
-
-Calm advice for the bad day lives behind the **"? Dos and don'ts"** button at the bottom of the rail.
-
-> **One thing first:** make sure you've logged in to [chat.z.ai](https://chat.z.ai) in your browser at least once on this computer. Your chats live in that account — the app uses that saved sign-in to reach them.
-
-## Downloads
-
-| File | For |
-|---|---|
-| `ZaiChatRecovery-macos26-arm64.zip` | **Native macOS 26+ app (Pure Swift, ~1.3 MB)** — Apple HIG 3-pane offline vault, Safari WebKit & Guided Full Disk Access login, per-chat version history & Calendar time travel, hybrid keyword + semantic search, cherry-picking across chats with photos & PDFs, multi-AI follow-ups & peer review, and native Mac voice conversations |
-| `ZaiChatRecovery-mac-arm64.zip` | Mac with Apple chip on older macOS (11–15) — see "Mac: how to open it the first time" below |
-| `ZaiChatRecovery-mac-x64.zip` | Intel Mac — same one-time open step below |
-| `ZaiChatRecovery-windows-x64.zip` | Windows 10/11 — unzip, open the folder, run `ZaiChatRecovery.exe` |
-| `ZaiChatRecovery-linux-x64.tar.gz` | Linux |
-| `recover_zai_chats.py` (in this repository) | For people who like terminals: one Python file, no installs |
-
-**Windows note:** Windows may show a blue "protected your PC" screen because the app isn't from a big company. Click **More info → Run anyway**. (The app is open source — anyone can read exactly what it does.)
-
-## Mac: how to open it the first time
-
-The Mac blocks apps it doesn't recognize, including this one — that's Gatekeeper doing its job. You only have to do this **once**; after that, the app opens like any other.
-
-**Step 1 — unzip and try to open it once.** Unzip the download, and double-click `ZaiChatRecovery.app`. Your Mac will say it can't be opened ("from an unidentified developer"). That's expected — this step makes your Mac record the app so you can approve it next.
-
-**Step 2 — open System Settings.** Click the Apple menu (top-left corner of the screen) → **System Settings** → **Privacy & Security**.
-
-**Step 3 — scroll down and click "Open Anyway".** Near the bottom you'll see a message about "ZaiChatRecovery" being blocked, with an **Open Anyway** button. Click it, enter your password or use Touch ID if asked, and the app opens.
-
-**If your Mac is older** (macOS Ventura or earlier): instead of Steps 2–3, just **right-click** (or Control-click) the app in Finder → **Open** → click **Open** in the window that appears.
-
-**If "Open Anyway" doesn't appear:** make sure you did Step 1 first (the button only shows up after the Mac has blocked the app once), then close and reopen System Settings.
-
-### One more thing on newer macOS: the browser's saved sign-in is private
-
-Recent macOS keeps each app's data private from other apps, so the app may not be allowed to read the sign-in your browser already saved for chat.z.ai. If it says *"This Mac is keeping Brave's sign-in private"*:
-
-**Easiest — press Sign in.** A browser window opens at chat.z.ai. Sign in there once, with the account whose chats you want. The app notices by itself, closes the window, and carries on. Nothing to change in Settings, and it works the same after every update. The window opens in your Mac's default browser when that is Brave, Chrome, Edge or Firefox, and otherwise in the first of those the app finds. **Use a different browser** in the sign-in dialog picks another, and the app remembers your pick.
-
-Other ways:
-
-- **Allow access in Settings instead** — a one-time OK for this app to read the sign-in your browser already saved (it reads nothing else there and changes nothing). Keep **ZaiChatRecovery in the Applications folder**, press the button, and under **Files & Folders** switch on **ZaiChatRecovery** (not listed? add it under **Full Disk Access**). Quit and reopen the app, then press **Check again**.
-- **Paste sign-in instead** — the app walks you through copying the sign-in out of your browser yourself. It is used for that session only, never saved, and sent to chat.z.ai only. The steps are written for your browser — Safari's included (it needs its developer features switched on first).
-- **Run from Terminal instead** — the app gives you one line to paste into Terminal. If the OS keeps the saved sign-in from that run, a browser window opens right there: sign in to chat.z.ai once and the save continues by itself (no permission needed at all). Or allow **Terminal** under Full Disk Access and the saved sign-in is used directly. Either way, chats are saved to Documents/Z.ai Backups — reopen the app to read them under "My chats".
-
-**After updating the app, allow access again.** macOS identifies each build of this app by its exact contents, so it treats a new version as a new app — the switch you turned on applies only to the version you turned it on for. That is why **Sign in** is the easiest: it needs no switch at all. The other two routes don't depend on it either.
-
-## If you're worried right now
-
-![Do and don't](assets/do-dont-tips.svg)
-
-The short version: **save first, don't fix later.** Don't log out, don't clear anything, don't delete chats in a panic — those steps are how a display problem turns into a real loss. The chat links (`chat.z.ai/c/…`) still open even while the list is empty; save them first.
-
-## Every chat, one click away
-
-![Reopen page](assets/reopen-page.svg)
-
-Every backup includes a page called **`reopen-chats.html`** — double-click it any time. It lists every chat with an **Open** button, so each conversation is one click away **even while the website's chat list looks empty**. "Open the next 10 chats" opens them in order and counts along.
-
-The same page lives behind the **"Open chats in browser"** button in the reader — that version lists every chat from **every** backup you've ever made, and marks chats that only exist in older backups. Terminal folks: `python recover_zai_chats.py --open 10` reopens the 10 newest right away.
-
-## Reading your saved chats
-
-![Viewer](assets/viewer.svg)
-
-Open the **"My chats"** tab and every conversation is there in a clean list. Search finds chats by name *and* by what was said inside them — click one, and read it like a chat, with any photos or files shown right where they appeared.
-
-**To open a chat on the website, straight from this tab:** double-click it in the list (or use "Open ↗"). It opens in your browser, on the chat itself — no extra steps.
-
-> **Backed up with a version before v2026.12.23?** Those versions saved your prompts but not the replies, so chats read as a few sentences in your own words. The app now notices: the Recover tab says how many chats need saving again, and **My chats** offers **"Update from website"**. Either one fills in the replies and their files — nothing already saved is lost.
-
-## Photos & files
-
-Photos and files inside your chats are saved with your backups — but their links on the z.ai website **expire**, so files in a backup can go missing over time. In **"My chats"**, any chat with missing files carries a small **"⚠ N missing"** badge, and a quiet strip at the top of the tab names the problem — missing files, or chats saved without their replies by an earlier version — with one button, **"Update from website"**, that fetches what is missing into your newest backup (older ones stay untouched) and re-checks its integrity list afterwards so "Backups" stays green. Every file is checked against the size the website states for it, so a wrong or damaged download is reported as missing — never stored as saved. If the app can't read a saved sign-in, that same button becomes **Sign in** instead — press it, sign in once in the window that opens, and the update carries on.
-
-## Starting fresh without losing the thread (handoff briefs)
-
-Long conversations are expensive to continue: every new message re-reads the whole history. The **"Create handoff brief"** button in the reader distills a chat — locally, for free — into a compact digest you paste into a *new* chat:
-
-- Everything **you** asked and decided, verbatim
-- The final answer where the work landed, and the most recent code
-- A **files table** that points at the copies already in your backup — reference them instead of re-uploading, and only drag in the few that still matter
-- **Still open** — questions you asked that never got an answer
-
-The preview shows the size before anything is copied (a 75,000-token transcript typically distills to ~3,000), the text stays editable so you can prune, and three depths — **Brief / Standard / Full** — trade size for completeness. Nothing is ever cut silently: the brief says so inline whenever it trims. To merge related conversations, open the brief and use **"Add another chat…"**.
-
-Terminal version: `python recover_zai_chats.py --brief newest` (or an id prefix, with `--depth brief|standard|full`) writes `brief-<id>.md`.
-
-## Bringing a chat back
-
-- **Brief** — the token-light way (see above): a local digest of the conversation for starting a new chat. Nothing is written to your account.
-- **Continue by paste** (in the reader's ⋯ menu) — copies the whole conversation so you can paste it into a new chat on the website and keep going. Nothing is written to your account. This is the complete-but-heavy path.
-
-(Putting a chat back on the website as a new conversation will return soon — we've removed that button for now while we make it clearer.)
-
-## Never lose them again: dated backups
-
-Every time you save, the app creates a **new backup folder with the date on it** — like `Z.ai Backups/2026-10-18 2030`. Older backups are never touched or changed, so you can always go back to any day.
-
-- **"Remind me on the first of each month"** (in Settings) — one checkbox, and on the first of each month the app opens itself with a nudge to back up. It never contacts the website until you press a button — no reminders to set, nothing to remember.
-- **"Check the website now"** — back from a trip? This button (the Recover tab's main button, once you have a backup) compares the website with your newest backup and tells you in plain words how many chats aren't saved yet. It asks only when you press it, and shows when you last asked.
-- **Unchanged chats cost nothing.** If a chat is the same as last month, the two backups share it quietly under the hood — you still see complete, independent folders for every date.
-- **"Check my backups"** — its own tab. It re-checks every file in every dated backup against its built-in integrity list and tells you in plain words: *"All 100 files across 2 backups verified — everything is intact."* It runs by itself the first time you look. If anything ever gets damaged or deleted, it names the file and the date it can be recovered from.
-- **Go back in time.** In the reader, the **Backup date** picker shows every saved date. Pick an older one to see your chats exactly as they were that day — and everything works there too: reading, copying, handoff briefs.
-
-## If the letters feel small
-
-Settings → **Text size** makes the whole app bigger — Normal, Large, or Largest — and remembers your choice. Big, calm text is the point: this app is built for a bad day, not for a resume.
-
-## Common questions
-
-| What you see | What to do |
-|---|---|
-| "Sign in first" / "Sign in again" | Press **Sign in**. A browser window opens at chat.z.ai — sign in there once and the app notices by itself. If the app names accounts it found, none of them still work. |
-| A browser window opened when I pressed Sign in | That is the sign-in window. Sign in to chat.z.ai there with the account whose chats you want; the app reads the sign-in itself and closes the window. It runs on a temporary browser profile that is deleted afterwards — your own browser is not touched. It opens in your default browser when that is Brave, Chrome, Edge or Firefox; for another, press **Use a different browser** in that dialog — the app remembers your pick. |
-| I only have Safari | If you are signed in to chat.z.ai in Safari, the app can use that sign-in once macOS lets it read Safari's store: press **Allow access in Settings instead**, and add **ZaiChatRecovery** under Privacy & Security → **Full Disk Access** (the only switch that releases Safari's data), quit and reopen the app, then press Check again. The sign-in window itself needs Brave, Chrome, Edge, Chromium or Firefox; without one, press **Paste sign-in instead** — its steps are written for Safari — or **Run from Terminal instead**. |
-| "The browser window was closed before you signed in" | The sign-in window was closed (or 15 minutes passed). Press **Sign in** again and keep that window open until the app says it is signed in. |
-| "This account has no chats" / wrong account | Press **Use another account** and sign in with the other one. Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in — check the email it shows. |
-| "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Sign in** (a browser window opens; sign in once, no settings to change). Or press **Allow access in Settings instead**: Privacy & Security → Files & Folders → switch on ZaiChatRecovery, quit and reopen the app. If the message names **Safari**, add it under **Full Disk Access** instead — Files & Folders never releases Safari's data. Allowed access before an update? Every update needs the switch again — or just press Sign in, which never does. |
-| "I pressed Check and nothing seemed to happen" | The line under the button stamps every finished check — "checked 10:57 · still blocked by macOS" means it ran and macOS refused the read again (a grant given to an older build dies with that build). |
-| A chat shows only my own messages — no replies | The backup was made by an earlier version that could not save replies (fixed in v2026.12.23). Press **Save all my chats**, or in My chats **Update from website**. The app also tells you on its own: "N chats saved without their replies". |
-| "Run from Terminal instead" | The app shows one line. Press **Copy the line**, then **Open Terminal**, paste it, press Return. If a browser window opens, sign in to chat.z.ai there once — the save continues by itself. If macOS asks Terminal for permission instead, Allow. Reopen the app to read the chats under "My chats". |
-| "NOT SAVED" in Terminal | If a browser window opened, sign in there once and the save continues (that window is the sign-in). If it says the OS would not let it read the sign-in: that Terminal line runs under **Terminal's** permission — switch on Terminal (not ZaiChatRecovery) under Privacy & Security → Full Disk Access and run the line again, or just use the browser window. The message prints a one-line command that opens the right pane. |
-| "limiting check-ins" | You pressed a few times in a row — the website rate-limits. The app stops early, backs off, and tells you; wait a minute, then press Try again. While it checks, the line under the button shows what it's doing. |
-| "Couldn't check just now" (generic) | Look at Settings → Technical details: the `ERROR:` line names the real cause. If it mentions macOS permissions, grant the app Full Disk Access and retry. The app scans **all** browsers regardless of which is the system default. |
-| Mac says the app can't be opened | Follow **"Mac: how to open it the first time"** above — you approve the app once in Privacy & Security, then it opens normally. |
-| Where did my chats go? | Almost always: nowhere. It's a website display problem. This app proves it in ten seconds. |
-| A chat tab asked me to sign in | The browser you opened the page in wasn't signed in to chat.z.ai. Sign in there as the same account, then press the chat's Open button again. |
-
-## Your privacy, in one sentence
-
-Everything happens on your computer; the app only ever talks to chat.z.ai when you press a button, only ever reads (except the one restore button you explicitly approve), and your sign-in never leaves your machine.
-
-The **Sign in** window is a real browser window. Your password goes into chat.z.ai's own page there, never into this app; the app only reads the sign-in that page then holds, keeps it in memory for the session, and deletes the temporary browser profile it opened. It can be a Brave, Chrome, Edge, Chromium or Firefox window. Firefox opens it in its automation mode — the page can see that the browser is being driven; nothing of your own Firefox is read or changed.
-
-When the app looks for a saved sign-in, Safari is the one browser where it opens **chat.z.ai's store and no other**: every other site's store is a folder named by a hash, and of each the app reads only the few bytes that say which site it is.
-
-## For developers and tinkerers
-
-The Python one-liner works everywhere with no installs:
-
-```
-python recover_zai_chats.py            # find token, recover all chats
-python recover_zai_chats.py --open 10  # also reopen the 10 newest in your browser
-python recover_zai_chats.py --brief newest   # distill the newest chat into a
-                                             # handoff brief (token-light new start)
-```
-
-How it all actually works — the session-token discovery, the API, the backup formats, the restore endpoint, the reopen page's popup-gesture rules, the sign-in window, and every engineering gotcha we hit — is documented in **[TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)**.
-
-Two more checks of the desktop app, for when a backup looks wrong:
-
-```
-/Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery --save-selftest        # offline: the save path against the API's real shapes
-/Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery --save-check 1a2b3c4d   # one REAL chat, by id prefix: counts only
-```
-
-`--save-check` runs exactly what Save does for that one chat, in a temporary folder that is deleted afterwards. It prints how many prompts and replies were written, how much text and reasoning, and how many files were downloaded and whether their sizes match the website's — never a word of the chat. Paste that output with a bug report.
-
-The desktop app can check itself (nothing is saved by any of these): `--selftest`, `--brief-selftest`, `--ui-smoke`, or `--signin-selftest`, which opens a temporary *headless* browser and runs the sign-in machinery end to end (add `--visible` to watch the window, `--close-window` to check that a closed window is noticed, or `--browser Firefox` to test that browser instead of the one the app would pick — once per browser you have installed). Launch it the way you normally launch the app, so the test sees what you see:
-
-```
-open -n -W -a ZaiChatRecovery --args --signin-selftest   # report: $TMPDIR/zai-signin-selftest.txt
-/Applications/ZaiChatRecovery.app/Contents/MacOS/ZaiChatRecovery --signin-selftest   # same, printed in Terminal
-```
-
-The cross-platform **desktop app** lives in `desktop-app/` (Avalonia, .NET 10). The repository also keeps the original Windows-only WinForms app from v1.0.0 under `windows-app/` — it is superseded by the desktop app and no longer ships in releases.
+| **"My chat list looks empty — did I lose everything?"** | [Emergency Do's & Don'ts + 1-Click Offline Rescue](#1-if-your-chat-list-looks-empty-right-now-save-first) |
+| **"Which download is for my Mac, Windows PC, or Linux box?"** | [Downloads — Native Pure Swift on Mac, `.NET` on Windows, Linux & Python](#2-download-for-your-computer) |
+| **"macOS blocked the app, or won't see my Safari sign-in!"** | [Calm Mac Setup + Default Browser & Guided Safari Login](#3-smooth-setup--sign-in-with-any-browser-including-safari) |
+| **"My uploaded PDFs & photos broke when links expired!"** | [Online & Offline Attachment Tracking + Self-Healing](#4-keep-every-photo-pdf--file-safe-offline) |
+| **"I have 100+ chats — what changed, and what did I ask last Tuesday?"** | [Version History, Calendar Time Travel & Meaning Search](#5-version-history-calendar-time-travel--search-by-meaning) |
+| **"This conversation got huge, slow, and expensive to continue!"** | [Plain-Language Conversation Compression (Pages, Not Jargon)](#6-shrink-long-conversations-in-one-click-without-losing-decisions) |
+| **"The facts I need span 4 chats & 2 PDFs — and can I trust one AI?"** | [Cherry-Pick Workbench, Second Opinion & `[S1]`/`[F1]` Provenance](#7-cherry-pick-any-pieces-ask-any-ai--get-a-second-opinion-with-provenance) |
+| **"Typing out what's on my monitor or paper bill takes forever!"** | [Screenshot Any Display Portion (`⇧⌘2`) & Snap Any Camera (`⌥⌘C`)](#8-point-snap-or-speak-any-display-any-camera--macphone-voice) |
+| **"I'd rather talk out loud — at my desk or away on my phone."** | [Hands-Free Mac Voice + Free Phone QR & Optional Phone Call](#talk-out-loud--natively-on-your-mac-or-from-your-phone) |
 
 ---
 
-Copyright © 2026 Dan Park.
+## 1. If Your Chat List Looks Empty Right Now: Save First!
+
+![What to Do and Not Do When the Chat List Goes Empty](assets/do-dont-tips.svg)
+
+When a website glitch hides your chat list, the biggest danger is **panicking and clearing your browser or logging out** — which throws away the saved sign-in that proves who you are.
+
+1. **Don't log out, don't clear browser data, and don't run "cleaner" apps yet.**
+2. **Download and open Z.ai Chat Vault** below, then click **Sync Chats** (or **Recover my chats**).
+3. In seconds, the app checks your account safely (read-only — it never deletes or alters anything online), copies every conversation and attachment to `Documents/Z.ai Backups`, and builds a one-click **`reopen-chats.html`** page so you can still open any conversation on `chat.z.ai` even while the sidebar is blank.
+
+---
+
+## 2. Download for Your Computer
+
+Grab the file for your computer from [**Releases**](../../releases):
+
+| Download File | Best For | Built With |
+|---|---|---|
+| **`ZaiChatRecovery-macos26-arm64.zip`** | **Mac with Apple Silicon on macOS 26+** *(Recommended on modern Macs)* — Full Apple Human Interface Guidelines 3-pane Vault, Safari & default-browser login, multi-display screen capture (`⇧⌘2`), multi-camera studio (`⌥⌘C`), version diffs, Calendar Time Travel, hybrid meaning search, Cherry-Pick Workbench, Second-Opinion peer review with `[S1]`/`[F1]` provenance, On-Device Mac AI, and native Mac/Phone voice | **100% Pure Swift** (~1.3 MB, zero external packages, no paid Apple certificate needed) |
+| **`ZaiChatRecovery-mac-arm64.zip`** | Mac with Apple Silicon (M1/M2/M3/M4) on **macOS 11–15** | Cross-platform `.NET` app |
+| **`ZaiChatRecovery-mac-x64.zip`** | **Intel Mac** | Cross-platform `.NET` app |
+| **`ZaiChatRecovery-windows-x64.zip`** | **Windows 10 / 11** — unzip the folder and double-click `ZaiChatRecovery.exe` *(if Windows SmartScreen shows a blue prompt, click **More info → Run anyway**)* | Native `.NET` Windows build |
+| **`ZaiChatRecovery-linux-x64.tar.gz`** | **Ubuntu / Linux** (`x86_64`) — extract and launch `ZaiChatRecovery` | Self-contained Linux build |
+| [`recover_zai_chats.py`](recover_zai_chats.py) | Terminal users on any OS — single Python file, zero installs | Pure Python standard library |
+
+> **Why native toolkits per OS?** On macOS 26+, the app is pure Swift using Apple's native frameworks (`SwiftUI`, `SQLite3`, `WebKit`, `Vision`, `PDFKit`, `NLEmbedding`, `AVFoundation`, `ScreenCaptureKit`, and `FoundationModels`) so the download is ~1.3 MB and feels right at home on a Mac, while Windows uses `.NET` and Linux stays self-contained.
+
+---
+
+## 3. Smooth Setup & Sign-In With Any Browser (Including Safari)
+
+![Smooth Setup on Mac and Three Frictionless Sign-In Choices](assets/safari-and-gatekeeper-guide.svg)
+
+Because this free community project does not use a paid $99/year corporate Apple Developer certificate, macOS asks you to confirm opening it **just once**:
+
+1. **Unzip and drag `ZaiChatRecovery.app` into your `Applications` folder**, then double-click it once. (macOS will say it could not verify the developer — that's expected and registers the app for Step 2.)
+2. Open **Apple menu (top-left corner) → System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to `ZaiChatRecovery`.
+3. Confirm with Touch ID or your Mac password. From now on, it opens like any other Mac app.
+
+### Three Easy Ways to Connect Your Account
+
+You never type your password into our app — choose whichever path fits your browser:
+
+- **Option A — Sign In Once (Recommended, Zero System Settings):**
+  Click **Sign In**. On macOS 26+, an ephemeral built-in sign-in sheet (or an isolated temporary window in your default browser) opens `chat.z.ai`. Sign in with **Passkeys, Touch ID, Google, Apple, or email**. Your personal browser tabs and cookies are never touched, and it keeps working smoothly across app updates.
+- **Option B — Use Your Existing Safari Sign-In (Streamlined Full Disk Access):**
+  Already logged in on Safari? macOS protects Safari's storage behind **Full Disk Access** (standard *Files & Folders* permission never unlocks Safari). Our guided sheet makes it painless:
+  1. Checks automatically that `ZaiChatRecovery.app` is in `/Applications`.
+  2. Opens **System Settings → Privacy & Security → Full Disk Access** in one click.
+  3. Gives you a **draggable App Pill** right inside our window — drag it straight onto the Settings list (no hunting in Finder!).
+  4. Watches live every second and lights up a green **Relaunch & Sync** button the moment macOS grants access.
+  - *Privacy guarantee:* Among all website folders in Safari, the app checks only the tiny ~50-byte origin header and opens **`chat.z.ai`'s store alone** — never any other website.
+- **Option C — Auto-Scan Chrome, Brave, Edge, Arc, Vivaldi & Firefox (or Guided Paste):**
+  Saved sign-ins in Chromium and Firefox browsers are detected automatically, or you can follow the built-in 3-line **Guided Paste** walkthrough (kept in memory for that session only).
+
+---
+
+## 4. Keep Every Photo, PDF & File Safe Offline
+
+Links to uploaded photos, PDFs, spreadsheets, and audio inside web chats **expire over time**. Your Vault treats attachments as first-class citizens alongside your messages:
+
+- **Per-Chat & Global Files Inspector (`⌥⌘I`):** Click the **Files** tab in the right-hand inspector (or **All Files** in the left sidebar) to browse every image, PDF, spreadsheet, code file, and audio recording.
+- **Clear Plain-Words Status Badges:**
+  - **On This Mac** — downloaded, size-checked, and SHA-256 verified offline.
+  - **Healed from Earlier Backup** — if `chat.z.ai`'s online link expired today, the Vault automatically finds your verified copy from an earlier backup and links it in without using extra disk space!
+  - **Missing Offline** — gives you one-click **Retry Download** or **Link Local File…** (if you still have the original file in your Downloads or Desktop folder).
+- **Instant Preview:** Press **Spacebar** (or click **Preview**) on any photo, PDF, or document for native macOS Quick Look, or play voice/audio attachments inline.
+
+---
+
+## 5. Version History, Calendar Time Travel & Search by Meaning
+
+![Version History, Calendar Time Travel, Meaning Search, and Compression](assets/time-travel-search-compact.svg)
+
+When you have dozens or hundreds of conversations, a flat list isn't enough:
+
+- **Per-Chat Version History ("What Changed & When"):**
+  Every sync saves a non-destructive snapshot without overwriting older ones. Open **Inspector → History** to see a plain-English changelog for each version (*title renamed, 3 turns added, 1 reply edited, 2 files healed*).
+  - **Edited messages** show an orange **Edited · View previous** pill so you can compare the before-and-after wording inline.
+  - **Regenerated answers & local follow-up branches** show a **`< 1/2 >` switcher** right on the message header — nothing you explored earlier is ever lost.
+- **Calendar Time Travel (`⇧⌘T`):**
+  Click the **Calendar** button above your chat list and pick any past date in two helpful modes:
+  1. **Conversations on This Day** — lists every chat where you sent or received messages on that date and scrolls straight to that day's exchange.
+  2. **Vault State As of Day** — rewinds your entire library to show every conversation's exact title and messages as saved on that day.
+- **Search by Exact Words, Inside Files, or by Meaning (`⌘F`):**
+  Can't remember the exact phrase you used? Type what it was *about* — like `"roofing contractor price"`. On-device hybrid search combines exact keyword matching (`FTS5`) with Apple on-device semantic meaning vectors (`NLEmbedding`) and automatic text/OCR indexing inside your **attached PDFs and photos** — finding `"Cedar shingle $8,450"` inside `roof_quote.pdf` with zero cloud calls.
+
+---
+
+## 6. Shrink Long Conversations in One Click (Without Losing Decisions)
+
+Long AI chats eventually get sluggish, forget earlier instructions, or run into context limits. Non-technical users shouldn't have to count "tokens" — so **Compact Chat (`⇧⌘K`)** shows your savings in **plain pages and percentages** (*"Shrunk by 86% · 28 pages → 4 pages"*):
+
+- **Quick Catch-Up:** Fastest — keeps every question you asked, the final answer, and the newest working code or draft.
+- **Smart Balance *(Recommended)*:** Keeps key decisions and recent back-and-forth while automatically collapsing older repeated drafts into the latest version.
+- **Clean Full Copy:** Keeps every turn while stripping hidden reasoning blocks and raw tool clutter.
+
+Unanswered questions at the end of a thread are automatically surfaced under **Still Open**, and you can preview or edit every word before copying, saving as Markdown, or continuing with any AI.
+
+---
+
+## 7. Cherry-Pick Any Pieces, Ask Any AI & Get a Second Opinion (With Provenance)
+
+![Cherry-Pick Pieces Across Conversations, Ask Any AI, Second Opinion, and Provenance](assets/cherry-pick-provenance-flow.svg)
+
+Real projects rarely live in just one chat. Maybe your budget numbers are in one conversation, a contract PDF is in another, and a photo of an invoice is on your desk:
+
+1. **Pick Pieces From Anywhere (`+ Pick` or `⇧⌘B`):**
+   Click **`+ Pick`** on any message, code block, photo, or PDF across *any* of your saved conversations — or add fresh files, screen captures, and camera photos inside the **Cherry-Pick Workbench**. You can trim any excerpt down to the exact paragraph you care about.
+2. **Ask Any Service Provider (Offline or Cloud):**
+   Choose who answers right from the picker:
+   - **On This Mac (Private)** — runs 100% offline for free using macOS 26's built-in `FoundationModels`
+   - **Local Ollama / LM Studio** — any local open-weights model on your Mac
+   - **Z.ai GLM**, **Claude (Anthropic)**, **ChatGPT (OpenAI)**, **Google Gemini**, **Custom OpenAI-compatible APIs**, or **chat.z.ai Web**
+3. **One-Click "Second Opinion" Peer Review:**
+   Not sure whether to trust an AI's math, code, or summary? Click **Second Opinion** on *any* assistant message (or right inside the Workbench). The app automatically suggests a **different AI provider** to fact-check accuracy, spot blind spots, rewrite more clearly, or verify every number directly against your attached photos and PDFs.
+4. **Know Exactly Who Said What — And Based on Which Piece (`[S1]` / `[F1]` / `[R1]`):**
+   When multiple AI services contribute to a conversation, a **Speakers in this chat** legend bar appears at the top, every reply wears a color-coded provider badge, and an interactive **Context & Provenance** card lists clickable source chips:
+   - **`[S1]`, `[S2]`…** — exact conversation excerpts or code blocks (and who originally said them)
+   - **`[F1]`, `[F2]`…** — attached photos, screenshots, or PDFs
+   - **`[R1]`** — the earlier AI response that was peer-reviewed
+   - Click any chip to view the exact excerpt, jump straight to the original conversation, or open the file in Quick Look!
+
+---
+
+## 8. Point, Snap, or Speak: Any Display, Any Camera & Mac/Phone Voice
+
+![Capture Any Display Portion, Snap From Any Camera, or Speak on Mac and Phone](assets/screen-camera-voice-flow.svg)
+
+### Screenshot Any Portion of Your Mac Displays (`⇧⌘2`)
+
+Stop saving cluttered `Screenshot.png` files to your Desktop just to drag them into a chat:
+
+- **One-Click Crosshair Across All Monitors (`⇧⌘2` or click the Screen icon):** Temporarily hides the Vault window so nothing blocks your view, lets you drag across **any portion of any connected display** (or press `Space` to snap a single window cleanly), brings the Vault right back, and drops the thumbnail straight into your question!
+- **Per-Display Menu & Screen Studio (`⌥⌘2`):** Capture a specific monitor by name (e.g. *Built-in Retina Display* or *External Ultrawide*), drag a crop region inside a live multi-display preview, or paste an image straight from your clipboard (`⇧⌘V`).
+- **Crop, Rotate & Red Highlight Callouts:** Click **Crop / Mark** on any attached thumbnail to trim tighter, rotate 90°, or draw **bright red highlight boxes** around the exact error message, chart bar, or line item you want the AI to examine.
+- **Ask Immediately (`⌘N`):** Even if you haven't synced any chats yet, snapping a screenshot or camera photo automatically opens a fresh local visual query session and titles it from your question.
+
+### Snap From Any Camera You Have (`⌥⌘C`)
+
+Need help with a paper bill, handwritten sketch, textbook page, router label, or hardware board? Click the **Camera** icon (`⌥⌘C`) in the query bar, Cherry-Pick Workbench, or Second-Opinion sheet:
+
+- **Every Camera Supported Live:** Switch instantly between your **Built-in Mac Camera**, **iPhone / iPad Continuity Camera**, **Desk View** (overhead ultra-wide view of papers lying flat on your desk!), and **any External USB / HDMI webcam or document camera** (hot-plug detected live).
+- **Readable Text by Default:** Front-camera preview mirrors naturally so aiming feels intuitive, while saved photos stay **right-way-round (un-mirrored)** automatically so printed text and numbers are crystal-clear for `Vision` OCR and multimodal AI.
+- **3-Second Hands-Free Timer & Multi-Shot Strip:** Use the **3s Timer** when holding an object with both hands, snap multiple angles in one go, crop/highlight any shot, and click **Use in Query**.
+
+### Talk Out Loud — Natively on Your Mac or From Your Phone
+
+- **Hands-Free Voice on Your Mac:** Click the **Microphone** button in any chat to speak naturally. On-device speech recognition transcribes locally; pausing sends your question; and **speaking while the AI is talking interrupts playback immediately** (echo-cancelled barge-in) — just like a real conversation. Every spoken exchange is saved as readable text in your Vault.
+- **Talk From Your Phone (`⇧⌘P` — Free QR or Optional Phone Call):**
+  1. **Free Encrypted Phone Companion (QR Code):** Open **Phone Voice** in the toolbar and scan the QR code with your iPhone or Android camera over home Wi-Fi or personal Tailscale — zero accounts, zero monthly fees, end-to-end encrypted directly to your Mac.
+  2. **Optional Real Phone Call (Dial-In Bridge):** Want to call your Vault from your car or where data is spotty? Connect a pay-as-you-go voice number (e.g. Twilio / Telnyx, typically pennies per minute) protected by your Caller-ID allowlist and spoken PIN.
+
+---
+
+## Handy Mac Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `⌘N` | Start a new local visual or text query session |
+| `⌘R` | Sync conversations & attachments from `chat.z.ai` |
+| `⇧⌘2` | **Capture any portion of any Mac display** (crosshair) for your query |
+| `⌥⌘2` | Open **Screen Capture Studio** (live multi-display preview & region crop) |
+| `⌥⌘C` | Open **Live Camera Studio** (Mac, iPhone Continuity, Desk View, USB) |
+| `⇧⌘V` | Paste screenshot or image directly from the clipboard into your query |
+| `⇧⌘B` | Open **Cherry-Pick Workbench** across conversations, photos & PDFs |
+| `⇧⌘K` | **Compact** selected conversation(s) to save context & speed up replies |
+| `⇧⌘T` | Open **Calendar Time Travel** (*On This Day* / *Vault As of Day*) |
+| `⇧⌘P` | Open **Phone Voice Companion** (QR pairing & dial-in call setup) |
+| `⌥⌘I` | Show or hide the right-hand **Inspector** (*Files · History · Info*) |
+| `Space` | Quick Look preview on any selected photo, PDF, or attachment |
+
+---
+
+## Common Questions & Calm Troubleshooting
+
+| What you see | What it means & what to do |
+|---|---|
+| **macOS says the app "cannot be opened / developer not verified"** | One-time Gatekeeper check because this free app doesn't use a paid corporate certificate. Move it to `Applications`, double-click once, then go to **System Settings → Privacy & Security → Open Anyway**. You never have to do this again. |
+| **"macOS kept Safari's / Brave's sign-in private"** | macOS sandboxes browser folders from other apps. Easiest: click **Sign In** and log in once in the app's sign-in window (no Settings switches needed!). Or for an existing Safari session, use our **Guided Safari Scan** to drag the app pill into **Full Disk Access**. |
+| **"This account has 0 chats" (when you know you had chats)** | Logging in with *Continue with Google* vs. typing an email/password can create two separate accounts on `chat.z.ai`. Click the account icon (`⇧⌘L`) and sign in using the exact method you originally used. |
+| **Camera or Screen preview asks for permission** | macOS protects your camera and screen. Click the built-in **Open Privacy Settings** button in the sheet to flip the switch on — or use **Select Portion on Screen (`⇧⌘2`)**, which invokes macOS's native crosshair directly. |
+| **Letters feel too small** | Open **Settings (`⌘,`)** and choose **Larger Text** — every conversation, sidebar row, and code block scales comfortably and remembers your preference. |
+| **How do I get a monthly reminder to back up?** | Switch on **Monthly Backup Reminder** in **Settings (`⌘,`)**. It installs a tiny standard macOS `LaunchAgent` that gently opens the app on the 1st of the month — and never touches the network until you click **Sync**. |
+
+---
+
+## Your Privacy, in Plain Words
+
+- **Local-first by design:** Your Vault (`library.sqlite` and dated snapshots under `Documents/Z.ai Backups`) lives on your computer.
+- **Read-only to `chat.z.ai`:** Syncing only reads your conversations and attachments — it never deletes, edits, or overwrites anything on your online account.
+- **On-device intelligence:** Keyword search, meaning search (`NLEmbedding`), PDF reading (`PDFKit`), photo text recognition (`Vision` OCR), speech transcription, and **On-Device Mac AI** (`FoundationModels`) run 100% locally on your Mac. Cloud AI providers (Z.ai, Claude, OpenAI, Gemini) are contacted *only* when you explicitly choose one and press Send, using keys stored encrypted on your Mac (`CryptoKit` AES-GCM).
+
+---
+
+## For Developers & Local CI
+
+- **Repository layout:**
+  - [`macos-app/`](macos-app/) — Zero-dependency pure-Swift 6 native macOS 26+ app (`Package.swift` + [`build-app.sh`](macos-app/build-app.sh))
+  - [`desktop-app/`](desktop-app/) — Cross-platform `.NET 10` / Avalonia desktop app (Windows, macOS 11+, Linux)
+  - [`recover_zai_chats.py`](recover_zai_chats.py) — Single-file zero-install Python CLI (`--open N`, `--brief newest --depth brief|standard|full`)
+  - [`scripts/local-ci-release.sh`](scripts/local-ci-release.sh) — End-to-end local CI build, self-test, ad-hoc codesign verification, and date-versioned GitHub release publisher
+- **Build & run the automated self-test suites locally:**
+  ```bash
+  # Build, ad-hoc sign, and run all 10 offline verification suites for the pure-Swift macOS 26+ app:
+  ./macos-app/build-app.sh
+
+  # Run the full multi-platform local CI pipeline (Python + pure-Swift macOS 26+ + .NET 10 bundles & SHA-256s):
+  ./scripts/local-ci-release.sh
+  ```
+- Deep architectural notes — WebKit origin-verified odd-byte UTF-16 `-wal` scanning, SQLite message-DAG revision diffs, RRF hybrid search, multimodal PDF/photo normalization, `[S#]`/`[F#]`/`[R1]` provenance grounding, and Command Line Tools build discoveries — live in **[`TECHNICAL_NOTES.md`](TECHNICAL_NOTES.md)**.
+
+---
+
+Copyright © 2026 Dan Park & contributors.
 Released under the [Apache License 2.0](LICENSE).
 Made with ❤️ in California.

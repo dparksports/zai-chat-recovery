@@ -14,6 +14,7 @@ import Observation
 import QuickLook
 import QuickLookUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Sidebar Navigation Item
 
@@ -40,6 +41,8 @@ enum ActiveModalSheet: Identifiable {
     case compact([ChatSessionSummary])
     case cherryPickWorkbench
     case peerReview(PeerReviewTarget)
+    case screenStudio(CaptureDestination)
+    case cameraStudio(CaptureDestination)
     case phoneCompanion
     case backupVerification
     case tipsHelp
@@ -51,6 +54,8 @@ enum ActiveModalSheet: Identifiable {
         case .compact(let s): return "compact-\(s.map(\.id).joined())"
         case .cherryPickWorkbench: return "cherryPickWorkbench"
         case .peerReview(let t): return "peerReview-\(t.id)"
+        case .screenStudio(let d): return "screenStudio-\(d == .activeQueryComposer ? "q" : "b")"
+        case .cameraStudio(let d): return "cameraStudio-\(d == .activeQueryComposer ? "q" : "b")"
         case .phoneCompanion: return "phone"
         case .backupVerification: return "verify"
         case .tipsHelp: return "tips"
@@ -151,8 +156,15 @@ final class WorkspaceAppState {
 
     func startupImportAndCheck(resumeSafariScan: Bool) {
         Task.detached(priority: .userInitiated) { [vault] in
-            let imported = vault.importExistingBackupsIfNeeded()
+            let imported = vault.importExistingBackupsIfNeeded { statusLine in
+                Task { @MainActor in
+                    self.syncStatusText = statusLine
+                }
+            }
             await MainActor.run {
+                if imported > 0 {
+                    self.syncStatusText = "Imported \(imported) saved conversation\(imported == 1 ? "" : "s") from your Mac backups."
+                }
                 if imported > 0 || self.allSessions.isEmpty {
                     self.reloadVaultMetadata()
                 }
@@ -412,12 +424,111 @@ final class WorkspaceAppState {
         syncStatusText = "Linked local copy for \(att.name)."
     }
 
+    // MARK: Screen & Multi-Camera Capture Routing
+
+    @discardableResult
+    func startNewLocalSession(title: String = "New Visual Query") -> String? {
+        guard let newId = try? vault.createEmptyLocalSession(title: title) else { return nil }
+        sidebarSelection = .allChats
+        timeTravelDate = nil
+        searchQuery = ""
+        reloadVaultMetadata()
+        selectSession(newId)
+        return newId
+    }
+
+    func ensureActiveSessionForQuery() {
+        if let active = activeSessionId, vault.fetchSession(id: active) != nil {
+            return
+        }
+        if let first = displayedSessions.first ?? allSessions.first {
+            selectSession(first.id)
+        } else {
+            _ = startNewLocalSession(title: "New Visual Query")
+        }
+    }
+
+    func attachCapturedMedia(_ urls: [URL], to destination: CaptureDestination = .activeQueryComposer) {
+        let valid = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !valid.isEmpty else { return }
+        switch destination {
+        case .activeQueryComposer:
+            ensureActiveSessionForQuery()
+            for url in valid where !attachedFollowUpFiles.contains(url) {
+                attachedFollowUpFiles.append(url)
+            }
+            syncStatusText = valid.count == 1
+                ? "Attached \(valid[0].lastPathComponent) to your query."
+                : "Attached \(valid.count) captures to your query."
+        case .cherryPickBasket:
+            addLocalFilesToBasket(valid)
+            syncStatusText = valid.count == 1
+                ? "Added \(valid[0].lastPathComponent) to Cherry-Pick Basket."
+                : "Added \(valid.count) captures to Cherry-Pick Basket."
+        }
+    }
+
+    func captureScreenPortionForQuery(
+        mode: ScreenInteractiveMode = .portionCrosshair,
+        destination: CaptureDestination = .activeQueryComposer
+    ) {
+        let root = vault.backupRootURL
+        Task { @MainActor in
+            do {
+                if let url = try await MacScreenCaptureService.captureInteractively(
+                    mode: mode,
+                    hideAppWhileSelecting: true,
+                    backupRoot: root
+                ) {
+                    attachCapturedMedia([url], to: destination)
+                }
+            } catch {
+                followUpError = error.localizedDescription
+            }
+        }
+    }
+
+    func captureFullDisplayForQuery(
+        _ display: ConnectedMacDisplay,
+        destination: CaptureDestination = .activeQueryComposer
+    ) {
+        let root = vault.backupRootURL
+        Task { @MainActor in
+            do {
+                if let url = try await MacScreenCaptureService.captureFullDisplay(
+                    display,
+                    excludeOwnApp: true,
+                    backupRoot: root
+                ) {
+                    attachCapturedMedia([url], to: destination)
+                }
+            } catch {
+                followUpError = error.localizedDescription
+            }
+        }
+    }
+
+    func pasteClipboardImage(destination: CaptureDestination = .activeQueryComposer) {
+        guard let saved = MacScreenCaptureService.saveClipboardImage(under: vault.backupRootURL) else {
+            followUpError = "No image found on the macOS clipboard."
+            return
+        }
+        attachCapturedMedia([saved], to: destination)
+    }
+
     // MARK: Follow-Up & Voice Submission
 
     func sendFollowUpQuestion(_ questionOverride: String? = nil, origin: MessageOriginKind = .localFollowUp) async -> String? {
+        ensureActiveSessionForQuery()
         guard let chatId = activeSessionId, let session = vault.fetchSession(id: chatId) else { return nil }
-        let prompt = (questionOverride ?? followUpDraft).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return nil }
+        let rawTyped = (questionOverride ?? followUpDraft).trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt: String
+        if rawTyped.isEmpty {
+            guard !attachedFollowUpFiles.isEmpty else { return nil }
+            prompt = "Please examine the attached capture(s) carefully, explain what is shown, and help address any question, error, or detail visible."
+        } else {
+            prompt = rawTyped
+        }
         if questionOverride == nil { followUpDraft = "" }
 
         isAskingFollowUp = true
@@ -664,6 +775,14 @@ struct RootWorkspaceView: View {
                 CherryPickWorkbenchSheet(state: state)
             case .peerReview(let target):
                 PeerReviewSheet(state: state, target: target)
+            case .screenStudio(let dest):
+                ScreenCaptureStudioSheet(backupRoot: state.vault.backupRootURL) { urls in
+                    state.attachCapturedMedia(urls, to: dest)
+                }
+            case .cameraStudio(let dest):
+                CameraCaptureSheet(backupRoot: state.vault.backupRootURL) { urls in
+                    state.attachCapturedMedia(urls, to: dest)
+                }
             case .phoneCompanion:
                 PhoneCompanionSheet(state: state)
             case .backupVerification:
@@ -974,6 +1093,29 @@ private struct FirstLaunchWelcomeView: View {
                 .controlSize(.large)
             }
 
+            HStack(spacing: 10) {
+                Button {
+                    state.captureScreenPortionForQuery(mode: .portionCrosshair, destination: .activeQueryComposer)
+                } label: {
+                    Label("Ask AI with Screen Portion", systemImage: "viewfinder.rectangular")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    state.activeSheet = .cameraStudio(.activeQueryComposer)
+                } label: {
+                    Label("Ask AI with Camera", systemImage: "camera")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    _ = state.startNewLocalSession(title: "New Local Chat")
+                } label: {
+                    Label("Start Blank Local Chat", systemImage: "square.and.pencil")
+                }
+                .buttonStyle(.bordered)
+            }
+
             Button {
                 showPrivacyPopover.toggle()
             } label: {
@@ -1245,30 +1387,80 @@ private struct ConversationCanvasView: View {
                 Divider()
             }
 
-            // Scrollable Message Stream
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        ForEach(state.currentMessages) { message in
-                            MessageBubbleView(
-                                state: state,
-                                message: message,
-                                badge: diffBadges[message.nodeId] ?? .unchanged,
-                                showDiffHighlight: state.showChangeDiffs && (state.currentRevisions.count > 1 || state.inspectedRevision != nil)
-                            )
-                            .id(message.nodeId)
+            // Scrollable Message Stream (or Quick Visual Capture Starter when session is brand-new)
+            if state.currentMessages.isEmpty {
+                VStack(spacing: 16) {
+                    Spacer()
+                    Image(systemName: "viewfinder.rectangular")
+                        .font(.system(size: 42))
+                        .foregroundStyle(.tint)
+                    Text("Ask Anything with a Screen Portion or Camera Photo")
+                        .font(.title3.bold())
+                    Text("Drag across any portion of any Mac display, snap a photo from your Mac, USB, or iPhone Continuity Camera, or type a question below.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 500)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            state.captureScreenPortionForQuery(mode: .portionCrosshair, destination: .activeQueryComposer)
+                        } label: {
+                            Label("Select Screen Portion (⇧⌘2)", systemImage: "viewfinder.rectangular")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            state.activeSheet = .screenStudio(.activeQueryComposer)
+                        } label: {
+                            Label("Screen Studio…", systemImage: "display.2")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            state.activeSheet = .cameraStudio(.activeQueryComposer)
+                        } label: {
+                            Label("Take Camera Photo (⌥⌘C)", systemImage: "camera")
+                        }
+                        .buttonStyle(.bordered)
+
+                        if MacScreenCaptureService.clipboardContainsImage() {
+                            Button {
+                                state.pasteClipboardImage(destination: .activeQueryComposer)
+                            } label: {
+                                Label("Paste Clipboard Image", systemImage: "doc.on.clipboard")
+                            }
+                            .buttonStyle(.bordered)
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 18)
+                    Spacer()
                 }
-                .textSelection(.enabled)
-                .onChange(of: state.scrollToNodeId) { _, target in
-                    if let target {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            proxy.scrollTo(target, anchor: .center)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 14) {
+                            ForEach(state.currentMessages) { message in
+                                MessageBubbleView(
+                                    state: state,
+                                    message: message,
+                                    badge: diffBadges[message.nodeId] ?? .unchanged,
+                                    showDiffHighlight: state.showChangeDiffs && (state.currentRevisions.count > 1 || state.inspectedRevision != nil)
+                                )
+                                .id(message.nodeId)
+                            }
                         }
-                        state.scrollToNodeId = nil
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 18)
+                    }
+                    .textSelection(.enabled)
+                    .onChange(of: state.scrollToNodeId) { _, target in
+                        if let target {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(target, anchor: .center)
+                            }
+                            state.scrollToNodeId = nil
+                        }
                     }
                 }
             }
@@ -1773,11 +1965,13 @@ private struct InlineAttachmentCard: View {
     }
 }
 
-// MARK: - Unified Bottom Follow-Up & Voice Conversation Bar
+// MARK: - Unified Bottom Follow-Up, Screen Portion & Multi-Camera Query Bar
 
 private struct FollowUpComposerBar: View {
     @Bindable var state: WorkspaceAppState
     let session: ChatSessionSummary
+    @ViewState private var editingAttachmentIndex: Int? = nil
+    @ViewState private var isDropTargeted: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1870,27 +2064,22 @@ private struct FollowUpComposerBar: View {
                 }
             }
 
-            // Attached Local Follow-Up Files
+            // Rich Visual Thumbnail Strip for Attached Screenshots, Camera Photos & Files
             if !state.attachedFollowUpFiles.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(state.attachedFollowUpFiles, id: \.path) { url in
-                            HStack(spacing: 4) {
-                                Image(systemName: "paperclip")
-                                Text(url.lastPathComponent)
-                                Button {
+                    HStack(spacing: 8) {
+                        ForEach(Array(state.attachedFollowUpFiles.enumerated()), id: \.element.path) { idx, url in
+                            ComposerAttachmentChip(
+                                url: url,
+                                onPreview: { state.quickLookURL = url },
+                                onCropEdit: { editingAttachmentIndex = idx },
+                                onRemove: {
                                     state.attachedFollowUpFiles.removeAll { $0 == url }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
                                 }
-                                .buttonStyle(.plain)
-                            }
-                            .font(.caption)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
+                            )
                         }
                     }
+                    .padding(.vertical, 2)
                 }
             }
 
@@ -1908,8 +2097,8 @@ private struct FollowUpComposerBar: View {
                 }
             }
 
-            // Main Input Row
-            HStack(alignment: .bottom, spacing: 8) {
+            // Main Input Row: File + Screenshot Portion/Display Menu + Any Camera + Prompt + Provider + Voice + Send
+            HStack(alignment: .bottom, spacing: 7) {
                 Button {
                     pickLocalAttachment()
                 } label: {
@@ -1917,16 +2106,86 @@ private struct FollowUpComposerBar: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
-                .help("Attach a local file from this Mac to include in your follow-up")
+                .help("Attach local files, photos, or PDFs from this Mac")
 
-                TextField("Ask a follow-up question about \"\(session.title)\"…", text: $state.followUpDraft, axis: .vertical)
-                    .lineLimit(1...5)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        if !NSEvent.modifierFlags.contains(.shift) {
-                            Task { _ = await state.sendFollowUpQuestion() }
+                // Multi-Display Screen Capture Menu (Crosshair Portion, Single Window, Specific Display, Studio, Clipboard)
+                Menu {
+                    Button {
+                        state.captureScreenPortionForQuery(mode: .portionCrosshair, destination: .activeQueryComposer)
+                    } label: {
+                        Label("Select Portion of Any Display (Crosshair)", systemImage: "viewfinder.rectangular")
+                    }
+
+                    Button {
+                        state.captureScreenPortionForQuery(mode: .singleWindow, destination: .activeQueryComposer)
+                    } label: {
+                        Label("Snap Single Window", systemImage: "macwindow")
+                    }
+
+                    let displays = MacScreenCaptureService.connectedDisplays()
+                    if !displays.isEmpty {
+                        Divider()
+                        ForEach(displays) { disp in
+                            Button {
+                                state.captureFullDisplayForQuery(disp, destination: .activeQueryComposer)
+                            } label: {
+                                Label("Capture Entire \(disp.menuTitle)", systemImage: "display")
+                            }
                         }
                     }
+
+                    Divider()
+
+                    Button {
+                        state.activeSheet = .screenStudio(.activeQueryComposer)
+                    } label: {
+                        Label("Screen Studio (Preview & Crop Display)…", systemImage: "crop")
+                    }
+
+                    if MacScreenCaptureService.clipboardContainsImage() {
+                        Button {
+                            state.pasteClipboardImage(destination: .activeQueryComposer)
+                        } label: {
+                            Label("Paste Image from Clipboard", systemImage: "doc.on.clipboard")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "viewfinder.rectangular")
+                        .font(.callout)
+                } primaryAction: {
+                    // Clicking the main button immediately starts native crosshair portion selection!
+                    state.captureScreenPortionForQuery(mode: .portionCrosshair, destination: .activeQueryComposer)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .help("Click to drag-select any portion of any Mac display (⇧⌘2), or click the arrow for Window, Full Display, or Clipboard")
+
+                // Multi-Camera Capture Button (Built-in, Continuity Camera iPhone/iPad, Desk View, USB)
+                Button {
+                    state.activeSheet = .cameraStudio(.activeQueryComposer)
+                } label: {
+                    Image(systemName: "camera")
+                        .font(.callout)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .help("Take a photo with your Mac camera, iPhone Continuity Camera, Desk View, or any USB camera (⌥⌘C)")
+
+                TextField(
+                    state.attachedFollowUpFiles.isEmpty
+                        ? "Ask a follow-up, capture screen (⇧⌘2), or snap camera (⌥⌘C)…"
+                        : "Ask anything about your capture (or press Return to analyze)…",
+                    text: $state.followUpDraft,
+                    axis: .vertical
+                )
+                .lineLimit(1...5)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    if !NSEvent.modifierFlags.contains(.shift) {
+                        Task { _ = await state.sendFollowUpQuestion() }
+                    }
+                }
 
                 // Provider Selector Pill
                 Picker("", selection: $state.providerSettings.preferredProvider) {
@@ -1957,7 +2216,9 @@ private struct FollowUpComposerBar: View {
                 .buttonStyle(.bordered)
                 .help("Start a hands-free voice conversation on this chat")
 
-                // Send Button
+                // Send Button (enabled when prompt OR attached screenshot/photo is present!)
+                let canSend = !state.followUpDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !state.attachedFollowUpFiles.isEmpty
                 Button {
                     Task { _ = await state.sendFollowUpQuestion() }
                 } label: {
@@ -1970,12 +2231,30 @@ private struct FollowUpComposerBar: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(state.isAskingFollowUp || state.followUpDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(state.isAskingFollowUp || !canSend)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.bar)
+        .background(isDropTargeted ? AnyShapeStyle(Color.accentColor.opacity(0.08)) : AnyShapeStyle(.bar))
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedProviders(providers)
+        }
+        .sheet(isPresented: Binding(
+            get: { editingAttachmentIndex != nil },
+            set: { if !$0 { editingAttachmentIndex = nil } }
+        )) {
+            if let idx = editingAttachmentIndex, idx < state.attachedFollowUpFiles.count {
+                ImageCropAndMarkupSheet(
+                    sourceURL: state.attachedFollowUpFiles[idx],
+                    backupRoot: state.vault.backupRootURL
+                ) { editedURL in
+                    if idx < state.attachedFollowUpFiles.count {
+                        state.attachedFollowUpFiles[idx] = editedURL
+                    }
+                }
+            }
+        }
     }
 
     private var voiceHeadline: String {
@@ -1994,7 +2273,108 @@ private struct FollowUpComposerBar: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK {
-            state.attachedFollowUpFiles.append(contentsOf: panel.urls)
+            state.attachCapturedMedia(panel.urls, to: .activeQueryComposer)
+        }
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        var handled = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            handled = true
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let resolvedURL: URL? = {
+                    if let data = item as? Data {
+                        return URL(dataRepresentation: data, relativeTo: nil)
+                    }
+                    return item as? URL
+                }()
+                if let url = resolvedURL {
+                    Task { @MainActor in
+                        state.attachCapturedMedia([url], to: .activeQueryComposer)
+                    }
+                }
+            }
+        }
+        return handled
+    }
+}
+
+private struct ComposerAttachmentChip: View {
+    let url: URL
+    let onPreview: () -> Void
+    let onCropEdit: () -> Void
+    let onRemove: () -> Void
+
+    @ViewState private var thumb: NSImage? = nil
+    @ViewState private var pixelSummary: String = ""
+
+    private var isImage: Bool {
+        AttachmentCategory.classify(name: url.lastPathComponent, kind: "file", mimeType: nil) == .image
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isImage {
+                Group {
+                    if let thumb {
+                        Image(nsImage: thumb)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color.primary.opacity(0.08)
+                    }
+                }
+                .frame(width: 56, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .onTapGesture(perform: onPreview)
+            } else {
+                Image(systemName: "doc.fill")
+                    .font(.title3)
+                    .foregroundStyle(.tint)
+                    .frame(width: 28, height: 36)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(url.lastPathComponent)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: 165, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    if !pixelSummary.isEmpty {
+                        Text(pixelSummary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Preview", action: onPreview)
+                        .font(.caption2)
+                        .buttonStyle(.borderless)
+                    if isImage {
+                        Button("Crop / Mark", action: onCropEdit)
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                    }
+                }
+            }
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Remove from query")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.09), lineWidth: 1))
+        .task(id: url) {
+            if isImage {
+                thumb = await AsyncThumbnailCache.shared.thumbnail(for: url, maxPixelSize: 220)
+                if let dims = VaultCaptureStore.imagePixelDimensions(at: url) {
+                    pixelSummary = "\(dims.width)×\(dims.height)"
+                }
+            }
         }
     }
 }

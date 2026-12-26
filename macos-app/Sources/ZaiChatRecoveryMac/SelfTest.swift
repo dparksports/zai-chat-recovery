@@ -269,7 +269,99 @@ enum MacVaultSelfTest {
             try SnapshotManifest.writeManifest(for: snap1Dir)
             let verOK = SnapshotManifest.verifyAll(root: backupsURL)
             check(verOK.filesOK == 1 && verOK.filesBad == 0, "snapshot SHA-256 manifest verification failed: \(verOK)")
-            report.append("6. cross-snapshot attachment healing & SHA-256 manifest: OK")
+
+            // 6b. Startup Snapshot Importer Regression Test (`zai-recovery/3` string tool arguments + NSNull results + nil Optionals)
+            // Reproduces the exact `+[NSJSONSerialization dataWithJSONObject:options:error:]` Objective-C abort seen when
+            // importing real desktop-app backups whose `tool_calls` store stringified `arguments` or `null` `results`.
+            let importSnapDir = backupsURL.appendingPathComponent("2026-12-20 0915", isDirectory: true)
+            try FileManager.default.createDirectory(at: importSnapDir, withIntermediateDirectories: true)
+            let zaiV3JSON = #"""
+            {
+              "schema": "zai-recovery/3",
+              "id": "chat-import-v3",
+              "account_email": "dan@example.invalid",
+              "title": "Imported Tool-Call Backup",
+              "created_at": 1797750000000,
+              "updated_at": 1797750060000,
+              "messages": [
+                {
+                  "id": "im-u1",
+                  "role": "USER",
+                  "stamp": "2026-12-20 09:15",
+                  "text": "Search permit rules",
+                  "thinking": "",
+                  "tools": ""
+                },
+                {
+                  "id": "im-a1",
+                  "role": "ASSISTANT",
+                  "stamp": "2026-12-20 09:16",
+                  "text": "Checked city permit portal.",
+                  "thinking": "Calling search tool",
+                  "tools": "web_search; calc",
+                  "tool_calls": [
+                    { "name": "web_search", "arguments": "{\"query\":\"solar permit\"}", "results": null },
+                    { "name": "calc", "arguments": null, "results": 42 },
+                    { "name": "json_tool", "arguments": { "city": "SF" }, "results": ["ok", true] }
+                  ]
+                }
+              ]
+            }
+            """#
+            try zaiV3JSON.write(to: importSnapDir.appendingPathComponent("chat-import-v3.json"), atomically: true, encoding: .utf8)
+
+            let treeNullJSON = #"""
+            {
+              "id": "chat-import-tree",
+              "title": "Imported Tree With Nulls",
+              "updated_at": 1797750090,
+              "chat": {
+                "history": {
+                  "currentId": null,
+                  "messages": {
+                    "tn-1": {
+                      "id": "tn-1",
+                      "role": "assistant",
+                      "parentId": null,
+                      "timestamp": 1797750090,
+                      "content_blocks": [
+                        {
+                          "type": "tool_calls",
+                          "results": null,
+                          "content": [
+                            { "type": "function", "function": { "name": "lookup", "arguments": null } },
+                            { "type": "function", "function": { "name": "fetch", "arguments": "{\"id\":9}" } }
+                          ]
+                        },
+                        { "type": "text", "content": "Tree import survived null & string tool fragments." }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+            """#
+            try treeNullJSON.write(to: importSnapDir.appendingPathComponent("chat-import-tree.json"), atomically: true, encoding: .utf8)
+
+            // Verify SafeJSON also handles bridged Swift Optional<String>.none as Any & NaN without ObjC abort
+            let nilOpt: String? = nil
+            let trickyPayload: [String: Any] = ["opt": nilOpt as Any, "nan": Double.nan, "ok": "yes"]
+            let trickyEncoded = try? SafeJSON.encode(trickyPayload)
+            check(trickyEncoded != nil, "SafeJSON.encode failed to sanitize bridged Optional.none / Double.nan")
+
+            let importDB = tempRoot.appendingPathComponent("vault/import-check.sqlite")
+            let importVault = try VaultStore(dbURL: importDB, backupRootURL: backupsURL)
+            let importedCount = importVault.importExistingBackupsIfNeeded()
+            check(importedCount == 2, "importExistingBackupsIfNeeded expected 2 imported chats, got \(importedCount)")
+            let importedV3Thread = importVault.fetchConversationThread(chatId: "chat-import-v3")
+            let importedCalls = importedV3Thread.messages.last?.toolCalls ?? []
+            check(importedCalls.count == 3
+                  && importedCalls[0].argumentsJSON == #"{"query":"solar permit"}"#
+                  && importedCalls[0].resultsJSON == nil
+                  && importedCalls[1].resultsJSON == "42",
+                  "imported zai-recovery/3 toolCalls mismatch: \(importedCalls)")
+
+            report.append("6. cross-snapshot attachment healing, SHA-256 manifest & backup importer: OK")
 
             // 7. Plain-Language Smart Compression & Near-Duplicate Code Revision Collapsing
             // Build a conversation containing 2 revised versions of `compute_annual_discount` -> older draft must collapse!
@@ -458,9 +550,91 @@ enum MacVaultSelfTest {
 
                 let qrImg = QRCodeGenerator.makeQRImage(from: PhonePairingConfig.generateDefault().pairingURLString)
                 check(qrImg != nil, "CoreImage QR pairing code generator returned nil")
+
+                // 9b. Multi-Display Discovery, Multi-Camera Discovery, Region Crop/Markup & Blank Visual Query Session
+                let displays = MacScreenCaptureService.connectedDisplays()
+                if !displays.isEmpty {
+                    check(displays[0].pixelWidth > 0 && displays[0].pixelHeight > 0 && !displays[0].name.isEmpty,
+                          "connectedDisplays returned invalid dimensions/name: \(displays[0])")
+                }
+                let cameras = MacCameraController.discoverAllCameras()
+                for cam in cameras {
+                    check(!cam.id.isEmpty && !cam.name.isEmpty, "discovered camera had empty id/name")
+                }
+
+                // Create a 400x300 synthetic display screenshot, crop 50%x50% -> 200x150, rotate 90° -> 150x200, add red highlight
+                let rawCapImg = NSImage(size: NSSize(width: 400, height: 300))
+                rawCapImg.lockFocus()
+                NSColor.white.setFill()
+                NSBezierPath(rect: NSRect(x: 0, y: 0, width: 400, height: 300)).fill()
+                ("Display Alert E-409" as NSString).draw(at: NSPoint(x: 24, y: 220), withAttributes: [
+                    .font: NSFont.boldSystemFont(ofSize: 22),
+                    .foregroundColor: NSColor.black
+                ])
+                rawCapImg.unlockFocus()
+                if let tiff = rawCapImg.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let rawCG = rep.cgImage,
+                   let savedScreenURL = try? VaultCaptureStore.savePNG(rawCG, prefix: "Screen Selection", under: backupsURL) {
+                    let editedURL = VaultCaptureStore.makeCaptureFileURL(prefix: "Edited Screen", ext: "png", under: backupsURL)
+                    try? ImageRegionEditor.renderEditedImage(
+                        sourceURL: savedScreenURL,
+                        cropNormalizedTopLeft: CGRect(x: 0.0, y: 0.0, width: 0.5, height: 0.5),
+                        quarterTurnsClockwise: 1,
+                        flipHorizontal: false,
+                        highlightBoxesTopLeft: [CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.4)],
+                        outputURL: editedURL
+                    )
+                    let dims = VaultCaptureStore.imagePixelDimensions(at: editedURL)
+                    check(dims?.width == 150 && dims?.height == 200,
+                          "ImageRegionEditor crop+rotate expected 150x200, got \(String(describing: dims))")
+
+                    let cropHost = NSHostingView(rootView: ImageCropAndMarkupSheet(
+                        sourceURL: savedScreenURL,
+                        backupRoot: backupsURL,
+                        onSaveEdited: { _ in }
+                    ))
+                    cropHost.frame = NSRect(x: 0, y: 0, width: 780, height: 560)
+                    cropHost.layoutSubtreeIfNeeded()
+                    check(cropHost.bounds.width == 780, "ImageCropAndMarkupSheet failed layout")
+
+                    // Verify starting a brand-new visual query session with a captured screenshot
+                    uiState.activeSessionId = nil
+                    uiState.allSessions = []
+                    uiState.attachCapturedMedia([savedScreenURL], to: .activeQueryComposer)
+                    check(uiState.activeSessionId != nil && uiState.attachedFollowUpFiles.contains(savedScreenURL),
+                          "attachCapturedMedia did not auto-create & attach to a fresh local visual query session")
+                    if let visualChatId = uiState.activeSessionId,
+                       let prep = MultimodalAttachmentPreparer.prepareFile(at: savedScreenURL) {
+                        let att = AttachmentRecord(
+                            id: "cap-1", chatId: visualChatId, chatTitle: "New Visual Query",
+                            messageNodeId: "", role: "USER", timestampMs: dec25Ms,
+                            zFileId: nil, sourceURL: nil, name: savedScreenURL.lastPathComponent,
+                            kind: "image", mimeType: "image/jpeg", declaredSize: prep.fileSize,
+                            actualSize: prep.fileSize, sha256: VaultStore.sha256File(at: savedScreenURL),
+                            localRelativePath: nil, absoluteOverridePath: savedScreenURL.path,
+                            onlineState: .localOnly, offlineState: .userLinked,
+                            extractedText: prep.extractedText, lastError: nil
+                        )
+                        _ = try? vault.appendFollowUpExchange(
+                            chatId: visualChatId,
+                            fromParentNodeId: nil,
+                            userPrompt: "What does error E-409 on my display mean?",
+                            assistantReply: "Error E-409 [F1] indicates a transient sync conflict.",
+                            providerBadge: "On-Device Mac AI",
+                            extraAttachments: [att]
+                        )
+                        let updatedVisual = vault.fetchSession(id: visualChatId)
+                        check(updatedVisual?.title == "What does error E-409 on my display mean?"
+                              && updatedVisual?.savedAttachmentCount == 1,
+                              "visual query session failed auto-title or attachment count: \(String(describing: updatedVisual))")
+                    }
+                } else {
+                    problems.append("VaultCaptureStore.savePNG failed during selftest")
+                }
             }
             report.append("8. cherry-pick basket, multimodal photo/PDF prep & peer-review revision: OK")
-            report.append("9. SwiftUI workspace, workbench, peer-review, compact & QR smoke: OK")
+            report.append("9. SwiftUI workspace, workbench, screen/camera capture & crop smoke: OK")
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")
         }
@@ -492,5 +666,25 @@ enum MacVaultSelfTest {
         let reportURL = FileManager.default.temporaryDirectory.appendingPathComponent("zai-mac-selftest.txt")
         try? fullText.write(to: reportURL, atomically: true, encoding: .utf8)
         return exitCode
+    }
+
+    /// Dry-run verification (`--import-selftest`) that imports existing `Documents/Z.ai Backups`
+    /// into a throwaway temporary SQLite database and deletes it afterwards, printing counts only.
+    static func runLiveBackupDryImportCheck() -> Int {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("zai-import-dryrun-\(UUID().uuidString.lowercased())", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let dbURL = tempDir.appendingPathComponent("dryrun.sqlite")
+            let vault = try VaultStore(dbURL: dbURL, backupRootURL: VaultStore.defaultBackupRootURL)
+            let importedEntries = vault.importExistingBackupsIfNeeded()
+            let sessions = vault.fetchAllSessions()
+            let attachments = vault.fetchAttachments()
+            print("dry-run backup import: OK (\(importedEntries) snapshot chat file(s) -> \(sessions.count) unique session(s), \(attachments.count) attachment record(s))")
+            return 0
+        } catch {
+            print("dry-run backup import: FAILED (\(error.localizedDescription))")
+            return 4
+        }
     }
 }

@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="720" viewBox="0 0 1240 720" role="img" aria-label="Eight everyday AI pain points and how the Vault eases them">
+  <rect width="1240" height="720" rx="20" fill="#F5F7FA" stroke="#DCE3EE" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif">
+    <text x="620" y="48" fill="#1D1D1F" font-size="30" font-weight="800" text-anchor="middle">Every Everyday Headache &#8212; Solved Calmly in Plain English</text>
+    <text x="620" y="78" fill="#6E6E73" font-size="17" text-anchor="middle">Designed for non-technical people first: no command lines, no jargon, and no data lock-in.</text>
+
+    <!-- Column Headers -->
+    <rect x="44" y="98" width="548" height="36" rx="10" fill="#FEE2E2"/>
+    <text x="318" y="122" fill="#B91C1C" font-size="14" font-weight="800" text-anchor="middle">WHAT FRUSTRATES USERS TODAY</text>
+
+    <rect x="648" y="98" width="548" height="36" rx="10" fill="#DCFCE7"/>
+    <text x="922" y="122" fill="#15803D" font-size="14" font-weight="800" text-anchor="middle">HOW Z.AI CHAT VAULT EASES IT</text>
+
+    <!-- Row 1 -->
+    <rect x="44" y="146" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#FECACA"/>
+    <circle cx="76" cy="176" r="14" fill="#FEE2E2"/>
+    <text x="76" y="181" fill="#B91C1C" font-size="13" font-weight="800" text-anchor="middle">1</text>
+    <text x="102" y="171" fill="#1D1D1F" font-size="15" font-weight="700">&#8220;My chat sidebar went empty &#8212; did I lose months of work?&#8221;</text>
+    <text x="102" y="192" fill="#6E6E73" font-size="13">Website glitches make your history vanish; logging out makes it worse.</text>
+    <text x="620" y="182" fill="#007AFF" font-size="22" font-weight="800" text-anchor="middle">&#8594;</text>
+    <rect x="648" y="146" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#BBF7D0"/>
+    <text x="668" y="171" fill="#15803D" font-size="15" font-weight="700">1-Click Offline Vault &amp; Instant Reopen Page</text>
+    <text x="668" y="192" fill="#3A3A3C" font-size="13">Proves your chats are safe in 10s, saves all turns offline &amp; builds 1-click links.</text>
+
+    <!-- Row 2 -->
+    <rect x="44" y="216" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#FECACA"/>
+    <circle cx="76" cy="246" r="14" fill="#FEE2E2"/>
+    <text x="76" y="251" fill="#B91C1C" font-size="13" font-weight="800" text-anchor="middle">2</text>
+    <text x="102" y="241" fill="#1D1D1F" font-size="15" font-weight="700">&#8220;My uploaded photos &amp; PDFs broke when links expired!&#8221;</text>
+    <text x="102" y="262" fill="#6E6E73" font-size="13">Temporary web links rot after days or weeks, leaving blank placeholders.</text>
+    <text x="620" y="252" fill="#007AFF" font-size="22" font-weight="800" text-anchor="middle">&#8594;</text>
+    <rect x="648" y="216" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#BBF7D0"/>
+    <text x="668" y="241" fill="#15803D" font-size="15" font-weight="700">Offline File Tracking &amp; Automatic Self-Healing</text>
+    <text x="668" y="262" fill="#3A3A3C" font-size="13">Downloads &amp; SHA-256 checks every file; heals expired links from earlier backups.</text>
+
+    <!-- Row 3 -->
+    <rect x="44" y="286" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#FECACA"/>
+    <circle cx="76" cy="316" r="14" fill="#FEE2E2"/>
+    <text x="76" y="321" fill="#B91C1C" font-size="13" font-weight="800" text-anchor="middle">3</text>
+    <text x="102" y="311" fill="#1D1D1F" font-size="15" font-weight="700">&#8220;I use Safari &#8212; macOS privacy &amp; security popups confuse me.&#8221;</text>
+    <text x="102" y="332" fill="#6E6E73" font-size="13">macOS blocks Safari&#8217;s folder and warns on unsigned community apps.</text>
+    <text x="620" y="322" fill="#007AFF" font-size="22" font-weight="800" text-anchor="middle">&#8594;</text>
+    <rect x="648" y="286" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#BBF7D0"/>
+    <text x="668" y="311" fill="#15803D" font-size="15" font-weight="700">Built-In Sign-In Sheet + Drag-and-Drop Safari Helper</text>
+    <text x="668" y="332" fill="#3A3A3C" font-size="13">Sign in once with Touch ID / Passkeys (zero settings) or drag our pill into Settings.</text>
+
+    <!-- Row 4 -->
+    <rect x="44" y="356" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#FECACA"/>
+    <circle cx="76" cy="386" r="14" fill="#FEE2E2"/>
+    <text x="76" y="391" fill="#B91C1C" font-size="13" font-weight="800" text-anchor="middle">4</text>
+    <text x="102" y="381" fill="#1D1D1F" font-size="15" font-weight="700">&#8220;What changed in this chat? Where&#8217;s what we discussed Oct 14?&#8221;</text>
+    <text x="102" y="402" fill="#6E6E73" font-size="13">Edited prompts, regenerated replies, and forgotten wording hide answers.</text>
+    <text x="620" y="392" fill="#007AFF" font-size="22" font-weight="800" text-anchor="middle">&#8594;</text>
+    <rect x="648" y="356" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#BBF7D0"/>
+    <text x="668" y="381" fill="#15803D" font-size="15" font-weight="700">Version History Diffs, Calendar Time Travel &amp; Meaning Search</text>
+    <text x="668" y="402" fill="#3A3A3C" font-size="13">Pick any day on a calendar, see exact edits, and search inside PDFs &amp; photos.</text>
+
+    <!-- Row 5 -->
+    <rect x="44" y="426" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#FECACA"/>
+    <circle cx="76" cy="456" r="14" fill="#FEE2E2"/>
+    <text x="76" y="461" fill="#B91C1C" font-size="13" font-weight="800" text-anchor="middle">5</text>
+    <text x="102" y="451" fill="#1D1D1F" font-size="15" font-weight="700">&#8220;Long chats get sluggish, forgetful, or hit token limits!&#8221;</text>
+    <text x="102" y="472" fill="#6E6E73" font-size="13">Re-sending 80 pages of old drafts wastes budget and confuses the AI.</text>
+    <text x="620" y="462" fill="#007AFF" font-size="22" font-weight="800" text-anchor="middle">&#8594;</text>
+    <rect x="648" y="426" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#BBF7D0"/>
+    <text x="668" y="451" fill="#15803D" font-size="15" font-weight="700">Plain-Language Compression (&#8220;28 Pages &#8594; 4 Pages&#8221;)</text>
+    <text x="668" y="472" fill="#3A3A3C" font-size="13">Keeps all your questions, latest working code &amp; open items; collapses old drafts.</text>
+
+    <!-- Row 6 -->
+    <rect x="44" y="496" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#FECACA"/>
+    <circle cx="76" cy="526" r="14" fill="#FEE2E2"/>
+    <text x="76" y="531" fill="#B91C1C" font-size="13" font-weight="800" text-anchor="middle">6</text>
+    <text x="102" y="521" fill="#1D1D1F" font-size="15" font-weight="700">&#8220;Facts are split across 4 chats &#8212; and can I trust one AI?&#8221;</text>
+    <text x="102" y="542" fill="#6E6E73" font-size="13">Copy-pasting loses context, and nobody remembers which AI used which file.</text>
+    <text x="620" y="532" fill="#007AFF" font-size="22" font-weight="800" text-anchor="middle">&#8594;</text>
+    <rect x="648" y="496" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#BBF7D0"/>
+    <text x="668" y="521" fill="#15803D" font-size="15" font-weight="700">Cherry-Pick Basket + Second Opinion + [S1]/[F1] Provenance</text>
+    <text x="668" y="542" fill="#3A3A3C" font-size="13">Mix snippets &amp; PDFs, ask any AI, cross-check with a 2nd AI, see exact source tags.</text>
+
+    <!-- Row 7 -->
+    <rect x="44" y="566" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#FECACA"/>
+    <circle cx="76" cy="596" r="14" fill="#FEE2E2"/>
+    <text x="76" y="601" fill="#B91C1C" font-size="13" font-weight="800" text-anchor="middle">7</text>
+    <text x="102" y="591" fill="#1D1D1F" font-size="15" font-weight="700">&#8220;Typing out what&#8217;s on my monitor or paper bill is tedious!&#8221;</text>
+    <text x="102" y="612" fill="#6E6E73" font-size="13">Saving screenshots to Desktop or AirDropping phone photos takes 6 steps.</text>
+    <text x="620" y="602" fill="#007AFF" font-size="22" font-weight="800" text-anchor="middle">&#8594;</text>
+    <rect x="648" y="566" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#BBF7D0"/>
+    <text x="668" y="591" fill="#15803D" font-size="15" font-weight="700">1-Click Screen Portion Across Any Display &amp; Any Camera</text>
+    <text x="668" y="612" fill="#3A3A3C" font-size="13">Drag across any monitor, crop/highlight in red, or snap via Mac/USB/iPhone camera.</text>
+
+    <!-- Row 8 -->
+    <rect x="44" y="636" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#FECACA"/>
+    <circle cx="76" cy="666" r="14" fill="#FEE2E2"/>
+    <text x="76" y="671" fill="#B91C1C" font-size="13" font-weight="800" text-anchor="middle">8</text>
+    <text x="102" y="661" fill="#1D1D1F" font-size="15" font-weight="700">&#8220;I want to talk out loud &#8212; at my Mac or away on my phone!&#8221;</text>
+    <text x="102" y="682" fill="#6E6E73" font-size="13">Long prompts are tiring to type, especially while walking or driving.</text>
+    <text x="620" y="672" fill="#007AFF" font-size="22" font-weight="800" text-anchor="middle">&#8594;</text>
+    <rect x="648" y="636" width="548" height="60" rx="12" fill="#FFFFFF" stroke="#BBF7D0"/>
+    <text x="668" y="661" fill="#15803D" font-size="15" font-weight="700">Native Mac Voice + Phone QR Companion &amp; Optional Call</text>
+    <text x="668" y="682" fill="#3A3A3C" font-size="13">Hands-free Mac voice with barge-in, free Wi-Fi/Tailscale QR, or dial-in phone bridge.</text>
+  </g>
+</svg>

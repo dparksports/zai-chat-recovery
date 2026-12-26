@@ -176,7 +176,7 @@ final class ZaiAPIClient: NSObject, URLSessionTaskDelegate, Sendable {
             try Task.checkCancellation()
             let end = min(idx + 100, nodeIds.count)
             let chunk = Array(nodeIds[idx..<end])
-            let body = try JSONSerialization.data(withJSONObject: ["ids": chunk])
+            let body = try SafeJSON.encode(["ids": chunk])
             let raw = try await requestData(method: "POST", url: url, jsonBody: body, token: token)
             if let root = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
                let dataDict = root["data"] as? [String: [String: Any]] {
@@ -290,7 +290,7 @@ enum SnapshotManifest {
             "generated": iso,
             "files": filesMap
         ]
-        let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+        let data = try SafeJSON.encode(payload, options: [.prettyPrinted, .sortedKeys])
         try data.write(to: snapshotDir.appendingPathComponent("manifest.json"), options: .atomic)
     }
 
@@ -754,12 +754,12 @@ final class ZaiSyncEngine: Sendable {
         if !rawTreeMessages.isEmpty {
             rootJSON["tree_chat"] = [
                 "history": [
-                    "currentId": activeLeafId as Any,
+                    "currentId": (activeLeafId as Any?) ?? NSNull(),
                     "messages": rawTreeMessages
                 ]
             ]
         }
-        let jsonData = try JSONSerialization.data(withJSONObject: rootJSON, options: [.prettyPrinted, .sortedKeys])
+        let jsonData = try SafeJSON.encode(rootJSON, options: [.prettyPrinted, .sortedKeys])
         try jsonData.write(to: snapDir.appendingPathComponent("\(chatId).json"), options: .atomic)
     }
 

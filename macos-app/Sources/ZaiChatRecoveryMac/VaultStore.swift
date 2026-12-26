@@ -21,11 +21,16 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 
 enum AttachmentTextExtractor {
     static func extractText(from url: URL, category: AttachmentCategory, maxChars: Int = 16_000) -> String? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard FileManager.default.fileExists(atPath: url.path),
+              let attr = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attr[.size] as? Int64,
+              fileSize > 0 else {
+            return nil
+        }
         let ext = url.pathExtension.lowercased()
 
         if ext == "pdf" {
-            guard let doc = PDFDocument(url: url) else { return nil }
+            guard fileSize <= 60 * 1024 * 1024, let doc = PDFDocument(url: url) else { return nil }
             var out = ""
             let limit = min(doc.pageCount, 40)
             for idx in 0..<limit {
@@ -39,6 +44,7 @@ enum AttachmentTextExtractor {
         }
 
         if category == .image {
+            guard fileSize <= 30 * 1024 * 1024 else { return nil }
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .fast
             request.usesLanguageCorrection = true
@@ -59,8 +65,7 @@ enum AttachmentTextExtractor {
             "py", "swift", "js", "ts", "cs", "rs", "go", "java", "c", "cpp", "h", "sql", "sh", "log"
         ]
         if readableExts.contains(ext) {
-            if let attr = try? FileManager.default.attributesOfItem(atPath: url.path),
-               let size = attr[.size] as? Int64, size <= 2_000_000,
+            if fileSize <= 2_000_000,
                let data = try? Data(contentsOf: url),
                let text = String(data: data, encoding: .utf8) {
                 let trimmed = String(text.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -621,14 +626,29 @@ final class VaultStore: @unchecked Sendable {
             throw NSError(domain: "VaultStore", code: 404, userInfo: [NSLocalizedDescriptionKey: "Conversation not found"])
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let parentId = fromParentNodeId ?? session.activeLeafId
+        let rawParent = fromParentNodeId ?? session.activeLeafId
+        let parentId = (rawParent?.isEmpty == false) ? rawParent : nil
         let uId = "local-u-" + UUID().uuidString.lowercased()
         let aId = "local-a-" + UUID().uuidString.lowercased()
 
-        let uAtts = extraAttachments.map { a in
+        // Auto-title fresh local visual query sessions from the user's first question
+        let effectiveTitle: String = {
+            if session.messageCount == 0 && session.title.hasPrefix("New Visual Query") {
+                let firstLine = userPrompt
+                    .components(separatedBy: .newlines)
+                    .first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty })?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !firstLine.isEmpty {
+                    return firstLine.count > 56 ? String(firstLine.prefix(56)) + "…" : firstLine
+                }
+            }
+            return session.title
+        }()
+
+        let uAtts = extraAttachments.enumerated().map { (idx, a) in
             AttachmentRecord(
-                id: "\(chatId)|\(uId)|\(a.name)",
-                chatId: chatId, chatTitle: session.title, messageNodeId: uId,
+                id: "\(chatId)|\(uId)|\(a.name)|\(idx)",
+                chatId: chatId, chatTitle: effectiveTitle, messageNodeId: uId,
                 role: "USER", timestampMs: nowMs, zFileId: nil, sourceURL: nil,
                 name: a.name, kind: a.kind, mimeType: a.mimeType,
                 declaredSize: a.declaredSize, actualSize: a.actualSize, sha256: a.sha256,
@@ -672,7 +692,7 @@ final class VaultStore: @unchecked Sendable {
         let rev = try upsertSessionGraph(
             chatId: chatId,
             accountEmail: session.accountEmail,
-            title: session.title,
+            title: effectiveTitle,
             createdAtMs: session.createdAtMs,
             updatedAtMs: nowMs + 1,
             capturedAtMs: nowMs + 1,
@@ -684,6 +704,26 @@ final class VaultStore: @unchecked Sendable {
             customSummary: summary
         )
         return (uNode, aNode, rev)
+    }
+
+    /// Creates an empty local Vault session so users can immediately ask a visual query
+    /// with a display screenshot or camera photo even before syncing any remote chats.
+    @discardableResult
+    func createEmptyLocalSession(title: String = "New Visual Query") throws -> String {
+        let chatId = "local-" + UUID().uuidString.lowercased()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "New Visual Query" : title
+        try queue.sync {
+            try run("""
+                INSERT INTO sessions(
+                    id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
+                    active_leaf_id, message_count, reply_count, branch_count, revision_count,
+                    saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
+                    tags_json, user_notes, online_state, latest_snapshot_folder
+                ) VALUES(?, '', ?, ?, ?, 0, NULL, 0, 0, 1, 0, 0, 0, 0, 0, NULL, '[]', '', ?, NULL);
+                """, binds: [chatId, cleanTitle, nowMs, nowMs, SessionOnlineState.localExtended.rawValue])
+        }
+        return chatId
     }
 
     /// Creates a brand-new local Vault conversation from cherry-picked excerpts, photos, PDFs, and an AI response.
@@ -1349,8 +1389,8 @@ final class VaultStore: @unchecked Sendable {
                 if let tcArr = m["tool_calls"] as? [[String: Any]] {
                     for tc in tcArr {
                         if let fnName = tc["name"] as? String {
-                            let argsStr = tc["arguments"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
-                            let resStr = tc["results"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+                            let argsStr = SafeJSON.stringifyFragment(tc["arguments"])
+                            let resStr = SafeJSON.stringifyFragment(tc["results"])
                             toolRecords.append(ToolCallRecord(name: fnName, argumentsJSON: argsStr, resultsJSON: resStr))
                         }
                     }
@@ -1460,11 +1500,11 @@ final class VaultStore: @unchecked Sendable {
                     if !body.isEmpty { thinkParts.append(body) }
                 case "tool_calls":
                     if let calls = b["content"] as? [[String: Any]] {
-                        let resStr = b["results"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+                        let resStr = SafeJSON.stringifyFragment(b["results"])
                         for c in calls {
                             if let fn = c["function"] as? [String: Any], let name = fn["name"] as? String, !name.isEmpty {
                                 if !toolNames.contains(name) { toolNames.append(name) }
-                                let argStr = (fn["arguments"] as? String) ?? fn["arguments"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+                                let argStr = SafeJSON.stringifyFragment(fn["arguments"])
                                 toolRecords.append(ToolCallRecord(name: name, argumentsJSON: argStr, resultsJSON: resStr))
                             }
                         }

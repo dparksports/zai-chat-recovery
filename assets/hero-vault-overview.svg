@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="430" viewBox="0 0 1280 430" role="img" aria-label="Z.ai Chat Vault and Recovery overview">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F6F8FC"/>
+      <stop offset="100%" stop-color="#EEF2F9"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#007AFF"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="430" rx="22" fill="url(#bgGrad)" stroke="#DCE3EE" stroke-width="1.5"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif">
+    <!-- Left Column: Human Value Proposition -->
+    <rect x="52" y="46" width="48" height="48" rx="13" fill="url(#accentGrad)"/>
+    <path d="M65 70 l8 8 l16 -17" stroke="#FFFFFF" stroke-width="4.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="114" y="67" fill="#0066CC" font-size="14" font-weight="700" letter-spacing="0.5">OFFLINE CONVERSATION VAULT &amp; MULTI-AI WORKSPACE</text>
+    <text x="114" y="88" fill="#6E6E73" font-size="14">Pure Swift on macOS 26+ &#183; .NET on Windows &amp; macOS 11+ &#183; Linux &amp; Python</text>
+
+    <text x="52" y="144" fill="#1D1D1F" font-size="38" font-weight="800">Keep every chat &amp; file safe.</text>
+    <text x="52" y="188" fill="#1D1D1F" font-size="38" font-weight="800">Ask, see, or speak anywhere.</text>
+
+    <text x="52" y="232" fill="#48484A" font-size="18">When chat.z.ai hides your sidebar or expires file links, your Vault keeps</text>
+    <text x="52" y="258" fill="#48484A" font-size="18">everything offline &#8212; with version history, calendar time travel, screen &amp;</text>
+    <text x="52" y="284" fill="#48484A" font-size="18">camera capture, cherry-picking across chats, peer review, and voice.</text>
+
+    <!-- Trust Pills -->
+    <g font-size="13.5" font-weight="600">
+      <rect x="52" y="314" width="132" height="34" rx="17" fill="#FFFFFF" stroke="#D8E0EC"/>
+      <text x="118" y="336" fill="#1E7E34" text-anchor="middle">100% Free &amp; Open</text>
+
+      <rect x="194" y="314" width="184" height="34" rx="17" fill="#FFFFFF" stroke="#D8E0EC"/>
+      <text x="286" y="336" fill="#1D1D1F" text-anchor="middle">Read-Only &#183; Never Deletes</text>
+
+      <rect x="388" y="314" width="212" height="34" rx="17" fill="#FFFFFF" stroke="#D8E0EC"/>
+      <text x="494" y="336" fill="#4F46E5" text-anchor="middle">No Paid Dev Cert Required</text>
+    </g>
+
+    <text x="52" y="378" fill="#6E6E73" font-size="13">Browsers: Safari, Chrome, Brave, Arc, Edge, Vivaldi &amp; Firefox</text>
+    <text x="52" y="398" fill="#6E6E73" font-size="13">AI Services: On-Device Mac AI, Local Ollama, Z.ai, Claude, ChatGPT &amp; Gemini</text>
+
+    <!-- Right Column: Visual 3-Pane Native App Mockup -->
+    <g>
+      <rect x="646" y="36" width="592" height="358" rx="16" fill="#FFFFFF" stroke="#D0D8E5" stroke-width="1.5"/>
+      <!-- Window Title Bar -->
+      <rect x="646" y="36" width="592" height="36" rx="16" fill="#F5F7FA"/>
+      <rect x="646" y="56" width="592" height="16" fill="#F5F7FA"/>
+      <line x1="646" y1="72" x2="1238" y2="72" stroke="#E5E8EF"/>
+      <circle cx="668" cy="54" r="5.5" fill="#FF5F57"/>
+      <circle cx="686" cy="54" r="5.5" fill="#FEBC2E"/>
+      <circle cx="704" cy="54" r="5.5" fill="#28C840"/>
+      <text x="730" y="59" fill="#1D1D1F" font-size="12.5" font-weight="700">Z.ai Chat Vault</text>
+
+      <!-- Toolbar Pills -->
+      <rect x="974" y="44" width="118" height="21" rx="6" fill="#EEF4FF"/>
+      <text x="1033" y="58" fill="#0066CC" font-size="11" font-weight="600" text-anchor="middle">Cherry-Pick (3)</text>
+      <rect x="1100" y="44" width="62" height="21" rx="6" fill="#F0FDF4"/>
+      <text x="1131" y="58" fill="#1E7E34" font-size="11" font-weight="600" text-anchor="middle">Compact</text>
+      <rect x="1170" y="44" width="54" height="21" rx="6" fill="#F3E8FF"/>
+      <text x="1197" y="58" fill="#7E22CE" font-size="11" font-weight="600" text-anchor="middle">Files</text>
+
+      <!-- Sidebar Column -->
+      <rect x="647" y="73" width="122" height="320" fill="#F8FAFC"/>
+      <line x1="769" y1="72" x2="769" y2="393" stroke="#E5E8EF"/>
+      <rect x="655" y="84" width="106" height="26" rx="6" fill="#E5F0FF"/>
+      <text x="665" y="101" fill="#0066CC" font-size="11.5" font-weight="700">All Chats (48)</text>
+      <text x="665" y="129" fill="#3A3A3C" font-size="11.5">Favorites</text>
+      <text x="665" y="153" fill="#3A3A3C" font-size="11.5">With Files (19)</text>
+      <text x="665" y="177" fill="#C93400" font-size="11.5" font-weight="600">Needs Repair (1)</text>
+      <text x="665" y="201" fill="#1E7E34" font-size="11.5">Offline Only (4)</text>
+      <line x1="657" y1="218" x2="759" y2="218" stroke="#E5E8EF"/>
+      <text x="665" y="238" fill="#8E8E93" font-size="10.5" font-weight="700">FOLDERS</text>
+      <text x="665" y="259" fill="#3A3A3C" font-size="11.5">Home &amp; Bills</text>
+      <text x="665" y="281" fill="#3A3A3C" font-size="11.5">Research</text>
+      <rect x="656" y="352" width="104" height="28" rx="7" fill="#007AFF"/>
+      <text x="708" y="370" fill="#FFFFFF" font-size="11.5" font-weight="700" text-anchor="middle">Sync Chats</text>
+
+      <!-- Middle Column: Date + Search + Sessions -->
+      <rect x="770" y="73" width="154" height="320" fill="#FFFFFF"/>
+      <line x1="924" y1="72" x2="924" y2="393" stroke="#E5E8EF"/>
+      <rect x="778" y="82" width="138" height="24" rx="6" fill="#FFF7ED" stroke="#FED7AA"/>
+      <text x="847" y="98" fill="#C2410C" font-size="10.5" font-weight="700" text-anchor="middle">Calendar: Oct 16</text>
+
+      <rect x="778" y="114" width="138" height="58" rx="8" fill="#EEF4FF" stroke="#BFDBFE"/>
+      <text x="787" y="132" fill="#1D1D1F" font-size="11.5" font-weight="700">Roof &amp; Invoice</text>
+      <text x="787" y="148" fill="#0066CC" font-size="10" font-weight="600">v3 &#183; Meaning Match</text>
+      <text x="787" y="163" fill="#6E6E73" font-size="10">2 PDFs &#183; 1 Photo saved</text>
+
+      <rect x="778" y="180" width="138" height="52" rx="8" fill="#F8FAFC"/>
+      <text x="787" y="198" fill="#1D1D1F" font-size="11.5" font-weight="600">Tax Prep Notes</text>
+      <text x="787" y="216" fill="#1E7E34" font-size="10">Healed from Oct backup</text>
+
+      <rect x="778" y="240" width="138" height="52" rx="8" fill="#F8FAFC"/>
+      <text x="787" y="258" fill="#1D1D1F" font-size="11.5" font-weight="600">Trip Itinerary</text>
+      <text x="787" y="276" fill="#6E6E73" font-size="10">Shrunk 82% &#183; Offline</text>
+
+      <!-- Right Detail Canvas: Provenance + Multimodal Composer -->
+      <rect x="936" y="84" width="288" height="22" rx="6" fill="#F8FAFC"/>
+      <text x="946" y="99" fill="#6E6E73" font-size="10.5" font-weight="600">Speakers: Z.ai GLM (2) &#183; Claude Review (1)</text>
+
+      <!-- User Message -->
+      <rect x="974" y="114" width="250" height="44" rx="10" fill="#E8F2FF"/>
+      <text x="986" y="131" fill="#0066CC" font-size="10" font-weight="700">YOU &#183; WITH SCREENSHOT [F1] &amp; PDF [F2]</text>
+      <text x="986" y="148" fill="#1D1D1F" font-size="11.5">Does this screen alert match the invoice?</text>
+
+      <!-- AI Reply with Provenance & Second Opinion -->
+      <rect x="936" y="166" width="288" height="134" rx="10" fill="#F9FAFB" stroke="#E5E7EB"/>
+      <rect x="946" y="175" width="96" height="18" rx="9" fill="#FFEDD5"/>
+      <text x="994" y="188" fill="#C2410C" font-size="10" font-weight="700" text-anchor="middle">Claude &#183; Review</text>
+      <text x="1050" y="188" fill="#6E6E73" font-size="10">&lt; 2/2 &gt;</text>
+      <text x="1156" y="188" fill="#0066CC" font-size="10" font-weight="600">+ Pick</text>
+
+      <text x="946" y="210" fill="#1D1D1F" font-size="11.5">Checked Z.ai&#8217;s answer [R1]: the $4,200</text>
+      <text x="946" y="227" fill="#1D1D1F" font-size="11.5">deposit on invoice.pdf [F2] is $25 shy of</text>
+      <text x="946" y="244" fill="#1D1D1F" font-size="11.5">50% shown in your screen capture [F1].</text>
+
+      <!-- Provenance Chips -->
+      <rect x="946" y="256" width="268" height="34" rx="7" fill="#FFF7ED" stroke="#FDBA74"/>
+      <text x="954" y="271" fill="#9A3412" font-size="9.5" font-weight="700">SOURCES USED:</text>
+      <text x="954" y="284" fill="#C2410C" font-size="9.5" font-weight="600">[R1] Z.ai Reply &#183; [F1] Screen Crop &#183; [F2] invoice.pdf</text>
+
+      <!-- Bottom Visual + Camera + Voice Query Bar -->
+      <line x1="925" y1="312" x2="1237" y2="312" stroke="#E5E8EF"/>
+      <rect x="934" y="320" width="124" height="24" rx="6" fill="#EEF4FF"/>
+      <text x="996" y="336" fill="#0066CC" font-size="10" font-weight="600" text-anchor="middle">[IMG] Screen 1420x880</text>
+      <rect x="1064" y="320" width="108" height="24" rx="6" fill="#F0FDF4"/>
+      <text x="1118" y="336" fill="#1E7E34" font-size="10" font-weight="600" text-anchor="middle">Crop / Highlight</text>
+
+      <rect x="934" y="352" width="44" height="30" rx="7" fill="#F2F4F7" stroke="#D0D5DD"/>
+      <text x="956" y="371" fill="#1D1D1F" font-size="10.5" font-weight="700" text-anchor="middle">Scrn</text>
+      <rect x="982" y="352" width="44" height="30" rx="7" fill="#F2F4F7" stroke="#D0D5DD"/>
+      <text x="1004" y="371" fill="#1D1D1F" font-size="10.5" font-weight="700" text-anchor="middle">Cam</text>
+      <rect x="1030" y="352" width="118" height="30" rx="7" fill="#FFFFFF" stroke="#D0D5DD"/>
+      <text x="1040" y="371" fill="#8E8E93" font-size="10.5">Ask any AI...</text>
+      <rect x="1152" y="352" width="40" height="30" rx="7" fill="#F3E8FF"/>
+      <text x="1172" y="371" fill="#7E22CE" font-size="10.5" font-weight="700" text-anchor="middle">Mic</text>
+      <rect x="1196" y="352" width="32" height="30" rx="7" fill="#007AFF"/>
+      <text x="1212" y="371" fill="#FFFFFF" font-size="12" font-weight="800" text-anchor="middle">&#8593;</text>
+    </g>
+  </g>
+</svg>

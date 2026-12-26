@@ -44,6 +44,10 @@ enum ZaiChatRecoveryEntrypoint {
             let code = MacVaultSelfTest.runAll()
             Foundation.exit(Int32(code))
         }
+        if args.contains("--import-selftest") {
+            let code = MacVaultSelfTest.runLiveBackupDryImportCheck()
+            Foundation.exit(Int32(code))
+        }
         ZaiChatRecoveryMacApp.main()
     }
 }
@@ -73,7 +77,14 @@ struct ZaiChatRecoveryMacApp: App {
         .defaultSize(width: 1220, height: 780)
         .windowToolbarStyle(.unified)
         .commands {
-            CommandGroup(after: .newItem) {
+            CommandGroup(replacing: .newItem) {
+                Button("New Local Query Session") {
+                    _ = appState.startNewLocalSession(title: "New Visual Query")
+                }
+                .keyboardShortcut("n", modifiers: [.command])
+
+                Divider()
+
                 Button("Sync Conversations Now") {
                     appState.startCheckAndSync()
                 }
@@ -97,6 +108,28 @@ struct ZaiChatRecoveryMacApp: App {
             }
 
             CommandMenu("Conversation") {
+                Button("Capture Screen Portion for Query") {
+                    appState.captureScreenPortionForQuery(mode: .portionCrosshair, destination: .activeQueryComposer)
+                }
+                .keyboardShortcut("2", modifiers: [.command, .shift])
+
+                Button("Screen Capture Studio (Displays & Crop)…") {
+                    appState.activeSheet = .screenStudio(.activeQueryComposer)
+                }
+                .keyboardShortcut("2", modifiers: [.command, .option])
+
+                Button("Capture Photo From Camera…") {
+                    appState.activeSheet = .cameraStudio(.activeQueryComposer)
+                }
+                .keyboardShortcut("c", modifiers: [.command, .option])
+
+                Button("Paste Image From Clipboard to Query") {
+                    appState.pasteClipboardImage(destination: .activeQueryComposer)
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+
+                Divider()
+
                 Button("Toggle Inspector (Files & History)") {
                     appState.showInspector.toggle()
                 }

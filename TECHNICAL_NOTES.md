@@ -1187,6 +1187,13 @@ built directly with Command Line Tools via `macos-app/build-app.sh`):
   (`provenance_json`) mapping `[S#]` / `[F#]` / `[R1]` tags to clickable source
   popovers and color-coded provider badges (`CryptoKit` AES-GCM stores optional
   API keys locally to avoid ad-hoc Keychain `-34018` entitlement errors).
+- **Multi-Display Screen Portion & Multi-Camera Capture (`CaptureMedia.swift`):**
+  One-click system crosshair across any connected Mac display (`⇧⌘2`), single-window
+  snap, per-display `ScreenCaptureKit` preview & region selector (`⌥⌘2`), clipboard
+  image paste (`⇧⌘V`), live Multi-Camera Studio (`⌥⌘C`, `AVCaptureDevice.DiscoverySession`
+  across `.builtInWideAngleCamera`, `.continuityCamera`, `.deskViewCamera`, and
+  `.external` USB/UVC devices with hot-plug refresh & 3s timer), plus CoreGraphics
+  post-capture crop, rotation, horizontal flip, and red-box highlight callouts.
 - **Native macOS Voice & Phone Pairing (`VoiceEngine.swift`):** `AVAudioEngine`
   voice-processing echo cancellation + RMS barge-in + on-device
   `SFSpeechRecognizer` + `AVSpeechSynthesizer`, plus `CoreImage` X25519 QR
@@ -1201,7 +1208,23 @@ Line Tools ships `libObservationMacros.dylib` and `libSwiftMacros.dylib` under
 ViewState<Value>: DynamicProperty` backed by `@StateObject`, so `swift build`
 succeeds cleanly on Command Line Tools without full `Xcode.app`.
 
-**Verified** (`./macos-app/build-app.sh 2026.12.25.2`, macOS 27.3.1 / Swift
+**Gotcha 2 (`NSJSONSerialization` Objective-C `SIGABRT` on `zai-recovery/3` tool calls, fixed in `2026.12.25.3`).**
+`VaultStore.importChatJSONFile` called `try? JSONSerialization.data(withJSONObject:)`
+on `tc["arguments"]` and `tc["results"]` while indexing existing `Documents/Z.ai Backups`
+on startup. In real `zai-recovery/3` backups written by `desktop-app`,
+`arguments` is a JSON `String` (`"{\"query\":\"...\"}"`) and `results` can be
+JSON `null` (`NSNull`). Rather than returning an `NSError` that `try?` can
+catch, `+[NSJSONSerialization dataWithJSONObject:options:error:]` throws an
+uncatchable Objective-C `NSInvalidArgumentException` (`abort()`) whenever the
+top-level value is not an `NSArray`/`NSDictionary` (or contains a bridged Swift
+`Optional.none as Any`). Replaced all `JSONSerialization.data(withJSONObject:)`
+calls with `SafeJSON.stringifyFragment` and `SafeJSON.encode` (`Models.swift`),
+which handle `String`/`NSNull`/`NSNumber`/bridged-optionals and verify
+`JSONSerialization.isValidJSONObject` first; `--selftest` now exercises
+`importExistingBackupsIfNeeded()` against both `zai-recovery/3` and tree backups
+containing string, `null`, and numeric tool payloads.
+
+**Verified** (`./macos-app/build-app.sh 2026.12.25.3`, macOS 27.3.1 / Swift
 6.4.4, zero warnings): all 10 `--selftest` checks, `ditto` zip roundtrip
 `codesign --verify --deep --strict`, and LaunchServices bundle execution.
 
