@@ -29,6 +29,9 @@ Jump straight to what you need right now:
 | **"The facts I need span 4 chats & 2 PDFs — and can I trust one AI?"** | [Cherry-Pick Workbench, Second Opinion & `[S1]`/`[F1]` Provenance](#7-cherry-pick-any-pieces-ask-any-ai--get-a-second-opinion-with-provenance) |
 | **"Typing out what's on my monitor or paper bill takes forever!"** | [Screenshot Any Display Portion (`⇧⌘2`) & Snap Any Camera (`⌥⌘C`)](#8-point-snap-or-speak-any-display-any-camera--macphone-voice) |
 | **"I'd rather talk out loud — at my desk or away on my phone."** | [Hands-Free Mac Voice + Free Phone QR & Optional Phone Call](#talk-out-loud--natively-on-your-mac-or-from-your-phone) |
+| **"Gemini asked for an API key — or I want all my Gemini chats too!"** | [2-Click Free Key OR Zero-Key Gemini Web + 3-Way Gemini Sync (`⇧⌘G`)](#9-google-gemini-in-2-clicks-or-zero-key-web-sync--zcode-projects--vault-concierge) |
+| **"I also want my ZCode projects, tasks & attached files in my Vault!"** | [1-Click ZCode Import (While Open) & `.zcodetransfer` Export (`⇧⌘Z`)](#9-google-gemini-in-2-clicks-or-zero-key-web-sync--zcode-projects--vault-concierge) |
+| **"Just show me how — or drive the app for me!"** | [Vault Concierge: Guide Mode + User-Enabled *Drive App for Me* (`⇧⌘/`)](#9-google-gemini-in-2-clicks-or-zero-key-web-sync--zcode-projects--vault-concierge) |
 
 ---
 
@@ -50,9 +53,9 @@ Grab the file for your computer from [**Releases**](../../releases):
 
 | Download File | Best For | Built With |
 |---|---|---|
-| **`ZaiChatRecovery-macos26-arm64.zip`** | **Mac (Apple Silicon, macOS 26+)** *(Latest Pure-Swift Vault)* — Apple HIG 3-pane workspace, Safari & default-browser login, multi-display screen capture (`⇧⌘2`), multi-camera studio (`⌥⌘C`), version diffs, Calendar Time Travel, hybrid meaning search, Cherry-Pick Workbench, Second-Opinion peer review with `[S1]`/`[F1]` provenance, On-Device Mac AI, and native Mac/Phone voice | **100% Pure Swift** (~1.6 MB, zero external packages, no paid Apple certificate needed) |
-| **`ZaiChatRecovery-windows-x64.zip`** | **Windows 10 / 11** — Core recovery, multi-browser sign-in, offline reading, missing-file repair, SHA-256 verification & handoff briefs *(unzip and run `ZaiChatRecovery.exe`; click **More info → Run anyway** if SmartScreen prompts)* | `.NET 10` Windows build *(classic recovery UI; macOS 26+ Vault features not yet ported)* |
-| **`ZaiChatRecovery-linux-x64.tar.gz`** | **Ubuntu / Linux** (`x86_64`) — Same core recovery & handoff brief features as Windows | Self-contained `.NET 10` Linux build |
+| **`ZaiChatRecovery-macos26-arm64.zip`** | **Mac (Apple Silicon, macOS 26+)** — Apple HIG 3-pane workspace, Safari & default-browser login, multi-display screen capture (`⇧⌘2`), multi-camera studio (`⌥⌘C`), version diffs, Calendar Time Travel, hybrid meaning search, Cherry-Pick Workbench, Second-Opinion peer review with `[S1]`/`[F1]` provenance, On-Device Mac AI, and native Mac/Phone voice | **100% Pure Swift** (~1.6 MB, zero external packages, no paid Apple certificate needed) |
+| **`ZaiChatRecovery-windows-x64.zip`** | **Windows 10 / 11** — Full SQLite Vault parity: version diffs, Calendar Time Travel, hybrid FTS5 + semantic search, plain-language compression, Cherry-Pick Workbench, Second-Opinion peer review with `[S1]`/`[F1]` provenance, Win32/Snipping screen capture, multi-camera & SkiaSharp crop/red-highlight, and Windows SAPI Voice + Phone QR *(unzip and run `ZaiChatRecovery.exe`; click **More info → Run anyway** if SmartScreen prompts)* | **Native `.NET 10`** (`Microsoft.Data.Sqlite` + `SkiaSharp` + `Avalonia`) |
+| **`ZaiChatRecovery-linux-x64.tar.gz`** | **Ubuntu 26.04+ / Linux** (`x86_64`) — Full SQLite Vault parity with both the self-contained `ZaiChatRecovery` binary and `zai_chat_vault_gtk.py` (`GTK 4 + Libadwaita`, XDG Wayland/X11 Screenshot Portal, PipeWire/V4L2 camera, Poppler PDF, and FTS5 + semantic search) | **Native GNOME (`GTK 4` + `Libadwaita`) & `.NET 10`** |
 | [`recover_zai_chats.py`](recover_zai_chats.py) | Terminal users on any OS — single Python file, zero installs | Pure Python standard library |
 
 > **Why native toolkits per OS?** On macOS 26+, the app is pure Swift using Apple's native frameworks (`SwiftUI`, `SQLite3`, `WebKit`, `Vision`, `PDFKit`, `NLEmbedding`, `AVFoundation`, `ScreenCaptureKit`, and `FoundationModels`) so the download is ~1.3 MB and feels right at home on a Mac, while Windows uses `.NET` and Linux stays self-contained.
@@ -110,10 +113,10 @@ When you have dozens or hundreds of conversations, a flat list isn't enough:
   Every sync saves a non-destructive snapshot without overwriting older ones. Open **Inspector → History** to see a plain-English changelog for each version (*title renamed, 3 turns added, 1 reply edited, 2 files healed*).
   - **Edited messages** show an orange **Edited · View previous** pill so you can compare the before-and-after wording inline.
   - **Regenerated answers & local follow-up branches** show a **`< 1/2 >` switcher** right on the message header — nothing you explored earlier is ever lost.
-- **Calendar Time Travel (`⇧⌘T`):**
-  Click the **Calendar** button above your chat list and pick any past date in two helpful modes:
-  1. **Conversations on This Day** — lists every chat where you sent or received messages on that date and scrolls straight to that day's exchange.
-  2. **Vault State As of Day** — rewinds your entire library to show every conversation's exact title and messages as saved on that day.
+- **Left-Panel Inline Calendar Time Travel (`⇧⌘T`):**
+  Right **below the search bar on the left panel**, an interactive month calendar marks every active day with a dot and lets you jump to any past date in two helpful modes:
+  1. **On Day** — lists every chat or task with activity on that date and scrolls straight to that day's exchange.
+  2. **Vault As-Of** — rewinds your entire library to show every conversation's exact title and messages as saved on that day.
 - **Search by Exact Words, Inside Files, or by Meaning (`⌘F`):**
   Can't remember the exact phrase you used? Type what it was *about* — like `"roofing contractor price"`. On-device hybrid search combines exact keyword matching (`FTS5`) with Apple on-device semantic meaning vectors (`NLEmbedding`) and automatic text/OCR indexing inside your **attached PDFs and photos** — finding `"Cedar shingle $8,450"` inside `roof_quote.pdf` with zero cloud calls.
 
@@ -185,6 +188,34 @@ Need help with a paper bill, handwritten sketch, textbook page, router label, or
 
 ---
 
+## 9. Google Gemini in 2 Clicks (or Zero-Key Web), ZCode Projects & Vault Concierge
+
+### Streamlined Google Gemini Setup & 3-Way Chat Sync (`⇧⌘G`)
+
+Asking Google Gemini never hits a dead-end *"No API key saved"* error — if you haven't connected Gemini yet, the app opens a friendly chooser with **both options** ready:
+
+1. **Option A — 2-Click Free AI Studio Key (Auto-Detected from Clipboard):** Click **Open Google AI Studio**, click *Create API Key → Copy*, and the Vault automatically detects your `AIza…` key from the clipboard, verifies it, and immediately answers your pending question with full photo & PDF support.
+2. **Option B — Signed-In Gemini Web Account (Zero API Key Needed):** Use your normal Google login inside the built-in **Gemini Web Companion** — 1 click inserts your cherry-picked context & question, and 1 click saves Gemini's reply right back into your offline Vault with `[S#]` / `[F#]` provenance.
+3. **Download All Your Gemini Conversations (All 3 Paths):**
+   - **Live Signed-In Web Sync** from `gemini.google.com`
+   - **Google Takeout `.zip` Importer** (`My Activity → Gemini Apps`, read directly in memory — no unzipping needed, including sibling attachments!)
+   - **Google AI Studio Folder Sync** (auto-detects `My Drive/Google AI Studio` `.prompt` & JSON threads, preserving model reasoning and inline media)
+
+### Bidirectional ZCode Project, Task, Subagent & Attachment Import + Export (`⇧⌘Z`)
+
+- **1-Click Live Import from `~/.zcode` (Safe While ZCode Is Open):** Snapshots `v2/tasks-index.sqlite` and `cli/db/db.sqlite` via SQLite's Online Backup API (`sqlite3_backup_init`, with `file:...?immutable=1` fallback after quit) so running ZCode is never locked.
+- **Full Project Hierarchy & Attachments:** Preserves **ZCode Projects** in the left sidebar, task To-Do checklists & Git `+additions/-deletions` in the Inspector, expandable **Subagent Threads**, and attached artifacts across `cli/{artifacts,exec,agents,sessions}/<sid>` and `v2/sessions/` — while strictly blocking `credentials.json`, `provider_config.json`, `certs/`, and `.env` secrets.
+- **Portable `.zcodetransfer` Export & Import:** Pack selected or all ZCode projects, tasks, and verified attachments into one `ZCode Transfer YYYY-MM-DD.zcodetransfer` archive (`zcode-export` v1 with SHA-256 manifest verification) to move between computers.
+
+### In-App Vault Concierge (`⇧⌘/`)
+
+Click **Concierge** in the toolbar whenever you want help or hands-free navigation:
+
+- **Guide Mode (Default):** Ask *"How do I cherry-pick two chats?"* or *"How do I use Gemini without a key?"* in plain words and click **Show Me →** to jump straight there.
+- **Drive App for Me (User-Enabled Switch):** Flip ON **Drive App for Me** to tell Concierge what to do (*"Show chats from yesterday"*, *"Import my ZCode projects"*, *"Cherry-pick the last 2 messages"*). Every navigation/selection action records a **1-Click Undo** snapshot, and any external AI send always pauses for your explicit confirmation.
+
+---
+
 ## Handy Mac Keyboard Shortcuts
 
 | Shortcut | Action |
@@ -199,6 +230,9 @@ Need help with a paper bill, handwritten sketch, textbook page, router label, or
 | `⇧⌘K` | **Compact** selected conversation(s) to save context & speed up replies |
 | `⇧⌘T` | Open **Calendar Time Travel** (*On This Day* / *Vault As of Day*) |
 | `⇧⌘P` | Open **Phone Voice Companion** (QR pairing & dial-in call setup) |
+| `⇧⌘G` | Open **Google Gemini Setup, Web Companion & 3-Way Chat Sync** |
+| `⇧⌘Z` | Open **ZCode Project, Task & Attachment Import / `.zcodetransfer` Export** |
+| `⇧⌘/` | Open **Vault Concierge** (*Ask How to Use* or *Drive App for Me*) |
 | `⌥⌘I` | Show or hide the right-hand **Inspector** (*Files · History · Info*) |
 | `Space` | Quick Look preview on any selected photo, PDF, or attachment |
 
@@ -229,7 +263,8 @@ Need help with a paper bill, handwritten sketch, textbook page, router label, or
 
 - **Repository layout:**
   - [`macos-app/`](macos-app/) — Zero-dependency pure-Swift 6 native macOS 26+ app (`Package.swift` + [`build-app.sh`](macos-app/build-app.sh))
-  - [`desktop-app/`](desktop-app/) — Cross-platform `.NET 10` / Avalonia desktop app (Windows, macOS 11+, Linux)
+  - [`desktop-app/`](desktop-app/) — Windows 10/11 & cross-platform `.NET 10` Vault app (`VaultStore.cs`, `VaultAiAndProvenance.cs`, `CaptureAndVoice.cs`, `VaultDialogs.cs`, `VaultSelfTest.cs`)
+  - [`linux-app/`](linux-app/) — Native Ubuntu 26.04+ GNOME `GTK 4 + Libadwaita` app ([`zai_chat_vault_gtk.py`](linux-app/zai_chat_vault_gtk.py))
   - [`recover_zai_chats.py`](recover_zai_chats.py) — Single-file zero-install Python CLI (`--open N`, `--brief newest --depth brief|standard|full`)
   - [`scripts/local-ci-release.sh`](scripts/local-ci-release.sh) — End-to-end local CI build, self-test, ad-hoc codesign verification, and date-versioned GitHub release publisher
 - **Build & run the automated self-test suites locally:**

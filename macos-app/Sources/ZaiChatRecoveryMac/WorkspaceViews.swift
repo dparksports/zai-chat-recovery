@@ -25,6 +25,9 @@ enum SidebarDestination: Hashable {
     case needsRepair
     case offlineOnly
     case allAttachmentsLibrary
+    case geminiChats
+    case zcodeAll
+    case zcodeProject(String)
     case account(String)
     case folder(String)
 }
@@ -47,6 +50,9 @@ enum ActiveModalSheet: Identifiable {
     case backupVerification
     case tipsHelp
     case newFolder
+    case geminiHub(Int)
+    case zcodeHub(Int)
+    case concierge
 
     var id: String {
         switch self {
@@ -60,6 +66,9 @@ enum ActiveModalSheet: Identifiable {
         case .backupVerification: return "verify"
         case .tipsHelp: return "tips"
         case .newFolder: return "newFolder"
+        case .geminiHub(let tab): return "geminiHub-\(tab)"
+        case .zcodeHub(let tab): return "zcodeHub-\(tab)"
+        case .concierge: return "concierge"
         }
     }
 }
@@ -111,6 +120,8 @@ final class WorkspaceAppState {
 
     // Active Conversation & Versioning State
     var allSessions: [ChatSessionSummary] = []
+    var zcodeProjects: [ZCodeProjectSummary] = []
+    var activeDaySet: Set<DateComponents> = []
     var accounts: [String] = []
     var folders: [String] = []
     var currentMessages: [MessageNode] = []
@@ -120,6 +131,15 @@ final class WorkspaceAppState {
     var showChangeDiffs: Bool = true
     var scrollToNodeId: String? = nil
     var branchFromNode: MessageNode? = nil
+
+    // Gemini Continuation & In-App Concierge State
+    var pendingGeminiContinuation: PendingGeminiContinuation? = nil
+    var conciergeDriveEnabled: Bool = UserDefaults.standard.bool(forKey: "conciergeDriveEnabled") {
+        didSet { UserDefaults.standard.set(conciergeDriveEnabled, forKey: "conciergeDriveEnabled") }
+    }
+    var conciergeTurns: [ConciergeTurn] = []
+    var conciergeUndoStack: [ConciergeUndoSnapshot] = []
+    var lastConciergeBanner: String? = nil
 
     // Inspector & Sheets
     var showInspector: Bool = true
@@ -177,6 +197,8 @@ final class WorkspaceAppState {
 
     func reloadVaultMetadata() {
         allSessions = vault.fetchAllSessions()
+        zcodeProjects = vault.fetchZCodeProjects()
+        activeDaySet = vault.activeDays()
         accounts = vault.fetchAccounts()
         folders = vault.fetchFolders()
         if activeSessionId == nil, let first = displayedSessions.first {
@@ -240,6 +262,12 @@ final class WorkspaceAppState {
             base = base.filter { $0.missingAttachmentCount > 0 || $0.isReplyless }
         case .offlineOnly:
             base = base.filter { $0.onlineState == .offlineOnly }
+        case .geminiChats:
+            base = base.filter { $0.sourceKind == .gemini }
+        case .zcodeAll:
+            base = base.filter { $0.sourceKind == .zcode }
+        case .zcodeProject(let pid):
+            base = base.filter { $0.sourceKind == .zcode && $0.projectId == pid }
         case .account(let email):
             base = base.filter { $0.accountEmail == email }
         case .folder(let folder):
@@ -624,9 +652,200 @@ final class WorkspaceAppState {
             scrollToNodeId = saved.assistantNode.nodeId
             return outcome.replyText
         } catch {
+            if FollowUpService.isMissingGeminiKeyError(error) {
+                let webPrompt = """
+                ### Context from "\(session.title)"
+                \(enrichedMessages.suffix(6).map { "\($0.isUser ? "User" : $0.modelOrProvider): \($0.text)" }.joined(separator: "\n\n"))
+
+                ---
+                ### Question
+                \(prompt)
+                """
+                let ref = ContextSourceRef(
+                    tag: "S1", kind: .conversationSection, label: session.title,
+                    originSpeaker: "\(enrichedMessages.count) turns",
+                    sourceChatId: chatId, sourceChatTitle: session.title,
+                    sourceNodeId: enrichedMessages.last?.nodeId,
+                    excerptPreview: String(prompt.prefix(240)), localFilePath: nil
+                )
+                pendingGeminiContinuation = PendingGeminiContinuation(
+                    title: prompt,
+                    formattedPromptForWeb: webPrompt,
+                    targetChatId: chatId,
+                    sourceRefs: [ref],
+                    onAPIKeyReady: { [weak self] in
+                        _ = await self?.sendFollowUpQuestion(prompt, origin: origin)
+                    }
+                )
+                activeSheet = .geminiHub(0)
+                return nil
+            }
             followUpError = error.localizedDescription
             return nil
         }
+    }
+
+    // MARK: Concierge Typed Action Execution & 1-Click Undo
+
+    func executeConciergeAction(_ action: ConciergeAction, closeConciergeOnModal: Bool = false, dismissSheet: (() -> Void)? = nil) {
+        conciergeUndoStack.append(ConciergeUndoSnapshot(
+            description: action.summaryLabel,
+            sidebarSelection: sidebarSelection,
+            activeSessionId: activeSessionId,
+            searchQuery: searchQuery,
+            timeTravelDate: timeTravelDate,
+            timeTravelMode: timeTravelMode,
+            cherryPickBasket: cherryPickBasket
+        ))
+        if conciergeUndoStack.count > 20 { conciergeUndoStack.removeFirst() }
+
+        switch action {
+        case .clearFiltersAndShowAll:
+            sidebarSelection = .allChats
+            searchQuery = ""
+            searchResults = []
+            timeTravelDate = nil
+            inspectedRevision = nil
+            lastConciergeBanner = "Showing all conversations"
+
+        case .searchVault(let query):
+            sidebarSelection = .allChats
+            searchQuery = query
+            performHybridSearch()
+            lastConciergeBanner = "Searched Vault for \"\(query)\""
+
+        case .travelToDate(let date, let label, let mode):
+            timeTravelMode = mode
+            timeTravelDate = date
+            if let first = displayedSessions.first {
+                selectSession(first.id)
+            }
+            lastConciergeBanner = "Calendar set to \(label) (\(mode == .onThisDay ? "On Day" : "As-Of"))"
+
+        case .clearDateFilter:
+            timeTravelDate = nil
+            inspectedRevision = nil
+            if let active = activeSessionId { reloadActiveConversation(chatId: active) }
+            lastConciergeBanner = "Reset left-panel Calendar to All Days"
+
+        case .selectSourceFilter(let src):
+            switch src {
+            case .gemini: sidebarSelection = .geminiChats
+            case .zcode: sidebarSelection = .zcodeAll
+            default: sidebarSelection = .allChats
+            }
+            lastConciergeBanner = "Filtered to \(src.badgeName) conversations"
+
+        case .selectZCodeProject(let query):
+            if let match = zcodeProjects.first(where: { $0.name.localizedCaseInsensitiveContains(query) || $0.projectId.localizedCaseInsensitiveContains(query) }) {
+                sidebarSelection = .zcodeProject(match.projectId)
+                if let first = displayedSessions.first { selectSession(first.id) }
+                lastConciergeBanner = "Opened ZCode project \"\(match.name)\""
+            } else {
+                sidebarSelection = .zcodeAll
+                lastConciergeBanner = "Showing ZCode tasks"
+            }
+
+        case .selectFavorites:
+            sidebarSelection = .pinned
+            lastConciergeBanner = "Showing Favorites"
+
+        case .selectWithAttachments:
+            sidebarSelection = .withFiles
+            lastConciergeBanner = "Showing chats with attachments"
+
+        case .selectNeedsRepair:
+            sidebarSelection = .needsRepair
+            lastConciergeBanner = "Showing chats needing repair"
+
+        case .openSessionMatching(let query):
+            if let hit = allSessions.first(where: { $0.title.localizedCaseInsensitiveContains(query) }) ?? vault.search(query: query).first.flatMap({ r in vault.fetchSession(id: r.chatId) }) {
+                selectSession(hit.id)
+                lastConciergeBanner = "Opened \"\(hit.title)\""
+            } else {
+                searchQuery = query
+                performHybridSearch()
+                lastConciergeBanner = "Searched for \"\(query)\""
+            }
+
+        case .cherryPickRecentTurns(let count, let openWB):
+            if let activeId = activeSessionId, let sess = vault.fetchSession(id: activeId) {
+                for msg in currentMessages.suffix(max(1, count)) where !isMessageInBasket(msg.nodeId) {
+                    toggleMessageInBasket(msg, chatTitle: sess.title)
+                }
+            }
+            lastConciergeBanner = "Picked \(count) recent turn(s) into Cherry-Pick Basket"
+            if openWB {
+                if closeConciergeOnModal { dismissSheet?() }
+                Task { @MainActor in self.activeSheet = .cherryPickWorkbench }
+            }
+
+        case .openCherryPickWorkbench:
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in self.activeSheet = .cherryPickWorkbench }
+
+        case .openCompactChat:
+            if let activeId = activeSessionId, let sess = vault.fetchSession(id: activeId) {
+                if closeConciergeOnModal { dismissSheet?() }
+                Task { @MainActor in self.activeSheet = .compact([sess]) }
+            }
+
+        case .openSecondOpinionOnLatest:
+            if let activeId = activeSessionId,
+               let sess = vault.fetchSession(id: activeId),
+               let lastAssistant = currentMessages.last(where: { !$0.isUser }) {
+                if closeConciergeOnModal { dismissSheet?() }
+                Task { @MainActor in self.openPeerReview(for: lastAssistant, in: sess) }
+            }
+
+        case .captureScreenPortion:
+            if closeConciergeOnModal { dismissSheet?() }
+            captureScreenPortionForQuery(mode: .portionCrosshair, destination: .activeQueryComposer)
+
+        case .openCameraStudio:
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in self.activeSheet = .cameraStudio(.activeQueryComposer) }
+
+        case .openGeminiSetup:
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in self.activeSheet = .geminiHub(0) }
+
+        case .openGeminiSync:
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in self.activeSheet = .geminiHub(2) }
+
+        case .openZCodeImport:
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in self.activeSheet = .zcodeHub(0) }
+
+        case .openZCodeExport:
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in self.activeSheet = .zcodeHub(1) }
+
+        case .openSafariSignIn:
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in self.activeSheet = .signIn }
+
+        case .openPhoneCompanion:
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in self.activeSheet = .phoneCompanion }
+
+        case .sendFollowUpWithCurrentAI(let question):
+            if closeConciergeOnModal { dismissSheet?() }
+            Task { @MainActor in _ = await self.sendFollowUpQuestion(question, origin: .localFollowUp) }
+        }
+    }
+
+    func undoLastConciergeAction() {
+        guard let snap = conciergeUndoStack.popLast() else { return }
+        sidebarSelection = snap.sidebarSelection
+        searchQuery = snap.searchQuery
+        performHybridSearch()
+        timeTravelMode = snap.timeTravelMode
+        timeTravelDate = snap.timeTravelDate
+        cherryPickBasket = snap.cherryPickBasket
+        selectSession(snap.activeSessionId)
+        lastConciergeBanner = "Undid: \(snap.description)"
     }
 
     // MARK: Cherry-Pick Basket & Peer Review Helpers
@@ -746,10 +965,17 @@ struct RootWorkspaceView: View {
         state.allSessions.filter { $0.onlineState == .offlineOnly }.count
     }
 
+    private var geminiCount: Int {
+        state.allSessions.filter { $0.sourceKind == .gemini }.count
+    }
+    private var zcodeCount: Int {
+        state.allSessions.filter { $0.sourceKind == .zcode }.count
+    }
+
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarColumn
-                .navigationSplitViewColumnWidth(min: 205, ideal: 230, max: 290)
+                .navigationSplitViewColumnWidth(min: 242, ideal: 266, max: 320)
         } content: {
             middleColumn
                 .navigationSplitViewColumnWidth(min: 280, ideal: 330, max: 440)
@@ -791,14 +1017,26 @@ struct RootWorkspaceView: View {
                 CalmDosAndDontsSheet()
             case .newFolder:
                 NewFolderSheet(state: state)
+            case .geminiHub(let tab):
+                GeminiHubSheet(state: state, initialTab: tab)
+            case .zcodeHub(let tab):
+                ZCodeHubSheet(state: state)
+                    .onAppear { _ = tab }
+            case .concierge:
+                ConciergeAssistantSheet(state: state)
             }
         }
     }
 
-    // MARK: Column 1 — Native Source-List Sidebar
+    // MARK: Column 1 — Native Source-List Sidebar (Search Bar → Inline Calendar → Library & ZCode Projects)
 
     private var sidebarColumn: some View {
         VStack(spacing: 0) {
+            // Calendar placed directly below the Search Bar on the Left Panel
+            SidebarInlineCalendarView(state: state)
+
+            Divider()
+
             List(selection: $state.sidebarSelection) {
                 Section("Library") {
                     Label("All Chats", systemImage: "bubble.left.and.bubble.right")
@@ -827,6 +1065,53 @@ struct RootWorkspaceView: View {
 
                     Label("All Files", systemImage: "doc.on.doc")
                         .tag(SidebarDestination.allAttachmentsLibrary)
+                }
+
+                Section("Sources & ZCode Projects") {
+                    Label("Google Gemini", systemImage: "sparkles.rectangle.stack")
+                        .badge(geminiCount)
+                        .tag(SidebarDestination.geminiChats)
+
+                    Label("All ZCode Tasks", systemImage: "hammer")
+                        .badge(zcodeCount)
+                        .tag(SidebarDestination.zcodeAll)
+
+                    ForEach(state.zcodeProjects) { proj in
+                        Label(proj.name, systemImage: "folder.badge.gearshape")
+                            .badge(proj.taskCount)
+                            .tag(SidebarDestination.zcodeProject(proj.projectId))
+                            .help(proj.primaryRootPath.isEmpty ? proj.name : "\(proj.name) — \(proj.primaryRootPath)")
+                            .contextMenu {
+                                if !proj.primaryRootPath.isEmpty && FileManager.default.fileExists(atPath: proj.primaryRootPath) {
+                                    Button("Reveal Project Folder in Finder") {
+                                        NSWorkspace.shared.open(URL(fileURLWithPath: proj.primaryRootPath))
+                                    }
+                                }
+                                Button("Export Project (.zcodetransfer)…") {
+                                    state.activeSheet = .zcodeHub(1)
+                                }
+                            }
+                    }
+
+                    HStack(spacing: 6) {
+                        Button {
+                            state.activeSheet = .geminiHub(2)
+                        } label: {
+                            Label("Gemini Sync", systemImage: "arrow.down.circle")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+
+                        Text("·").foregroundStyle(.tertiary)
+
+                        Button {
+                            state.activeSheet = .zcodeHub(0)
+                        } label: {
+                            Label("ZCode Import/Export", systemImage: "hammer.circle")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                    }
                 }
 
                 if state.accounts.count > 1 {
@@ -1116,6 +1401,29 @@ private struct FirstLaunchWelcomeView: View {
                 .buttonStyle(.bordered)
             }
 
+            HStack(spacing: 10) {
+                Button {
+                    state.activeSheet = .geminiHub(2)
+                } label: {
+                    Label("Sync Google Gemini Chats", systemImage: "sparkles.rectangle.stack")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    state.activeSheet = .zcodeHub(0)
+                } label: {
+                    Label("Import ZCode Projects & Files", systemImage: "hammer.circle")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    state.activeSheet = .concierge
+                } label: {
+                    Label("Ask Vault Concierge", systemImage: "steeringwheel")
+                }
+                .buttonStyle(.bordered)
+            }
+
             Button {
                 showPrivacyPopover.toggle()
             } label: {
@@ -1183,6 +1491,14 @@ private struct SessionRowView: View {
             }
 
             HStack(spacing: 8) {
+                if session.sourceKind != .zai {
+                    Text(session.sourceKind.badgeName)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(ProviderIdentityStyle.tint(for: session.sourceKind.badgeName).opacity(0.15), in: Capsule())
+                        .foregroundStyle(ProviderIdentityStyle.tint(for: session.sourceKind.badgeName))
+                }
                 Text("\(session.messageCount) msgs")
                 if session.revisionCount > 1 {
                     Label("v\(session.revisionCount)", systemImage: "clock.arrow.circlepath")
@@ -1205,6 +1521,171 @@ private struct SessionRowView: View {
             .foregroundStyle(.secondary)
         }
         .padding(.vertical, 3)
+    }
+}
+
+// MARK: - Left-Panel Inline Calendar (Shown Directly Below Search Bar in Sidebar)
+
+private struct SidebarInlineCalendarView: View {
+    @Bindable var state: WorkspaceAppState
+    @ViewState private var displayedMonth: Date = Date()
+    @ViewState private var isExpanded: Bool = true
+
+    private let cal = Calendar.current
+    private let weekdays = ["S", "M", "T", "W", "T", "F", "S"]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: state.timeTravelDate == nil ? "calendar" : "clock.arrow.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(state.timeTravelDate == nil ? Color.secondary : Color.accentColor)
+                        Text(displayedMonth.formatted(.dateTime.month(.abbreviated).year()))
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 2)
+
+                if state.timeTravelDate != nil {
+                    Button("All Days") {
+                        state.timeTravelDate = nil
+                        state.inspectedRevision = nil
+                        if let active = state.activeSessionId {
+                            state.reloadActiveConversation(chatId: active)
+                        }
+                    }
+                    .font(.system(size: 10, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                HStack(spacing: 2) {
+                    Button {
+                        if let prev = cal.date(byAdding: .month, value: -1, to: displayedMonth) {
+                            displayedMonth = prev
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.caption2)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        if let next = cal.date(byAdding: .month, value: 1, to: displayedMonth) {
+                            displayedMonth = next
+                        }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if isExpanded {
+                // Compact Time-Travel Mode Switch ("On Day" vs "As-Of")
+                Picker("Mode", selection: $state.timeTravelMode) {
+                    Text("On Day").tag(TimeTravelMode.onThisDay)
+                    Text("Vault As-Of").tag(TimeTravelMode.libraryAsOfDay)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+
+                // Weekday Header
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 22), spacing: 2), count: 7), spacing: 3) {
+                    ForEach(Array(weekdays.enumerated()), id: \.offset) { _, sym in
+                        Text(sym)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    ForEach(Array(monthCells().enumerated()), id: \.offset) { _, dayDate in
+                        if let dayDate {
+                            let dayNum = cal.component(.day, from: dayDate)
+                            let comps = cal.dateComponents([.year, .month, .day], from: dayDate)
+                            let hasActivity = state.activeDaySet.contains(comps)
+                            let isSelected = state.timeTravelDate.map { cal.isDate($0, inSameDayAs: dayDate) } ?? false
+                            let isToday = cal.isDateInToday(dayDate)
+
+                            Button {
+                                if isSelected {
+                                    state.timeTravelDate = nil
+                                    state.inspectedRevision = nil
+                                    if let active = state.activeSessionId {
+                                        state.reloadActiveConversation(chatId: active)
+                                    }
+                                } else {
+                                    state.timeTravelDate = dayDate
+                                    if let first = state.displayedSessions.first {
+                                        let hit = state.vault.timeTravelSessions(on: dayDate, mode: state.timeTravelMode)
+                                            .first(where: { $0.session.id == first.id })
+                                        state.selectSession(first.id, jumpToNode: hit?.jumpToNodeId, revision: hit?.revisionAtDay)
+                                    }
+                                }
+                            } label: {
+                                VStack(spacing: 1) {
+                                    Text("\(dayNum)")
+                                        .font(.system(size: 10.5, weight: (isSelected || hasActivity) ? .semibold : .regular))
+                                        .foregroundStyle(isSelected ? Color.white : (hasActivity ? Color.primary : Color.secondary))
+                                    Circle()
+                                        .fill(isSelected ? Color.white : (hasActivity ? Color.accentColor : Color.clear))
+                                        .frame(width: 3.5, height: 3.5)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 23)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .fill(isSelected ? Color.accentColor : Color.clear)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5)
+                                        .stroke(isToday && !isSelected ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Color.clear.frame(height: 23)
+                        }
+                    }
+                }
+            } else if let sel = state.timeTravelDate {
+                Text("Filtered to \(sel.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.caption2)
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .onChange(of: state.timeTravelDate) { _, newDate in
+            if let newDate {
+                displayedMonth = newDate
+            }
+        }
+    }
+
+    private func monthCells() -> [Date?] {
+        let comps = cal.dateComponents([.year, .month], from: displayedMonth)
+        guard let firstOfMonth = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: firstOfMonth) else { return [] }
+        let firstWeekday = cal.component(.weekday, from: firstOfMonth) // 1 = Sun ... 7 = Sat
+        let leadingBlanks = max(0, firstWeekday - 1)
+        var cells: [Date?] = Array(repeating: nil, count: leadingBlanks)
+        for day in range {
+            cells.append(cal.date(byAdding: .day, value: day - 1, to: firstOfMonth))
+        }
+        return cells
     }
 }
 
@@ -1306,6 +1787,35 @@ private struct ConversationCanvasView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Live Concierge Action Toast (when Concierge operated the app on user's behalf)
+            if let banner = state.lastConciergeBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "steeringwheel.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("Concierge: \(banner)")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    if !state.conciergeUndoStack.isEmpty {
+                        Button("Undo") {
+                            state.undoLastConciergeAction()
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                    }
+                    Button {
+                        state.lastConciergeBanner = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Color.green.opacity(0.10))
+                Divider()
+            }
+
             // Multi-Provider Speaker Legend Bar (shown whenever 2+ AI providers contributed to this thread!)
             if providerContributors.count > 1 {
                 HStack(spacing: 8) {
@@ -1475,13 +1985,47 @@ private struct ConversationCanvasView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    if let url = URL(string: "https://chat.z.ai/c/\(session.id)") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    state.activeSheet = .concierge
                 } label: {
-                    Label("Open Online", systemImage: "arrow.up.right.square")
+                    Label(
+                        state.conciergeDriveEnabled ? "Concierge (Driving)" : "Concierge",
+                        systemImage: state.conciergeDriveEnabled ? "steeringwheel.circle.fill" : "sparkles"
+                    )
                 }
-                .help("Open this chat on chat.z.ai in \(BrowserAuth.systemDefaultBrowserName())")
+                .tint(state.conciergeDriveEnabled ? .green : nil)
+                .help("Ask how to use any feature, or enable 'Drive App for Me' so Concierge operates the app for you (⇧⌘/)")
+
+                Button {
+                    state.activeSheet = .geminiHub(0)
+                } label: {
+                    Label("Gemini", systemImage: "sparkles.rectangle.stack")
+                }
+                .help("2-Click Google Gemini Setup, Signed-In Web Companion & Gemini Chat Sync (⇧⌘G)")
+
+                Button {
+                    state.activeSheet = .zcodeHub(0)
+                } label: {
+                    Label("ZCode", systemImage: "hammer")
+                }
+                .help("Import or Export ZCode Projects, Tasks, Subagents & Attached Files (⇧⌘Z)")
+
+                if session.sourceKind == .zai {
+                    Button {
+                        if let url = URL(string: "https://chat.z.ai/c/\(session.id)") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        Label("Open Online", systemImage: "arrow.up.right.square")
+                    }
+                    .help("Open this chat on chat.z.ai in \(BrowserAuth.systemDefaultBrowserName())")
+                } else if let ws = session.workspacePath, !ws.isEmpty, FileManager.default.fileExists(atPath: ws) {
+                    Button {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: ws))
+                    } label: {
+                        Label("Project Folder", systemImage: "folder")
+                    }
+                    .help("Reveal ZCode project folder (\(ws)) in Finder")
+                }
 
                 Button {
                     state.activeSheet = .cherryPickWorkbench
@@ -1755,6 +2299,8 @@ private struct MessageBubbleView: View {
         case .peerReview: return "checkmark.seal.fill"
         case .cherryPickSynthesis: return "tray.full.fill"
         case .localFollowUp: return message.isUser ? "person.fill" : "sparkles"
+        case .geminiSync: return message.isUser ? "person" : "sparkles.rectangle.stack"
+        case .zcodeImport: return message.isUser ? "person.fill" : "hammer.fill"
         case .zaiSync: return message.isUser ? "person" : "cpu"
         }
     }
@@ -2384,6 +2930,7 @@ private struct ComposerAttachmentChip: View {
 enum ProviderIdentityStyle {
     static func shortProviderName(_ raw: String) -> String {
         let lower = raw.lowercased()
+        if lower.contains("zcode") { return "ZCode" }
         if lower.contains("claude") || lower.contains("anthropic") { return "Claude" }
         if lower.contains("openai") || lower.contains("gpt") { return "ChatGPT" }
         if lower.contains("gemini") { return "Gemini" }
@@ -2395,6 +2942,7 @@ enum ProviderIdentityStyle {
 
     static func tint(for raw: String) -> Color {
         let lower = raw.lowercased()
+        if lower.contains("zcode") { return .cyan }
         if lower.contains("claude") || lower.contains("anthropic") { return .orange }
         if lower.contains("openai") || lower.contains("gpt") { return .teal }
         if lower.contains("gemini") { return .blue }

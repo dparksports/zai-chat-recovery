@@ -710,8 +710,12 @@ enum LocalSecretVault {
               let combined = try? Data(contentsOf: secretsFile),
               let box = try? AES.GCM.SealedBox(combined: combined),
               let plain = try? AES.GCM.open(box, using: key),
-              let map = try? JSONDecoder().decode([String: String].self, from: plain) else {
+              var map = try? JSONDecoder().decode([String: String].self, from: plain) else {
             return [:]
+        }
+        // Migrate legacy "Google Gemini" rawValue key seamlessly
+        if let legacy = map["Google Gemini"], map[FollowUpProviderKind.gemini.rawValue] == nil {
+            map[FollowUpProviderKind.gemini.rawValue] = legacy
         }
         return map
     }
@@ -760,7 +764,7 @@ enum FollowUpService {
                 return lower.contains("claude") || lower.contains("anthropic")
             case .openAI:
                 return lower.contains("openai") || lower.contains("gpt")
-            case .gemini:
+            case .gemini, .geminiWeb:
                 return lower.contains("gemini")
             case .appleLocal:
                 return lower.contains("mac ai") || lower.contains("on-device")
@@ -775,7 +779,7 @@ enum FollowUpService {
             return preferred
         }
         // Pick the best configured alternative
-        let configuredOrder: [FollowUpProviderKind] = [.anthropic, .openAI, .gemini, .zaiAPI, .appleLocal, .ollamaLocal, .zaiWeb]
+        let configuredOrder: [FollowUpProviderKind] = [.anthropic, .openAI, .gemini, .zaiAPI, .appleLocal, .ollamaLocal, .geminiWeb, .zaiWeb]
         for candidate in configuredOrder where !wroteOriginal(candidate) {
             if candidate == .appleLocal && isAppleOnDeviceAIAvailable { return candidate }
             if candidate.requiresAPIKey && !LocalSecretVault.apiKey(for: candidate).isEmpty { return candidate }
@@ -1142,9 +1146,36 @@ enum FollowUpService {
             }
             return ReplyOutcome(replyText: reply, providerBadge: "Claude (\(settings.anthropicModel))", openedInBrowserOnly: false)
 
+        case .geminiWeb:
+            var pastePackage = "\(systemContext)\n\n"
+            if !textFileDigest.isEmpty {
+                pastePackage += "\(textFileDigest)\n\n"
+            }
+            pastePackage += "---\n\n### Question\n\n\(userPrompt)"
+            let finalPastePackage = pastePackage
+            let urlsToReveal = attachments.map(\.fileURL)
+            await MainActor.run {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(finalPastePackage, forType: .string)
+                if !urlsToReveal.isEmpty {
+                    NSWorkspace.shared.activateFileViewerSelecting(urlsToReveal)
+                }
+                if let url = URL(string: "https://gemini.google.com/app") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            let fileHint = urlsToReveal.isEmpty
+                ? ""
+                : " Also highlighted \(urlsToReveal.count) file(s) in Finder so you can drop them straight into Gemini."
+            return ReplyOutcome(
+                replyText: "Copied your context + question to the clipboard and opened gemini.google.com (no API key needed!). Press ⌘V in Gemini, or open the built-in Gemini Web Companion (⇧⌘G) to inject prompts & save Gemini's reply straight back to your Vault!\(fileHint)",
+                providerBadge: "Gemini Web",
+                openedInBrowserOnly: true
+            )
+
         case .gemini:
             let key = LocalSecretVault.apiKey(for: .gemini)
-            guard !key.isEmpty else { throw missingKeyError("Google Gemini") }
+            guard !key.isEmpty else { throw missingGeminiKeyError() }
             let escapedModel = settings.geminiModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? settings.geminiModel
             let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(escapedModel):generateContent?key=\(key)")!
 
@@ -1238,6 +1269,21 @@ enum FollowUpService {
             }
         }
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static let missingGeminiKeyErrorCode = 4011
+
+    static func isMissingGeminiKeyError(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == "FollowUpService" && ns.code == missingGeminiKeyErrorCode
+    }
+
+    private static func missingGeminiKeyError() -> NSError {
+        NSError(
+            domain: "FollowUpService",
+            code: missingGeminiKeyErrorCode,
+            userInfo: [NSLocalizedDescriptionKey: "Connect Google Gemini in 2 clicks (Free AI Studio key auto-detected from clipboard) or use Signed-In Gemini Web with no API key."]
+        )
     }
 
     private static func missingKeyError(_ name: String) -> NSError {

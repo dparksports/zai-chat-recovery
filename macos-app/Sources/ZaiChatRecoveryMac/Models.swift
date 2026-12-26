@@ -49,6 +49,59 @@ enum SessionOnlineState: String, Codable, Sendable {
     case localExtended = "local_extended"   // Has local AI / voice follow-up turns
 }
 
+enum SessionSourceKind: String, Codable, CaseIterable, Sendable {
+    case zai = "zai"
+    case gemini = "gemini"
+    case zcode = "zcode"
+    case local = "local"
+
+    var badgeName: String {
+        switch self {
+        case .zai: return "Z.ai"
+        case .gemini: return "Gemini"
+        case .zcode: return "ZCode"
+        case .local: return "Local"
+        }
+    }
+}
+
+struct ZCodeTodoItem: Codable, Hashable, Identifiable, Sendable {
+    var id: String { "\(position)-\(content)" }
+    let content: String
+    let status: String
+    let priority: String
+    let position: Int
+}
+
+struct SessionExtraMetadata: Codable, Hashable, Sendable {
+    var todos: [ZCodeTodoItem] = []
+    var summaryAdditions: Int? = nil
+    var summaryDeletions: Int? = nil
+    var summaryFiles: Int? = nil
+    var summaryDiffs: String? = nil
+    var worktreeRoot: String? = nil
+    var subagentCount: Int = 0
+    var taskGroupId: String? = nil
+    var taskGroupTitle: String? = nil
+    var zcodeMode: String? = nil
+    var zcodeModel: String? = nil
+    var geminiOriginMethod: String? = nil
+}
+
+struct ZCodeProjectSummary: Identifiable, Codable, Hashable, Sendable {
+    var id: String { projectId }
+    let projectId: String
+    var name: String
+    var position: Int
+    var isPinned: Bool
+    var primaryRootPath: String
+    var rootPaths: [String]
+    var gitRemote: String?
+    var taskCount: Int = 0
+    var createdAtMs: Int64
+    var updatedAtMs: Int64
+}
+
 struct ChatSessionSummary: Identifiable, Hashable, Sendable {
     let id: String
     var accountEmail: String
@@ -70,6 +123,10 @@ struct ChatSessionSummary: Identifiable, Hashable, Sendable {
     var userNotes: String
     var onlineState: SessionOnlineState
     var latestSnapshotFolder: String?
+    var sourceKind: SessionSourceKind = .zai
+    var projectId: String? = nil
+    var workspacePath: String? = nil
+    var metadata: SessionExtraMetadata = SessionExtraMetadata()
 
     var isReplyless: Bool { messageCount > 0 && replyCount == 0 }
     var updatedDate: Date {
@@ -79,6 +136,8 @@ struct ChatSessionSummary: Identifiable, Hashable, Sendable {
 
 enum MessageOriginKind: String, Codable, Sendable {
     case zaiSync = "zai_sync"
+    case geminiSync = "gemini_sync"
+    case zcodeImport = "zcode_import"
     case localFollowUp = "local_followup"
     case voiceTurn = "voice_turn"
     case phoneCall = "phone_call"
@@ -131,6 +190,8 @@ enum RevisionChangeKind: String, Codable, Sendable {
     case voiceConversationAdded = "voice_followup"
     case peerReviewAdded = "peer_review"
     case removedUpstream = "removed_upstream"
+    case geminiSynced = "gemini_synced"
+    case zcodeImported = "zcode_imported"
 }
 
 struct RevisionChangeEvent: Identifiable, Codable, Hashable, Sendable {
@@ -360,20 +421,31 @@ struct CompactResult: Equatable, Sendable {
 enum FollowUpProviderKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case appleLocal = "On This Mac (Private)"
     case zaiWeb = "Continue on chat.z.ai"
+    case geminiWeb = "Google Gemini Web (Signed-In — No Key)"
+    case gemini = "Google Gemini (API Key)"
     case ollamaLocal = "Local Ollama / LM Studio"
     case zaiAPI = "Z.ai API (GLM)"
     case anthropic = "Claude (Anthropic)"
     case openAI = "ChatGPT (OpenAI)"
-    case gemini = "Google Gemini"
     case openAICompatible = "Custom Compatible API"
 
     var id: String { rawValue }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        if raw == "Google Gemini" {
+            self = .gemini
+        } else {
+            self = FollowUpProviderKind(rawValue: raw) ?? .appleLocal
+        }
+    }
 
     var requiresAPIKey: Bool {
         switch self {
         case .zaiAPI, .anthropic, .openAI, .gemini:
             return true
-        case .appleLocal, .zaiWeb, .ollamaLocal, .openAICompatible:
+        case .appleLocal, .zaiWeb, .geminiWeb, .ollamaLocal, .openAICompatible:
             return false
         }
     }
@@ -382,6 +454,7 @@ enum FollowUpProviderKind: String, CaseIterable, Identifiable, Codable, Sendable
         switch self {
         case .appleLocal: return "On-Device Mac AI"
         case .zaiWeb: return "chat.z.ai Web"
+        case .geminiWeb: return "Gemini Web"
         case .ollamaLocal: return "Local Model"
         case .zaiAPI: return "Z.ai GLM"
         case .anthropic: return "Claude"

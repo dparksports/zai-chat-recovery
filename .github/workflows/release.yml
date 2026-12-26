@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Z.ai Chat Recovery contributors
-# Builds the desktop app for Windows, macOS (arm64 + x64) and Linux on their
-# native runners and attaches the zips to the GitHub release for the tag.
+# Builds and tests Windows (.NET 10 win-x64) and Linux (.NET 10 + GTK4/Libadwaita
+# linux-x64) on their native runners and attaches them to the GitHub release
+# alongside the pure-Swift macOS 26+ app (ZaiChatRecovery-macos26-arm64.zip).
 name: build-release
 
 on:
@@ -35,6 +36,10 @@ jobs:
           $code = $LASTEXITCODE
           "selftest exit $code"
           if ($code -gt 2) { exit 1 }
+          & publish\ZaiChatRecovery.exe --save-selftest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & publish\ZaiChatRecovery.exe --brief-selftest
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - shell: pwsh
         run: Compress-Archive -Path publish\* -DestinationPath ZaiChatRecovery-windows-x64.zip -Force
       - uses: actions/upload-artifact@v4
@@ -54,9 +59,14 @@ jobs:
         run: |
           publish/ZaiChatRecovery --selftest || code=$?
           code=${code:-0}; echo "selftest exit $code"; [ "$code" -le 2 ]
-      - name: package tarball with .desktop file
+          publish/ZaiChatRecovery --save-selftest
+          publish/ZaiChatRecovery --brief-selftest
+          python3 linux-app/zai_chat_vault_gtk.py --selftest
+      - name: package tarball with .desktop file and native GTK4/Libadwaita app
         run: |
           cp zai-chat-recovery.desktop publish/ 2>/dev/null || true
+          cp linux-app/zai_chat_vault_gtk.py publish/ 2>/dev/null || true
+          chmod +x publish/zai_chat_vault_gtk.py 2>/dev/null || true
           cp assets/app-icon-256.png publish/ZaiChatRecovery.png 2>/dev/null || true
           tar czf ZaiChatRecovery-linux-x64.tar.gz -C publish .
       - uses: actions/upload-artifact@v4

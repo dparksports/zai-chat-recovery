@@ -1228,4 +1228,78 @@ containing string, `null`, and numeric tool payloads.
 6.4.4, zero warnings): all 10 `--selftest` checks, `ditto` zip roundtrip
 `codesign --verify --deep --strict`, and LaunchServices bundle execution.
 
+## 23. Windows `.NET 10` & Ubuntu `GTK 4 / Libadwaita` Feature Parity (`2026-12-25`)
+
+**Scope.** Brought both `desktop-app/` (`.NET 10` for Windows 10/11 & Linux) and
+`linux-app/zai_chat_vault_gtk.py` (native Ubuntu 26.04+ GNOME `GTK 4` +
+`Libadwaita`) to full schema and feature parity with `macos-app/`:
+
+- **Shared `library.sqlite` & `Documents/Z.ai Backups` schema (`VaultStore.cs`,
+  `zai_chat_vault_gtk.py`):** Identical `sessions`, `message_nodes` (with
+  `provenance_json` and full DAG `parent_id`/`children_json`), `chat_revisions`
+  per-sync diffs, `attachments` cross-snapshot self-healing, `messages_fts`
+  (`FTS5` BM25), and 256-dim L2-normalized `message_embeddings` with RRF hybrid
+  search, plus two-mode Calendar Time Travel (*On This Day* & *Vault State As
+  of Day*) and built-in zero-dependency PDF `FlateDecode` (`ZLibStream`/`zlib`)
+  text extraction.
+- **Compression, Cherry-Pick, Multimodal AI, Peer Review & Provenance
+  (`VaultAiAndProvenance.cs`, `VaultDialogs.cs`):** 3-level plain-language
+  conversation compression with near-duplicate code draft collapsing, `SkiaSharp`
+  photo normalization (`<= 1568px` JPEG base64) + PDF base64, Cherry-Pick
+  Workbench (`[S#]` / `[F#]`), multi-provider dispatch (`Local Ollama`, `Z.ai
+  GLM`, `Claude`, `ChatGPT`, `Gemini`, `Custom`, `chat.z.ai Web`), independent
+  Second-Opinion peer review (`[R1]`), and `ProvenanceAttributionControl` with
+  clickable source chips and claim attributions (`AES-256-GCM` secret store).
+- **Screen Portion, Multi-Camera, Crop/Red-Highlight & Voice
+  (`CaptureAndVoice.cs`, `zai_chat_vault_gtk.py`):** Windows Win32 GDI +
+  `ms-screenclip:` Snipping & Linux Wayland/X11 (`gnome-screenshot`, `spectacle`,
+  `grim`/`slurp`), Windows PnP/DirectShow/Camera Roll & Linux `V4L2`/PipeWire
+  `gst-launch-1.0`/`ffmpeg` camera capture, `SkiaSharp` interactive crop / 90°
+  rotate / mirror flip / red callout box editor (`ImageCropMarkupDialog`), and
+  Windows `System.Speech` / Linux `spd-say` voice + `SkiaSharp` QR phone pairing.
+- **Verified (`VaultSelfTest.cs` & `linux-app/zai_chat_vault_gtk.py --selftest`):**
+  Both test suites run automatically during `./scripts/local-ci-release.sh` and
+  `.github/workflows/release.yml` alongside `--selftest`, `--save-selftest`,
+  `--brief-selftest`, and `--ui-smoke`.
+
+## 24. Left-Panel Calendar, 2-Option Gemini + 3-Way Sync, Bidirectional ZCode & Vault Concierge (`2026-12-25`)
+
+Implemented across `macos-app/` (Pure Swift 6), `desktop-app/` (`.NET 10`), and
+`linux-app/zai_chat_vault_gtk.py` (`GTK 4 + Libadwaita`):
+
+- **Left-Panel Inline Calendar Below Search Bar:** Moved Calendar Time Travel
+  directly underneath the sidebar search field (`SidebarInlineCalendarView` on
+  macOS, `SidebarInlineCalendarControl` on `.NET 10`, `Gtk.Calendar` on Ubuntu),
+  marking active days with dots and offering inline `On Day` / `Vault As-Of`
+  switching plus 1-click `All Days` reset.
+- **Streamlined Google Gemini Setup & 3-Way Chat Sync (`GeminiIntegration.swift`,
+  `ZCodeGeminiAndConcierge.cs`):** Replaced the dead-end missing-key error with
+  `PendingGeminiContinuation` (`code 4011` / `MissingGeminiKeyException`) that
+  opens `GeminiHubSheet`/`GeminiHubDialog` offering **(A)** 2-click free Google
+  AI Studio key setup with live clipboard `AIza[0-9A-Za-z\-_]{33,45}` detection
+  and auto-continuation, and **(B)** zero-key Signed-In Gemini Web companion
+  (`WKWebView` on macOS, browser/clipboard companion on Windows/Linux) with
+  1-click prompt injection and reply capture with `[S#]`/`[F#]` provenance.
+  Added all 3 Gemini chat sync paths: live Web thread sync, in-memory Google
+  Takeout `.zip`/HTML/JSON importer (with sibling media extraction), and
+  `My Drive/Google AI Studio` `chunkedPrompt` sync (preserving `isThought`
+  reasoning and inline media).
+- **Bidirectional ZCode Import & `.zcodetransfer` Export (`ZCodeIntegration.swift`,
+  `ZCodeGeminiAndConcierge.cs`):** Reads live `~/.zcode` (`v2/tasks-index.sqlite`
+  + `cli/db/db.sqlite`) safely while ZCode is open via SQLite Online Backup API
+  (`sqlite3_backup_init` / `BackupDatabase` / `sqlite3.Connection.backup`) with
+  `file:...?immutable=1` fallback when ZCode quit without `-shm`. Imports and
+  exports `zcode-export` v1 `.zcodetransfer` archives (verifying SHA-256s in
+  `manifest.json`), mapping `projects` + `project_roots` to sidebar ZCode
+  Projects, recursive `session` + `sess_subagent_…` trees, `todo` checklists,
+  and session artifacts (`cli/{artifacts,exec,agents,sessions}/<sid>`,
+  `v2/sessions/`) while strictly blocking secrets (`credentials.json`,
+  `provider_config.json`, `certs/`, `bot-*.json`, `.env*`, SSH keys).
+- **In-App Vault Concierge (`ConciergeEngine.swift`, `ZCodeGeminiAndConcierge.cs`):**
+  Added Guide Mode (*"Show Me →"* spotlight actions) and an explicit user-toggled
+  **Drive App for Me** switch backed by a typed `ConciergeAction` bus, 3-tier
+  safety gate (Green read/navigate, Amber reversible, Red confirmation gate for
+  external AI sends), 1-click `ConciergeUndoSnapshot` stack, and spoken replies.
+
+
 

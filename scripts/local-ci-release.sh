@@ -76,33 +76,21 @@ DIST_DIR="$REPO_ROOT/dist"
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
 
-echo "==> [1/4] Verifying Python CLI (recover_zai_chats.py)..."
-python3 -m py_compile "$REPO_ROOT/recover_zai_chats.py"
+echo "==> [1/4] Verifying Python CLI & Linux GTK4/Libadwaita Vault..."
+python3 -m py_compile "$REPO_ROOT/recover_zai_chats.py" "$REPO_ROOT/linux-app/zai_chat_vault_gtk.py"
 python3 "$REPO_ROOT/recover_zai_chats.py" --help >/dev/null
-echo "    Python CLI check: OK"
+python3 "$REPO_ROOT/linux-app/zai_chat_vault_gtk.py" --selftest
+echo "    Python CLI & Linux GTK4 Vault check: OK"
 
 echo "==> [2/4] Building & self-testing pure-Swift macOS 26+ Vault..."
 "$REPO_ROOT/macos-app/build-app.sh" "$APP_VER"
 cp "$REPO_ROOT/macos-app/dist/ZaiChatRecovery-macos26-arm64.zip" "$DIST_DIR/"
 
-verify_dotnet_engine_locally() {
-    local pub_dir="$STAGE_DIR/dotnet-test-host"
-    echo "==> [3/4] Running .NET 10 engine & UI smoke tests on host..."
-    dotnet publish "$REPO_ROOT/desktop-app" -c Release --self-contained -p:Version="$APP_VER" -o "$pub_dir" >/dev/null
-    local code=0
-    "$pub_dir/ZaiChatRecovery" --selftest || code=$?
-    if [ "$code" -gt 2 ]; then
-        echo "    .NET --selftest failed with exit $code" >&2
-        exit 1
-    fi
-    "$pub_dir/ZaiChatRecovery" --save-selftest
-    "$pub_dir/ZaiChatRecovery" --brief-selftest
-    "$pub_dir/ZaiChatRecovery" --ui-smoke
-}
+# Note: Do NOT build or run `desktop-app` for macOS (`osx-arm64` / `osx-x64`) —
+# macOS is served exclusively by the pure-Swift app (`macos-app/`), while
+# Windows (`win-x64`) and Linux (`linux-x64`) run their native self-tests in CI.
 
-verify_dotnet_engine_locally
-
-echo "==> [3/4] Publishing .NET 10 (win-x64)..."
+echo "==> [3/4] Cross-publishing .NET 10 for Windows (win-x64)..."
 WIN_PUB="$STAGE_DIR/publish-win-x64"
 dotnet publish "$REPO_ROOT/desktop-app" -c Release -r win-x64 --self-contained -p:Version="$APP_VER" -o "$WIN_PUB" >/dev/null
 (
@@ -110,10 +98,12 @@ dotnet publish "$REPO_ROOT/desktop-app" -c Release -r win-x64 --self-contained -
     zip -qry "$DIST_DIR/ZaiChatRecovery-windows-x64.zip" .
 )
 
-echo "==> [3/4] Publishing .NET 10 (linux-x64)..."
+echo "==> [3/4] Publishing .NET 10 + Native GTK4/Libadwaita (linux-x64)..."
 LINUX_PUB="$STAGE_DIR/publish-linux-x64"
 dotnet publish "$REPO_ROOT/desktop-app" -c Release -r linux-x64 --self-contained -p:Version="$APP_VER" -o "$LINUX_PUB" >/dev/null
 cp "$REPO_ROOT/zai-chat-recovery.desktop" "$LINUX_PUB/" 2>/dev/null || true
+cp "$REPO_ROOT/linux-app/zai_chat_vault_gtk.py" "$LINUX_PUB/" 2>/dev/null || true
+chmod +x "$LINUX_PUB/zai_chat_vault_gtk.py" 2>/dev/null || true
 cp "$REPO_ROOT/assets/app-icon-256.png" "$LINUX_PUB/ZaiChatRecovery.png" 2>/dev/null || true
 tar czf "$DIST_DIR/ZaiChatRecovery-linux-x64.tar.gz" -C "$LINUX_PUB" .
 

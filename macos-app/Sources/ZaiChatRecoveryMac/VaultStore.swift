@@ -155,6 +155,14 @@ final class VaultStore: @unchecked Sendable {
         if let db { sqlite3_close(db) }
     }
 
+    private static let sessionSelectColumns = """
+        id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
+        active_leaf_id, message_count, reply_count, branch_count, revision_count,
+        saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
+        tags_json, user_notes, online_state, latest_snapshot_folder,
+        source_kind, project_id, workspace_path, metadata_json
+        """
+
     // MARK: - Schema & Migrations
 
     private func migrate() throws {
@@ -288,9 +296,26 @@ final class VaultStore: @unchecked Sendable {
                 vector BLOB NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_emb_chat ON message_embeddings(chat_id);
+
+            CREATE TABLE IF NOT EXISTS zcode_projects (
+                project_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                primary_root_path TEXT NOT NULL DEFAULT '',
+                roots_json TEXT NOT NULL DEFAULT '[]',
+                git_remote TEXT,
+                groups_json TEXT NOT NULL DEFAULT '{}',
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            );
             """)
-            // Safe non-destructive migration for existing databases created before provenance_json
+            // Safe non-destructive migrations for existing databases
             try? exec("ALTER TABLE message_nodes ADD COLUMN provenance_json TEXT;")
+            try? exec("ALTER TABLE sessions ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'zai';")
+            try? exec("ALTER TABLE sessions ADD COLUMN project_id TEXT;")
+            try? exec("ALTER TABLE sessions ADD COLUMN workspace_path TEXT;")
+            try? exec("ALTER TABLE sessions ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';")
         }
     }
 
@@ -369,7 +394,12 @@ final class VaultStore: @unchecked Sendable {
         snapshotFolder: String?,
         onlineState: SessionOnlineState = .synced,
         customChangeKind: RevisionChangeKind? = nil,
-        customSummary: String? = nil
+        customSummary: String? = nil,
+        sourceKind: SessionSourceKind? = nil,
+        projectId: String? = nil,
+        workspacePath: String? = nil,
+        metadata: SessionExtraMetadata? = nil,
+        folderName: String? = nil
     ) throws -> ChatRevision? {
         try queue.sync {
             try exec("BEGIN IMMEDIATE TRANSACTION;")
@@ -476,13 +506,17 @@ final class VaultStore: @unchecked Sendable {
                 let effectiveState: SessionOnlineState = hasLocal && onlineState == .synced ? .localExtended : onlineState
                 let effectiveCreated = createdAtMs > 0 ? createdAtMs : (activeChain.first?.timestampMs ?? updatedAtMs)
                 let effectiveUpdated = max(updatedAtMs, activeChain.last?.timestampMs ?? 0)
+                let metadataString: String? = metadata.flatMap {
+                    (try? JSONEncoder().encode($0)).flatMap { String(data: $0, encoding: .utf8) }
+                }
 
                 try run("""
                     INSERT INTO sessions(
                         id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
                         active_leaf_id, message_count, reply_count, branch_count, revision_count,
-                        saved_att_count, missing_att_count, total_att_bytes, online_state, latest_snapshot_folder
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        saved_att_count, missing_att_count, total_att_bytes, online_state, latest_snapshot_folder,
+                        source_kind, project_id, workspace_path, metadata_json, folder_name
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, '{}'), ?)
                     ON CONFLICT(id) DO UPDATE SET
                         account_email = CASE WHEN excluded.account_email != '' THEN excluded.account_email ELSE sessions.account_email END,
                         title = excluded.title,
@@ -498,11 +532,18 @@ final class VaultStore: @unchecked Sendable {
                         missing_att_count = excluded.missing_att_count,
                         total_att_bytes = excluded.total_att_bytes,
                         online_state = excluded.online_state,
-                        latest_snapshot_folder = COALESCE(excluded.latest_snapshot_folder, sessions.latest_snapshot_folder);
+                        latest_snapshot_folder = COALESCE(excluded.latest_snapshot_folder, sessions.latest_snapshot_folder),
+                        source_kind = CASE WHEN ? IS NOT NULL THEN excluded.source_kind ELSE sessions.source_kind END,
+                        project_id = COALESCE(excluded.project_id, sessions.project_id),
+                        workspace_path = COALESCE(excluded.workspace_path, sessions.workspace_path),
+                        metadata_json = CASE WHEN ? IS NOT NULL THEN excluded.metadata_json ELSE sessions.metadata_json END,
+                        folder_name = COALESCE(excluded.folder_name, sessions.folder_name);
                     """, binds: [
                         chatId, accountEmail, title, effectiveCreated, effectiveUpdated, capturedAtMs,
                         resolvedLeaf, activeChain.count, replyCount, branchForks, revCount,
-                        savedAtts, missingAtts, totalBytes, effectiveState.rawValue, snapshotFolder
+                        savedAtts, missingAtts, totalBytes, effectiveState.rawValue, snapshotFolder,
+                        (sourceKind ?? .zai).rawValue, projectId, workspacePath, metadataString, folderName,
+                        sourceKind?.rawValue, metadataString
                     ])
 
                 try rebuildSearchIndexForChatLocked(
@@ -719,8 +760,8 @@ final class VaultStore: @unchecked Sendable {
                     id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
                     active_leaf_id, message_count, reply_count, branch_count, revision_count,
                     saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
-                    tags_json, user_notes, online_state, latest_snapshot_folder
-                ) VALUES(?, '', ?, ?, ?, 0, NULL, 0, 0, 1, 0, 0, 0, 0, 0, NULL, '[]', '', ?, NULL);
+                    tags_json, user_notes, online_state, latest_snapshot_folder, source_kind
+                ) VALUES(?, '', ?, ?, ?, 0, NULL, 0, 0, 1, 0, 0, 0, 0, 0, NULL, '[]', '', ?, NULL, 'local');
                 """, binds: [chatId, cleanTitle, nowMs, nowMs, SessionOnlineState.localExtended.rawValue])
         }
         return chatId
@@ -816,13 +857,7 @@ final class VaultStore: @unchecked Sendable {
 
     func fetchAllSessions(account: String? = nil, folder: String? = nil) -> [ChatSessionSummary] {
         queue.sync {
-            var sql = """
-                SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
-                       active_leaf_id, message_count, reply_count, branch_count, revision_count,
-                       saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
-                       tags_json, user_notes, online_state, latest_snapshot_folder
-                FROM sessions WHERE 1=1
-                """
+            var sql = "SELECT \(Self.sessionSelectColumns) FROM sessions WHERE 1=1"
             var binds: [Any?] = []
             if let account, !account.isEmpty {
                 sql += " AND account_email = ?"
@@ -839,13 +874,7 @@ final class VaultStore: @unchecked Sendable {
 
     func fetchSession(id: String) -> ChatSessionSummary? {
         queue.sync {
-            let sql = """
-                SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
-                       active_leaf_id, message_count, reply_count, branch_count, revision_count,
-                       saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
-                       tags_json, user_notes, online_state, latest_snapshot_folder
-                FROM sessions WHERE id = ? LIMIT 1;
-                """
+            let sql = "SELECT \(Self.sessionSelectColumns) FROM sessions WHERE id = ? LIMIT 1;"
             return (try? querySessionsLocked(sql, binds: [id]))?.first
         }
     }
@@ -997,13 +1026,7 @@ final class VaultStore: @unchecked Sendable {
         let endMs = Int64(end.timeIntervalSince1970 * 1000)
 
         return queue.sync {
-            let allSessions = (try? querySessionsLocked("""
-                SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
-                       active_leaf_id, message_count, reply_count, branch_count, revision_count,
-                       saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
-                       tags_json, user_notes, online_state, latest_snapshot_folder
-                FROM sessions;
-                """, binds: [])) ?? []
+            let allSessions = (try? querySessionsLocked("SELECT \(Self.sessionSelectColumns) FROM sessions;", binds: [])) ?? []
             let byId = Dictionary(uniqueKeysWithValues: allSessions.map { ($0.id, $0) })
 
             switch mode {
@@ -1742,14 +1765,130 @@ final class VaultStore: @unchecked Sendable {
         return out
     }
 
+    // MARK: - ZCode Projects & Managed Vault Attachment Storage
+
+    func upsertZCodeProject(_ project: ZCodeProjectSummary, groupsJSON: String = "{}") {
+        let rootsJSON = (try? String(data: JSONEncoder().encode(project.rootPaths), encoding: .utf8)) ?? "[]"
+        queue.sync {
+            try? run("""
+                INSERT INTO zcode_projects(
+                    project_id, name, position, is_pinned, primary_root_path,
+                    roots_json, git_remote, groups_json, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    name = excluded.name,
+                    position = excluded.position,
+                    is_pinned = excluded.is_pinned,
+                    primary_root_path = excluded.primary_root_path,
+                    roots_json = excluded.roots_json,
+                    git_remote = COALESCE(excluded.git_remote, zcode_projects.git_remote),
+                    groups_json = CASE WHEN excluded.groups_json != '{}' THEN excluded.groups_json ELSE zcode_projects.groups_json END,
+                    updated_at_ms = MAX(zcode_projects.updated_at_ms, excluded.updated_at_ms);
+                """, binds: [
+                    project.projectId, project.name, project.position, project.isPinned ? 1 : 0,
+                    project.primaryRootPath, rootsJSON, project.gitRemote, groupsJSON,
+                    project.createdAtMs, project.updatedAtMs
+                ])
+        }
+    }
+
+    func fetchZCodeProjects() -> [ZCodeProjectSummary] {
+        queue.sync {
+            var countsByProj: [String: Int] = [:]
+            var cStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT project_id, COUNT(*) FROM sessions WHERE source_kind = 'zcode' AND project_id IS NOT NULL AND project_id != '' GROUP BY project_id;", -1, &cStmt, nil) == SQLITE_OK {
+                while sqlite3_step(cStmt) == SQLITE_ROW {
+                    let pid = colString(cStmt, 0)
+                    let cnt = Int(sqlite3_column_int(cStmt, 1))
+                    countsByProj[pid] = cnt
+                }
+            }
+            sqlite3_finalize(cStmt)
+
+            var out: [ZCodeProjectSummary] = []
+            var stmt: OpaquePointer?
+            let sql = """
+                SELECT project_id, name, position, is_pinned, primary_root_path, roots_json, git_remote, created_at_ms, updated_at_ms
+                FROM zcode_projects
+                ORDER BY is_pinned DESC, position ASC, name ASC;
+                """
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let pid = colString(stmt, 0)
+                    let name = colString(stmt, 1)
+                    let pos = Int(sqlite3_column_int(stmt, 2))
+                    let pinned = sqlite3_column_int(stmt, 3) != 0
+                    let primary = colString(stmt, 4)
+                    let rootsRaw = colString(stmt, 5)
+                    let remote = colOptString(stmt, 6)
+                    let created = sqlite3_column_int64(stmt, 7)
+                    let updated = sqlite3_column_int64(stmt, 8)
+                    let roots = (try? JSONDecoder().decode([String].self, from: Data(rootsRaw.utf8))) ?? (primary.isEmpty ? [] : [primary])
+                    out.append(ZCodeProjectSummary(
+                        projectId: pid, name: name, position: pos, isPinned: pinned,
+                        primaryRootPath: primary, rootPaths: roots, gitRemote: remote,
+                        taskCount: countsByProj[pid] ?? 0, createdAtMs: created, updatedAtMs: updated
+                    ))
+                }
+            }
+            sqlite3_finalize(stmt)
+            return out
+        }
+    }
+
+    func fetchZCodeProjectGroupsJSON(projectId: String) -> String {
+        queue.sync {
+            var stmt: OpaquePointer?
+            var out = "{}"
+            if sqlite3_prepare_v2(db, "SELECT groups_json FROM zcode_projects WHERE project_id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, projectId, -1, SQLITE_TRANSIENT)
+                if sqlite3_step(stmt) == SQLITE_ROW {
+                    out = colString(stmt, 0)
+                }
+            }
+            sqlite3_finalize(stmt)
+            return out
+        }
+    }
+
+    /// Stores raw attachment bytes inside `backupRootURL/_vault_files/<subfolder>/` deduplicated by SHA-256.
+    func storeManagedAttachmentData(
+        _ data: Data,
+        preferredName: String,
+        subfolder: String = "imported"
+    ) throws -> (relPath: String, absURL: URL, sha256: String, size: Int64) {
+        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let safeFile = preferredName
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let leafName = "\(sha.prefix(12))_\(safeFile.isEmpty ? "attachment.bin" : safeFile)"
+        let relPath = "\(subfolder)/\(leafName)"
+        let vaultRoot = backupRootURL.appendingPathComponent("_vault_files", isDirectory: true)
+        let targetURL = vaultRoot.appendingPathComponent(relPath)
+        try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: targetURL.path) {
+            try data.write(to: targetURL, options: .atomic)
+        }
+        return (relPath, targetURL, sha, Int64(data.count))
+    }
+
+    func copyLocalFileIntoManagedVault(
+        _ srcURL: URL,
+        preferredName: String? = nil,
+        subfolder: String = "imported"
+    ) throws -> (relPath: String, absURL: URL, sha256: String, size: Int64) {
+        let data = try Data(contentsOf: srcURL, options: .mappedIfSafe)
+        return try storeManagedAttachmentData(
+            data,
+            preferredName: preferredName ?? srcURL.lastPathComponent,
+            subfolder: subfolder
+        )
+    }
+
     private func fetchAllSessionsUnlocked(account: String?) -> [ChatSessionSummary] {
-        var sql = """
-            SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
-                   active_leaf_id, message_count, reply_count, branch_count, revision_count,
-                   saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
-                   tags_json, user_notes, online_state, latest_snapshot_folder
-            FROM sessions
-            """
+        var sql = "SELECT \(Self.sessionSelectColumns) FROM sessions"
         var binds: [Any?] = []
         if let account, !account.isEmpty {
             sql += " WHERE account_email = ?"
@@ -1785,7 +1924,12 @@ final class VaultStore: @unchecked Sendable {
             let notes = colString(stmt, 17)
             let stateRaw = colString(stmt, 18)
             let snap = colOptString(stmt, 19)
+            let sourceRaw = colString(stmt, 20)
+            let projId = colOptString(stmt, 21)
+            let wsPath = colOptString(stmt, 22)
+            let metaRaw = colString(stmt, 23)
             let tags = (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
+            let meta = (try? JSONDecoder().decode(SessionExtraMetadata.self, from: Data(metaRaw.utf8))) ?? SessionExtraMetadata()
             list.append(ChatSessionSummary(
                 id: id, accountEmail: email, title: title,
                 createdAtMs: created, updatedAtMs: updated, lastSyncedAtMs: synced,
@@ -1795,7 +1939,11 @@ final class VaultStore: @unchecked Sendable {
                 totalAttachmentBytes: bytes, isPinned: pinned, folderName: folder,
                 tags: tags, userNotes: notes,
                 onlineState: SessionOnlineState(rawValue: stateRaw) ?? .synced,
-                latestSnapshotFolder: snap
+                latestSnapshotFolder: snap,
+                sourceKind: SessionSourceKind(rawValue: sourceRaw) ?? .zai,
+                projectId: projId,
+                workspacePath: wsPath,
+                metadata: meta
             ))
         }
         return list

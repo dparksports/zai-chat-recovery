@@ -236,6 +236,8 @@ struct RightInspectorView: View {
         case .voiceConversationAdded: return "waveform"
         case .peerReviewAdded: return "checkmark.seal.fill"
         case .removedUpstream: return "externaldrive.badge.checkmark"
+        case .geminiSynced: return "sparkles.rectangle.stack"
+        case .zcodeImported: return "hammer.fill"
         }
     }
 
@@ -314,7 +316,32 @@ struct RightInspectorView: View {
             }
 
             Section("Details") {
+                LabeledContent("Source", value: session.sourceKind.badgeName)
                 LabeledContent("Account", value: session.accountEmail.isEmpty ? "Local Backup" : session.accountEmail)
+                if let ws = session.workspacePath, !ws.isEmpty {
+                    LabeledContent("Workspace") {
+                        HStack(spacing: 4) {
+                            Text((ws as NSString).lastPathComponent)
+                                .font(.caption)
+                                .help(ws)
+                            if FileManager.default.fileExists(atPath: ws) {
+                                Button("Reveal") {
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: ws))
+                                }
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+                if session.metadata.subagentCount > 0 {
+                    LabeledContent("Subagents", value: "\(session.metadata.subagentCount)")
+                }
+                if let grpTitle = session.metadata.taskGroupTitle {
+                    LabeledContent("Task Group", value: grpTitle)
+                }
+                if let add = session.metadata.summaryAdditions, let del = session.metadata.summaryDeletions {
+                    LabeledContent("Git Summary", value: "+\(add) / -\(del)")
+                }
                 LabeledContent("Status", value: session.onlineState.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)
                 LabeledContent("Branches", value: "\(session.branchCount)")
                 LabeledContent("Versions", value: "\(session.revisionCount)")
@@ -326,6 +353,24 @@ struct RightInspectorView: View {
                     NSPasteboard.general.setString(session.id, forType: .string)
                 }
                 .controlSize(.small)
+            }
+
+            if !session.metadata.todos.isEmpty {
+                Section("ZCode Task Checklist (\(session.metadata.todos.count))") {
+                    ForEach(session.metadata.todos) { td in
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: td.status == "completed" ? "checkmark.circle.fill" : (td.status == "in_progress" ? "clock.fill" : "circle"))
+                                .foregroundStyle(td.status == "completed" ? .green : (td.status == "in_progress" ? .orange : .secondary))
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(td.content)
+                                    .font(.caption)
+                                Text("\(td.status) · \(td.priority)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -1496,6 +1541,18 @@ struct CherryPickWorkbenchSheet: View {
                 preferred: state.providerSettings.preferredProvider
             )
         } catch {
+            if FollowUpService.isMissingGeminiKeyError(error) {
+                state.pendingGeminiContinuation = PendingGeminiContinuation(
+                    title: userQuestion,
+                    formattedPromptForWeb: "\(assembled.contextMarkdown)\n\n---\n\n### Question\n\(userQuestion)",
+                    targetChatId: nil,
+                    sourceRefs: assembled.sourceRefs,
+                    onAPIKeyReady: { }
+                )
+                dismiss()
+                Task { @MainActor in state.activeSheet = .geminiHub(0) }
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -1543,6 +1600,18 @@ struct CherryPickWorkbenchSheet: View {
             reviewBadge = out.providerBadge
             reviewProvenance = out.provenance
         } catch {
+            if FollowUpService.isMissingGeminiKeyError(error) {
+                state.pendingGeminiContinuation = PendingGeminiContinuation(
+                    title: userQuestion,
+                    formattedPromptForWeb: "\(assembled.contextMarkdown)\n\n---\n\n### Question\n\(userQuestion)",
+                    targetChatId: nil,
+                    sourceRefs: assembled.sourceRefs,
+                    onAPIKeyReady: { }
+                )
+                dismiss()
+                Task { @MainActor in state.activeSheet = .geminiHub(0) }
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -1577,6 +1646,18 @@ struct CherryPickWorkbenchSheet: View {
             state.reloadVaultMetadata()
             state.selectSession(newId)
         } catch {
+            if FollowUpService.isMissingGeminiKeyError(error) {
+                state.pendingGeminiContinuation = PendingGeminiContinuation(
+                    title: userQuestion,
+                    formattedPromptForWeb: "\(assembled.contextMarkdown)\n\n---\n\n### Question\n\(userQuestion)",
+                    targetChatId: nil,
+                    sourceRefs: assembled.sourceRefs,
+                    onAPIKeyReady: { }
+                )
+                dismiss()
+                Task { @MainActor in state.activeSheet = .geminiHub(0) }
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -1804,6 +1885,24 @@ struct PeerReviewSheet: View {
             state.scrollToNodeId = saved.assistantNode.nodeId
             dismiss()
         } catch {
+            if FollowUpService.isMissingGeminiKeyError(error) {
+                let reviewPrompt = """
+                \(focus.promptInstruction)
+
+                ### [R1] Response from \(target.assistantNode.modelOrProvider) in "\(target.chatTitle)"
+                \(target.assistantNode.text)
+                """
+                state.pendingGeminiContinuation = PendingGeminiContinuation(
+                    title: "Second opinion (\(focus.rawValue)) on \(target.assistantNode.modelOrProvider)",
+                    formattedPromptForWeb: reviewPrompt,
+                    targetChatId: target.chatId,
+                    sourceRefs: [],
+                    onAPIKeyReady: { }
+                )
+                dismiss()
+                Task { @MainActor in state.activeSheet = .geminiHub(0) }
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -2127,6 +2226,17 @@ struct MacSettingsView: View {
 
                     SecureField("Google Gemini API Key", text: $geminiKey)
                     TextField("Gemini Model", text: $state.providerSettings.geminiModel)
+                    HStack(spacing: 8) {
+                        Button("2-Click Free AI Studio Key / Signed-In Web…") {
+                            state.activeSheet = .geminiHub(0)
+                        }
+                        .controlSize(.small)
+
+                        Button("Sync All Gemini Chats…") {
+                            state.activeSheet = .geminiHub(2)
+                        }
+                        .controlSize(.small)
+                    }
 
                     TextField("Custom Compatible Base URL", text: $state.providerSettings.customBaseURL)
                     TextField("Custom Model", text: $state.providerSettings.customModel)

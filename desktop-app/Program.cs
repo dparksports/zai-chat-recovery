@@ -1082,6 +1082,42 @@ internal sealed class MainWindow : Window
         sp1.Children.Add(tipsRow);
         s1.Child = sp1;
 
+        var aiCard = Ui.Card();
+        var aiStack = new StackPanel { Spacing = 10 };
+        aiStack.Children.Add(new TextBlock { Text = "AI Service Providers & Follow-Ups", FontSize = Ui.H2, FontWeight = FontWeight.SemiBold });
+        aiStack.Children.Add(Ui.Txt("Configure local Ollama / Foundry Local or optional cloud API keys (stored encrypted via AES-256-GCM on this computer) for follow-up questions, Cherry-Pick Workbench, and Second-Opinion peer reviews.", Ui.Meta, Ui.Muted));
+
+        var cfg = LocalSecretVault.LoadSettings();
+        var ollamaUrlBox = new TextBox { Text = cfg.OllamaBaseUrl, Watermark = "Local Ollama URL (http://127.0.0.1:11434)" };
+        var ollamaModelBox = new TextBox { Text = cfg.OllamaModel, Watermark = "Local Ollama model (e.g. llama3.2)" };
+        var zaiKeyBox = new TextBox { Text = LocalSecretVault.GetApiKey(FollowUpProviderKind.ZaiApi), PasswordChar = '•', Watermark = "Optional Z.ai GLM API Key" };
+        var claudeKeyBox = new TextBox { Text = LocalSecretVault.GetApiKey(FollowUpProviderKind.Anthropic), PasswordChar = '•', Watermark = "Optional Claude (Anthropic) API Key" };
+        var openAiKeyBox = new TextBox { Text = LocalSecretVault.GetApiKey(FollowUpProviderKind.OpenAi), PasswordChar = '•', Watermark = "Optional ChatGPT (OpenAI) API Key" };
+        var geminiKeyBox = new TextBox { Text = LocalSecretVault.GetApiKey(FollowUpProviderKind.Gemini), PasswordChar = '•', Watermark = "Optional Google Gemini API Key" };
+        var saveAiBtn = Ui.Secondary("Save AI Provider Settings");
+        saveAiBtn.HorizontalAlignment = HorizontalAlignment.Left;
+        saveAiBtn.Click += (_, _) =>
+        {
+            var updated = LocalSecretVault.LoadSettings();
+            updated.OllamaBaseUrl = (ollamaUrlBox.Text ?? "http://127.0.0.1:11434").Trim();
+            updated.OllamaModel = (ollamaModelBox.Text ?? "llama3.2").Trim();
+            LocalSecretVault.SaveSettings(updated);
+            LocalSecretVault.SaveApiKey(FollowUpProviderKind.ZaiApi, zaiKeyBox.Text ?? "");
+            LocalSecretVault.SaveApiKey(FollowUpProviderKind.Anthropic, claudeKeyBox.Text ?? "");
+            LocalSecretVault.SaveApiKey(FollowUpProviderKind.OpenAi, openAiKeyBox.Text ?? "");
+            LocalSecretVault.SaveApiKey(FollowUpProviderKind.Gemini, geminiKeyBox.Text ?? "");
+            Log("Saved AI provider settings and encrypted API keys.");
+        };
+
+        aiStack.Children.Add(ollamaUrlBox);
+        aiStack.Children.Add(ollamaModelBox);
+        aiStack.Children.Add(zaiKeyBox);
+        aiStack.Children.Add(claudeKeyBox);
+        aiStack.Children.Add(openAiKeyBox);
+        aiStack.Children.Add(geminiKeyBox);
+        aiStack.Children.Add(saveAiBtn);
+        aiCard.Child = aiStack;
+
         var s2 = Ui.Card();
         var sp2 = new StackPanel { Spacing = 8 };
         sp2.Children.Add(new TextBlock { Text = "Technical details", FontSize = Ui.H2, FontWeight = FontWeight.SemiBold });
@@ -1093,6 +1129,7 @@ internal sealed class MainWindow : Window
         s2.Child = sp2;
 
         col.Children.Add(s1);
+        col.Children.Add(aiCard);
         col.Children.Add(s2);
         return col;
     }
@@ -1844,6 +1881,14 @@ internal static class SelfTest
             finally { try { Directory.Delete(dir, true); } catch { } }
             sb.AppendLine("safari store: " + verdict);
             if (!verdict.StartsWith("OK", StringComparison.Ordinal)) { Write(sb); return 4; }
+        }
+        // Vault feature-parity self-test (SQLite DAG, diffs, Calendar Time Travel,
+        // Hybrid FTS5 + Semantic Search, Compression, Cherry-Pick + [S#]/[F#]/[R1]
+        // Provenance, SkiaSharp Crop/Rotate/Red-Highlight & Phone QR Pairing)
+        {
+            var (vaultOk, vaultLine) = VaultSelfTest.RunInlineChecks();
+            sb.AppendLine(vaultLine);
+            if (!vaultOk) { Write(sb); return 4; }
         }
         try
         {

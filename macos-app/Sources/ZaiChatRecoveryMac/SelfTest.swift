@@ -18,6 +18,7 @@ import Foundation
 import NaturalLanguage
 import PDFKit
 import Speech
+import SQLite3
 import SwiftUI
 
 enum MacVaultSelfTest {
@@ -585,9 +586,11 @@ enum MacVaultSelfTest {
                         highlightBoxesTopLeft: [CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.4)],
                         outputURL: editedURL
                     )
+                    let expectedW = rawCG.height / 2
+                    let expectedH = rawCG.width / 2
                     let dims = VaultCaptureStore.imagePixelDimensions(at: editedURL)
-                    check(dims?.width == 150 && dims?.height == 200,
-                          "ImageRegionEditor crop+rotate expected 150x200, got \(String(describing: dims))")
+                    check(dims?.width == expectedW && dims?.height == expectedH,
+                          "ImageRegionEditor crop+rotate expected \(expectedW)x\(expectedH), got \(String(describing: dims))")
 
                     let cropHost = NSHostingView(rootView: ImageCropAndMarkupSheet(
                         sourceURL: savedScreenURL,
@@ -635,6 +638,155 @@ enum MacVaultSelfTest {
             }
             report.append("8. cherry-pick basket, multimodal photo/PDF prep & peer-review revision: OK")
             report.append("9. SwiftUI workspace, workbench, screen/camera capture & crop smoke: OK")
+
+            // 11. ZCode Live Store Import (Online Backup API + Subagents + Todos + Artifacts + Secret Blocklist) & .zcodetransfer Export/Re-Import
+            let fakeZCodeRoot = tempRoot.appendingPathComponent("dot-zcode", isDirectory: true)
+            try FileManager.default.createDirectory(at: fakeZCodeRoot.appendingPathComponent("v2"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: fakeZCodeRoot.appendingPathComponent("cli/db"), withIntermediateDirectories: true)
+            let artDir = fakeZCodeRoot.appendingPathComponent("cli/artifacts/sess_t1", isDirectory: true)
+            try FileManager.default.createDirectory(at: artDir, withIntermediateDirectories: true)
+            try Data("Architecture spec: payment webhook idempotency key.".utf8).write(to: artDir.appendingPathComponent("webhook_spec.md"))
+            // Plant a secret file that MUST be blocked by `isExcludedSecretPath`
+            try Data("{\"secret\":\"TOP_SECRET_TOKEN\"}".utf8).write(to: artDir.appendingPathComponent("credentials.json"))
+
+            let idxDBPath = fakeZCodeRoot.appendingPathComponent("v2/tasks-index.sqlite").path
+            var idxHandle: OpaquePointer?
+            if sqlite3_open_v2(idxDBPath, &idxHandle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let ih = idxHandle {
+                _ = sqlite3_exec(ih, """
+                    PRAGMA journal_mode = WAL;
+                    CREATE TABLE projects (project_id TEXT PRIMARY KEY, host_id TEXT, name TEXT, position INTEGER, pinned INTEGER, deleted INTEGER, created_at INTEGER, updated_at INTEGER);
+                    CREATE TABLE project_roots (project_id TEXT, root_path TEXT, position INTEGER, is_primary INTEGER);
+                    CREATE TABLE tasks (workspace_key TEXT, workspace_path TEXT, workspace_identity TEXT, task_id TEXT, title TEXT, task_status TEXT, mode TEXT, model TEXT, created_at INTEGER, updated_at INTEGER, pinned INTEGER, archived INTEGER, deleted INTEGER, cli_deleted INTEGER, host_id TEXT, root_path TEXT, project_id TEXT, meta_json TEXT);
+                    INSERT INTO projects VALUES ('p-shop', 'local', 'shop-api', 0, 1, 0, 1791990000000, 1797184800000);
+                    INSERT INTO project_roots VALUES ('p-shop', '/tmp/shop-api', 0, 1);
+                    INSERT INTO tasks VALUES ('/tmp/shop-api', '/tmp/shop-api', NULL, 'sess_t1', 'Webhook Idempotency Task', 'running', 'build', 'glm-5', 1791990000000, 1797184800000, 1, 0, 0, 0, 'local', '/tmp/shop-api', 'p-shop', '{}');
+                    """, nil, nil, nil)
+                sqlite3_close(ih)
+            }
+
+            let cliDBPath = fakeZCodeRoot.appendingPathComponent("cli/db/db.sqlite").path
+            var cliHandle: OpaquePointer?
+            if sqlite3_open_v2(cliDBPath, &cliHandle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK, let ch = cliHandle {
+                _ = sqlite3_exec(ch, """
+                    PRAGMA journal_mode = WAL;
+                    CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT, version TEXT, summary_additions INTEGER, summary_deletions INTEGER, summary_files INTEGER, summary_diffs TEXT, time_created INTEGER, time_updated INTEGER, time_deleted INTEGER);
+                    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, sequence INTEGER);
+                    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, sequence INTEGER);
+                    CREATE TABLE todo (session_id TEXT, content TEXT, status TEXT, priority TEXT, position INTEGER, time_created INTEGER, time_updated INTEGER);
+                    INSERT INTO session VALUES ('sess_t1', 'p-shop', NULL, 'sess_t1', '/tmp/shop-api', 'Webhook Idempotency Task', '1.0', 42, 7, 2, '+idempotency', 1791990000000, 1797184800000, NULL);
+                    INSERT INTO session VALUES ('sess_sub_1', 'p-shop', 'sess_t1', 'sess_sub_1', '/tmp/shop-api', 'Audit Worker', '1.0', NULL, NULL, NULL, NULL, 1791990001000, 1797184801000, NULL);
+                    INSERT INTO message VALUES ('m_u', 'sess_t1', 1791990000000, 1791990000000, '{"role":"user"}', 0);
+                    INSERT INTO part VALUES ('p_u', 'm_u', 'sess_t1', 1791990000000, 1791990000000, '{"type":"text","text":"Design idempotent webhook handler"}', 0);
+                    INSERT INTO message VALUES ('m_a', 'sess_t1', 1791990002000, 1791990002000, '{"role":"assistant","model":"glm-5"}', 1);
+                    INSERT INTO part VALUES ('p_a', 'm_a', 'sess_t1', 1791990002000, 1791990002000, '{"type":"text","text":"Implemented SHA-256 event deduplication."}', 0);
+                    INSERT INTO message VALUES ('m_sub', 'sess_sub_1', 1791990003000, 1791990003000, '{"role":"assistant"}', 0);
+                    INSERT INTO part VALUES ('p_sub', 'm_sub', 'sess_sub_1', 1791990003000, 1791990003000, '{"type":"text","text":"Verified unique index on webhook_events."}', 0);
+                    INSERT INTO todo VALUES ('sess_t1', 'Add unique constraint', 'completed', 'high', 0, 1791990000000, 1797184800000);
+                    """, nil, nil, nil)
+                sqlite3_close(ch)
+            }
+
+            let zImport = try ZCodeVaultManager.importFromLiveStore(dataRoot: fakeZCodeRoot, into: vault)
+            check(zImport.importedProjects == 1 && zImport.importedTasks == 1 && zImport.importedSubagents == 1,
+                  "ZCode live import counts unexpected: \(zImport)")
+            let zAtts = vault.fetchAttachments(chatId: "zcode:sess_t1")
+            check(zAtts.count == 1 && zAtts.first?.name == "webhook_spec.md",
+                  "ZCode attachment import or secret blocklist failed: \(zAtts.map(\.name))")
+            check(!vault.search(query: "idempotency").filter { $0.chatId == "zcode:sess_t1" }.isEmpty,
+                  "ZCode imported artifact/message was not indexed in FTS5 search")
+
+            // Round-trip export from Vault to `.zcodetransfer` and re-import into a fresh Vault!
+            let transferFileURL = tempRoot.appendingPathComponent("ZCode Transfer 2026-12-25.zcodetransfer")
+            let zExport = try ZCodeVaultManager.exportVaultZCodeProjects(from: vault, to: transferFileURL, bundleAttachments: true)
+            check(zExport.projectCount == 1 && zExport.taskCount == 1 && zExport.bundledAttachmentCount == 1,
+                  "ZCode .zcodetransfer export failed: \(zExport)")
+            let vault2 = try VaultStore(
+                dbURL: tempRoot.appendingPathComponent("vault2.sqlite"),
+                backupRootURL: tempRoot.appendingPathComponent("Backups2", isDirectory: true)
+            )
+            let zReimport = try ZCodeVaultManager.importFromArchiveOrDirectory(at: transferFileURL, into: vault2)
+            check(zReimport.importedProjects == 1 && zReimport.importedTasks == 1 && zReimport.importedAttachments == 1,
+                  "ZCode .zcodetransfer roundtrip import failed: \(zReimport)")
+            report.append("11. ZCode live SQLite online-backup import, subagents, todos, secret blocklist & .zcodetransfer export/import: OK")
+
+            // 12. Gemini Key Auto-Detect + Takeout .zip + Google AI Studio Sync + Web Sync
+            let sampleClip = "Copied key: AIzaSyD1234567890abcdefghijklmnopqrstuvwx from AI Studio"
+            check(GeminiKeyHelper.extractGeminiKey(from: sampleClip) == "AIzaSyD1234567890abcdefghijklmnopqrstuvwx",
+                  "GeminiKeyHelper failed to detect AIza key from clipboard string")
+
+            var takeoutZip = VaultZipArchive.Writer()
+            let takeoutJSON = """
+            [
+              {
+                "header": "Gemini Apps",
+                "title": "Prompted Compare solar battery warranties",
+                "time": "2026-11-05T14:20:00.000Z",
+                "safeHtmlItem": [{"html": "<p>LFP batteries typically carry a 10-year warranty.</p>"}],
+                "attachments": [{"name": "solar_spec.txt"}]
+              }
+            ]
+            """
+            takeoutZip.add(entryPath: "Takeout/My Activity/Gemini Apps/MyActivity.json", data: Data(takeoutJSON.utf8))
+            takeoutZip.add(entryPath: "Takeout/My Activity/Gemini Apps/solar_spec.txt", data: Data("Solar LFP 6000 cycles.".utf8))
+            let takeoutZipURL = tempRoot.appendingPathComponent("takeout-gemini.zip")
+            try takeoutZip.finish().write(to: takeoutZipURL)
+            let gTakeout = try GeminiVaultImporter.importTakeoutOrExport(at: takeoutZipURL, into: vault)
+            check(gTakeout.importedChats == 1 && gTakeout.importedAttachments == 1,
+                  "Gemini Takeout .zip import failed: \(gTakeout)")
+
+            let aiStudioDir = tempRoot.appendingPathComponent("Google AI Studio", isDirectory: true)
+            try FileManager.default.createDirectory(at: aiStudioDir, withIntermediateDirectories: true)
+            let aiStudioPrompt = """
+            {
+              "runSettings": {"model": "models/gemini-2.5-pro"},
+              "chunkedPrompt": {
+                "chunks": [
+                  {"role": "user", "text": "Summarize quarterly churn drivers"},
+                  {"role": "model", "isThought": true, "text": "Checking cohort retention tables..."},
+                  {"role": "model", "text": "Annual plans reduced churn by 38%."}
+                ]
+              }
+            }
+            """
+            try Data(aiStudioPrompt.utf8).write(to: aiStudioDir.appendingPathComponent("Quarterly Churn Analysis"))
+            let gStudio = try GeminiVaultImporter.importAIStudioFolder(at: aiStudioDir, into: vault)
+            check(gStudio.importedChats == 1 && gStudio.importedMessages == 2,
+                  "Google AI Studio folder sync failed: \(gStudio)")
+
+            let gWebId = try GeminiVaultImporter.saveWebSyncedThread(
+                geminiThreadId: "abc123web",
+                title: "Weekend Kyoto Itinerary",
+                turns: [("USER", "Plan 2 days in Kyoto"), ("ASSISTANT", "Day 1: Fushimi Inari & Kiyomizu-dera.")],
+                into: vault
+            )
+            check(gWebId == "gemini:abc123web", "Gemini live web thread save failed")
+            report.append("12. Gemini 2-click key detector, Takeout .zip, AI Studio folder & live Web sync: OK")
+
+            // 13. In-App Concierge (Guide Mode vs Drive App Mode + Tier-3 Confirmation Gate + 1-Click Undo) & Left-Panel Calendar UI
+            MainActor.assumeIsolated {
+                let st = WorkspaceAppState(vault: vault)
+                let guideReply = ConciergeBrain.plan(userUtterance: "How do I use Gemini without an API key?", driveAppEnabled: false)
+                check(guideReply.action == .openGeminiSetup, "Concierge failed to suggest Gemini setup")
+
+                let redReply = ConciergeBrain.plan(userUtterance: "Ask AI summarize all deadlines", driveAppEnabled: true)
+                check(redReply.action?.safetyTier == .redConfirmExternal, "Concierge external send must require Tier-3 confirmation")
+
+                st.conciergeDriveEnabled = true
+                let yestPlan = ConciergeBrain.plan(userUtterance: "Show chats from yesterday", driveAppEnabled: true)
+                if let act = yestPlan.action {
+                    st.executeConciergeAction(act)
+                }
+                check(st.timeTravelDate != nil && !st.conciergeUndoStack.isEmpty, "Concierge failed to drive left-panel Calendar date")
+                st.undoLastConciergeAction()
+                check(st.timeTravelDate == nil, "Concierge 1-click Undo failed to restore prior Calendar state")
+
+                // Host RootWorkspaceView with new Left-Panel Calendar + ZCode Projects + Concierge
+                let rootHost = NSHostingView(rootView: RootWorkspaceView(state: st))
+                rootHost.frame = NSRect(x: 0, y: 0, width: 1220, height: 780)
+                rootHost.layoutSubtreeIfNeeded()
+                check(rootHost.bounds.width == 1220, "Updated RootWorkspaceView with left-panel Calendar failed layout")
+            }
+            report.append("13. In-app Concierge (Guide + Drive App + Tier-3 Gate + Undo) & Left-Panel Calendar: OK")
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")
         }

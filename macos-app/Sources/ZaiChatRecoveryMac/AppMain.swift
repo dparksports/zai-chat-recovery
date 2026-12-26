@@ -95,6 +95,16 @@ struct ZaiChatRecoveryMacApp: App {
                 }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
 
+                Button("Google Gemini Setup & Chat Sync…") {
+                    appState.activeSheet = .geminiHub(0)
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+
+                Button("Import or Export ZCode Projects…") {
+                    appState.activeSheet = .zcodeHub(0)
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+
                 Divider()
 
                 Button("Verify All Backup Snapshots…") {
@@ -163,6 +173,13 @@ struct ZaiChatRecoveryMacApp: App {
             }
 
             CommandGroup(replacing: .help) {
+                Button("Vault Concierge (Ask or Drive App for Me)…") {
+                    appState.activeSheet = .concierge
+                }
+                .keyboardShortcut("/", modifiers: [.command, .shift])
+
+                Divider()
+
                 Button("Calm Advice: Dos & Don'ts") {
                     appState.activeSheet = .tipsHelp
                 }

@@ -15,6 +15,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 
 namespace ZaiChatRecovery.Desktop;
 
@@ -29,12 +30,30 @@ internal sealed class ReaderView : UserControl
     private readonly TextBlock _chatTitle = new() { FontSize = Ui.Title, FontWeight = FontWeight.Bold, Foreground = Ui.Brush(Ui.Text), TextWrapping = TextWrapping.Wrap };
     private readonly Button _openWeb = new() { Content = "Open ↗", IsEnabled = false };
     private readonly Button _briefBtn = new() { Content = "Brief" };
+    private readonly Button _cherryPickBtn = new() { Content = "Cherry-Pick" };
+    private readonly Button _compactBtn = new() { Content = "Compact" };
+    private readonly Button _phoneBtn = new() { Content = "Phone Voice" };
+    private readonly Button _geminiBtn = new() { Content = "Gemini" };
+    private readonly Button _zcodeBtn = new() { Content = "ZCode" };
+    private readonly Button _conciergeBtn = new() { Content = "✨ Concierge" };
     private readonly DropDownButton _moreBtn = new() { Content = "⋯" };
+    private readonly SidebarInlineCalendarControl _leftCalendar = new();
+    private readonly ComboBox _sourceFilterCombo = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
+    private string _activeSourceFilter = "__all__";
+    private bool _conciergeDriveEnabled;
+    private readonly Stack<(string Desc, string Search, DateOnly? Day, TimeTravelMode Mode, string SrcFilter)> _conciergeUndo = new();
     private readonly TextBlock _status = new() { FontSize = Ui.Meta, Foreground = Ui.Brush(Ui.Muted), TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _head = new() { FontSize = Ui.H2, FontWeight = FontWeight.Bold, Foreground = Ui.Brush(Ui.Accent) };
     private List<MessageView> _currentViews = new();
     private readonly StackPanel _msgs = new() { Spacing = 10 };
     private readonly ScrollViewer _scroller = new();
+    private readonly VaultStore _vault;
+    private readonly List<CherryPickItem> _cherryPickBasket = new();
+    private readonly List<string> _attachedComposerFiles = new();
+    private readonly StackPanel _composerAttachmentsStrip = new() { Orientation = Orientation.Horizontal, Spacing = 6 };
+    private readonly TextBox _composerInput = new() { Watermark = "Ask a follow-up, capture screen, or snap camera…", MinHeight = 36, AcceptsReturn = false };
+    private readonly ComboBox _composerProviderCombo = new() { MinWidth = 180 };
+    private readonly FollowUpProviderKind[] _allProviders = Enum.GetValues<FollowUpProviderKind>();
     private bool _comboWired;
     private bool _snapsMulti;
 
@@ -61,13 +80,52 @@ internal sealed class ReaderView : UserControl
     public ReaderView(string folder)
     {
         _dir = folder;
+        var parentRoot = Path.GetDirectoryName(Path.GetFullPath(folder)) ?? folder;
+        _vault = new VaultStore(backupRootPath: parentRoot);
+        try { _vault.ImportSingleSnapshotDirectory(folder, Path.GetFileName(Path.GetFullPath(folder))); } catch { }
 
         _all = BackupReader.ScanBackupFolder(folder);
         _scroller.Content = _msgs;
 
+        var savedSettings = LocalSecretVault.LoadSettings();
+        _composerProviderCombo.ItemsSource = _allProviders.Select(p => p.DisplayName()).ToList();
+        _composerProviderCombo.SelectedIndex = Math.Max(0, Array.IndexOf(_allProviders, savedSettings.PreferredProvider));
+        _composerProviderCombo.SelectionChanged += (_, _) =>
+        {
+            var st = LocalSecretVault.LoadSettings();
+            st.PreferredProvider = _allProviders[Math.Clamp(_composerProviderCombo.SelectedIndex, 0, _allProviders.Length - 1)];
+            LocalSecretVault.SaveSettings(st);
+        };
+
         _search.TextChanged += (_, _) => { RefreshList(); StartTextScan(); };
 
         _briefBtn.Click += async (_, _) => await BriefAsync();
+        _cherryPickBtn.Click += async (_, _) => await OpenCherryPickWorkbenchAsync();
+        _compactBtn.Click += async (_, _) => await OpenCompactDialogAsync();
+        _phoneBtn.Click += async (_, _) =>
+        {
+            var owner = TopLevel.GetTopLevel(this) as Window;
+            var dlg = new PhoneCompanionDialog();
+            if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+        };
+        _geminiBtn.Click += async (_, _) => await OpenGeminiHubAsync(null);
+        _zcodeBtn.Click += async (_, _) => await OpenZCodeHubAsync();
+        _conciergeBtn.Click += async (_, _) => await OpenConciergeAsync();
+
+        _leftCalendar.RefreshActiveDays(_vault.ActiveDays());
+        _leftCalendar.SelectionChanged += (_, _) => RefreshList();
+
+        RebuildSourceFilterOptions();
+        _sourceFilterCombo.SelectionChanged += (_, _) =>
+        {
+            if (_sourceFilterCombo.SelectedItem is ComboBoxItem item && item.Tag is string tag)
+            {
+                _activeSourceFilter = tag;
+                RefreshList();
+            }
+        };
+
+        MergeVaultOnlySessionsIntoAll();
         _attsStripBtn.Click += async (_, _) => await AttsStripClickedAsync();
 
         // click = read here; double-click = open this chat on chat.z.ai in the
@@ -163,17 +221,20 @@ internal sealed class ReaderView : UserControl
     private void RenderReader()
     {
         // same re-parenting guard as the main window (see MainWindow.Render)
-        foreach (var c in new Control[] { _head, _search, _list, _chatTitle, _openWeb,
-                                          _briefBtn, _moreBtn, _snapCombo, _status, _scroller,
-                                          _attsStrip, _attsStripText, _attsStripBtn })
+        foreach (var c in new Control[] { _head, _search, _leftCalendar, _sourceFilterCombo, _list, _chatTitle, _openWeb,
+                                          _briefBtn, _cherryPickBtn, _compactBtn, _phoneBtn,
+                                          _geminiBtn, _zcodeBtn, _conciergeBtn,
+                                          _moreBtn, _snapCombo, _status, _scroller,
+                                          _attsStrip, _attsStripText, _attsStripBtn,
+                                          _composerAttachmentsStrip, _composerInput, _composerProviderCombo })
             DetachHosted(c);
 
         _head.Text = $"Your chats ({_all.Count})";
-        foreach (var b in new[] { _openWeb, _attsStripBtn })
+        foreach (var b in new[] { _openWeb, _cherryPickBtn, _compactBtn, _phoneBtn, _geminiBtn, _zcodeBtn, _conciergeBtn, _attsStripBtn })
         {
             b.FontSize = Ui.Meta;
             b.MinHeight = Ui.BtnHCompact;
-            b.Padding = new(14, 6);
+            b.Padding = new(12, 6);
         }
         Ui.StyleAccentCompact(_briefBtn);
         _moreBtn.FontSize = Ui.Meta;
@@ -181,6 +242,9 @@ internal sealed class ReaderView : UserControl
         _moreBtn.MinWidth = 44;
         ToolTip.SetTip(_openWeb, "Open this chat on chat.z.ai");
         ToolTip.SetTip(_briefBtn, "Distill this chat (or several) into a handoff brief - start a new chat with a few thousand tokens instead of the whole transcript");
+        ToolTip.SetTip(_cherryPickBtn, "Combine hand-picked messages, code blocks, photos, PDFs, and screen/camera captures to ask any AI with Second Opinion & Provenance");
+        ToolTip.SetTip(_compactBtn, "Shrink this conversation in plain pages & percentages while keeping all questions and latest code");
+        ToolTip.SetTip(_phoneBtn, "Talk to your conversations from your phone (encrypted QR or dial-in call)");
         ToolTip.SetTip(_moreBtn, "Paste the full transcript, open the chat index, open the backup folder");
 
         var top = new StackPanel { Spacing = 8 };
@@ -192,18 +256,22 @@ internal sealed class ReaderView : UserControl
         if (!Tips.Seen)
             top.Children.Add(new TextBlock
             {
-                Text = "Click to read · double-click to open on chat.z.ai · Brief starts a new chat with a few tokens",
+                Text = "Click to read · Calendar below search travels to any day · 'Concierge' explains or drives the app · 'Gemini' & 'ZCode' sync/import",
                 Foreground = Ui.Brush(Ui.Muted), TextWrapping = TextWrapping.Wrap, FontSize = Ui.Meta
             });
 
-        top.Children.Add(_search);
-
         var titleHost = new ContentControl { Content = _chatTitle, HorizontalAlignment = HorizontalAlignment.Stretch };
-        var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var b in new Control[] { _openWeb, _briefBtn, _moreBtn })
+        var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        foreach (var b in new Control[] { _conciergeBtn, _geminiBtn, _zcodeBtn, _openWeb, _cherryPickBtn, _compactBtn, _phoneBtn, _briefBtn, _moreBtn })
             b.VerticalAlignment = VerticalAlignment.Center;
         toolbar.Children.Add(titleHost);
+        toolbar.Children.Add(_conciergeBtn);
+        toolbar.Children.Add(_geminiBtn);
+        toolbar.Children.Add(_zcodeBtn);
         toolbar.Children.Add(_openWeb);
+        toolbar.Children.Add(_cherryPickBtn);
+        toolbar.Children.Add(_compactBtn);
+        toolbar.Children.Add(_phoneBtn);
         toolbar.Children.Add(_briefBtn);
         toolbar.Children.Add(_moreBtn);
         if (_snapsMulti)
@@ -234,21 +302,37 @@ internal sealed class ReaderView : UserControl
             top.Children.Add(_attsStrip);
         }
 
+        // Left Panel: Search Bar at top -> Calendar directly below Search Bar -> Source/ZCode Project Filter -> Chat List
+        var leftGrid = new Grid { RowDefinitions = new("Auto,Auto,Auto,*") };
+        leftGrid.Children.Add(_search); Grid.SetRow(_search, 0);
+        _leftCalendar.Margin = new Thickness(0, 6, 0, 6);
+        leftGrid.Children.Add(_leftCalendar); Grid.SetRow(_leftCalendar, 1);
+        _sourceFilterCombo.Margin = new Thickness(0, 0, 0, 6);
+        leftGrid.Children.Add(_sourceFilterCombo); Grid.SetRow(_sourceFilterCombo, 2);
+        leftGrid.Children.Add(_list); Grid.SetRow(_list, 3);
+
         var left = new Border
         {
             Background = Ui.Brush(Ui.Panel),
             BorderBrush = Ui.Brush(Ui.PanelBorder),
             BorderThickness = new(1),
             CornerRadius = new CornerRadius(10), Padding = new(8),
-            Child = _list
+            Child = leftGrid
         };
+        var rightGrid = new Grid { RowDefinitions = new("*,Auto") };
+        rightGrid.Children.Add(_scroller);
+        Grid.SetRow(_scroller, 0);
+        var composerBar = BuildComposerBar();
+        rightGrid.Children.Add(composerBar);
+        Grid.SetRow(composerBar, 1);
+
         var right = new Border
         {
             Background = Ui.Brush(Ui.Panel),
             BorderBrush = Ui.Brush(Ui.PanelBorder),
             BorderThickness = new(1),
             CornerRadius = new CornerRadius(10), Padding = new(16),
-            Child = _scroller
+            Child = rightGrid
         };
         var listWidth = Math.Round(340 * Ui.Scale);
         var body = new Grid { ColumnDefinitions = new($"{listWidth}, *") };
@@ -274,8 +358,12 @@ internal sealed class ReaderView : UserControl
     private void LoadFolder(string dir)
     {
         _dir = dir;
+        try { _vault.ImportSingleSnapshotDirectory(dir, Path.GetFileName(Path.GetFullPath(dir))); } catch { }
         _all.Clear();
         _all.AddRange(BackupReader.ScanBackupFolder(dir));
+        MergeVaultOnlySessionsIntoAll();
+        _leftCalendar.RefreshActiveDays(_vault.ActiveDays());
+        RebuildSourceFilterOptions();
         _head.Text = $"Your chats ({_all.Count})";
         RefreshList();
         if (_all.Count > 0) _list.SelectedIndex = 0;
@@ -283,6 +371,50 @@ internal sealed class ReaderView : UserControl
         _current = null;
         _openWeb.IsEnabled = false;
         RenderReader();   // re-evaluate the repair strip for the new snapshot
+    }
+
+    private void MergeVaultOnlySessionsIntoAll()
+    {
+        var existingIds = _all.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var vs in _vault.FetchAllSessions())
+        {
+            if (existingIds.Add(vs.Id))
+            {
+                string pfx = vs.SourceKind switch
+                {
+                    SessionSourceKind.Gemini => "[Gemini] ",
+                    SessionSourceKind.ZCode => "[ZCode] ",
+                    _ => ""
+                };
+                _all.Add(new ChatSummary(
+                    vs.Id,
+                    vs.Title.StartsWith("[", StringComparison.Ordinal) ? vs.Title : pfx + vs.Title,
+                    vs.UpdatedText,
+                    vs.MessageCount,
+                    "",
+                    vs.SavedAttachmentCount,
+                    vs.MissingAttachmentCount,
+                    Math.Max(1, vs.ReplyCount)));
+            }
+        }
+    }
+
+    private void RebuildSourceFilterOptions()
+    {
+        var items = new List<ComboBoxItem>
+        {
+            new() { Content = "All Sources & Projects", Tag = "__all__" },
+            new() { Content = "Z.ai Conversations", Tag = "src:zai" },
+            new() { Content = "Google Gemini Chats", Tag = "src:gemini" },
+            new() { Content = "All ZCode Tasks", Tag = "src:zcode" }
+        };
+        foreach (var p in _vault.FetchZCodeProjects())
+        {
+            items.Add(new ComboBoxItem { Content = $"ZCode Project · {p.Name} ({p.TaskCount})", Tag = "proj:" + p.ProjectId });
+        }
+        _sourceFilterCombo.ItemsSource = items;
+        var selIdx = items.FindIndex(i => (string?)i.Tag == _activeSourceFilter);
+        _sourceFilterCombo.SelectedIndex = selIdx >= 0 ? selIdx : 0;
     }
 
     private static void DetachHosted(Control c)
@@ -301,10 +433,43 @@ internal sealed class ReaderView : UserControl
     private void RefreshList()
     {
         var q = (_search.Text ?? "").Trim();
+        HashSet<string>? dayFilterIds = null;
+        if (_leftCalendar.SelectedDay is { } selDay)
+        {
+            var localStart = new DateTimeOffset(selDay.ToDateTime(TimeOnly.MinValue), TimeZoneInfo.Local.GetUtcOffset(DateTime.Now));
+            dayFilterIds = _vault.TimeTravelSessions(localStart, _leftCalendar.Mode)
+                .Select(h => h.Session.Id)
+                .ToHashSet(StringComparer.Ordinal);
+        }
+
+        HashSet<string>? srcFilterIds = null;
+        if (_activeSourceFilter != "__all__")
+        {
+            var vs = _vault.FetchAllSessions();
+            if (_activeSourceFilter == "src:zai")
+                srcFilterIds = vs.Where(s => s.SourceKind == SessionSourceKind.Zai).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            else if (_activeSourceFilter == "src:gemini")
+                srcFilterIds = vs.Where(s => s.SourceKind == SessionSourceKind.Gemini).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            else if (_activeSourceFilter == "src:zcode")
+                srcFilterIds = vs.Where(s => s.SourceKind == SessionSourceKind.ZCode).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            else if (_activeSourceFilter.StartsWith("proj:", StringComparison.Ordinal))
+            {
+                var pid = _activeSourceFilter[5..];
+                srcFilterIds = vs.Where(s => s.SourceKind == SessionSourceKind.ZCode && s.ProjectId == pid).Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            }
+        }
+
+        HashSet<string>? vaultSearchIds = q.Length >= 2
+            ? _vault.Search(q).Select(h => h.ChatId).ToHashSet(StringComparer.Ordinal)
+            : null;
+
         _list.ItemsSource = _all
-            .Where(s => q.Length == 0
-                     || s.Title.Contains(q, StringComparison.OrdinalIgnoreCase)
-                     || _textMatch.Contains(s.Id))
+            .Where(s => (dayFilterIds is null || dayFilterIds.Contains(s.Id))
+                     && (srcFilterIds is null || srcFilterIds.Contains(s.Id))
+                     && (q.Length == 0
+                         || s.Title.Contains(q, StringComparison.OrdinalIgnoreCase)
+                         || _textMatch.Contains(s.Id)
+                         || (vaultSearchIds is not null && vaultSearchIds.Contains(s.Id))))
             .ToList();
     }
 
@@ -555,10 +720,13 @@ internal sealed class ReaderView : UserControl
         _current = s;
         var views = BackupReader.LoadChat(s);
         _currentViews = views;
-        _chatTitle.Text = s.Title + $"   ({views.Count} messages)";
+        var vaultThread = _vault.FetchConversationThread(s.Id);
+        // Merge any local follow-ups / peer reviews stored in SQLite Vault beyond the static snapshot file
+        var vaultNodes = vaultThread.Messages;
+        _chatTitle.Text = s.Title + $"   ({Math.Max(views.Count, vaultNodes.Count)} messages)";
         _openWeb.IsEnabled = true;
         _msgs.Children.Clear();
-        if (views.Count == 0)
+        if (views.Count == 0 && vaultNodes.Count == 0)
         {
             _msgs.Children.Add(new TextBlock
             {
@@ -566,8 +734,24 @@ internal sealed class ReaderView : UserControl
                 Foreground = Ui.Brush(Ui.Muted)
             });
         }
-        foreach (var v in views)
-            _msgs.Children.Add(Bubble(v));
+        for (int i = 0; i < views.Count; i++)
+        {
+            var matchedNode = i < vaultNodes.Count ? vaultNodes[i] : null;
+            _msgs.Children.Add(Bubble(views[i], i, matchedNode));
+        }
+        // Append any local follow-ups or peer-review turns added after the snapshot was imported
+        for (int i = views.Count; i < vaultNodes.Count; i++)
+        {
+            var extraNode = vaultNodes[i];
+            var syntheticView = new MessageView(
+                extraNode.Role,
+                extraNode.FormattedStamp,
+                extraNode.Text,
+                extraNode.Thinking,
+                extraNode.ToolsSummary,
+                new List<AttachmentView>());
+            _msgs.Children.Add(Bubble(syntheticView, i, extraNode));
+        }
         _scroller.Offset = Vector.Zero;
         _scroller.ScrollToEnd();
     }
@@ -580,9 +764,14 @@ internal sealed class ReaderView : UserControl
         return _msgs.Children.Count;
     }
 
-    private Control Bubble(MessageView v)
+    private Control Bubble(MessageView v, int msgIndex = 0, MessageNode? vaultNode = null)
     {
         bool user = v.Role.Contains("USER", StringComparison.OrdinalIgnoreCase);
+        string speakerLabel = user ? "You" : (vaultNode?.ModelOrProvider ?? "Z.ai GLM");
+        string nodeId = vaultNode?.NodeId ?? $"{_current?.Id ?? "chat"}-seq-{msgIndex}";
+        string chatId = _current?.Id ?? "chat";
+        string chatTitle = _current?.Title ?? "Conversation";
+
         var card = new Border
         {
             Background = Ui.Brush(user ? Ui.UserTint : Ui.Panel),
@@ -594,12 +783,78 @@ internal sealed class ReaderView : UserControl
             HorizontalAlignment = user ? HorizontalAlignment.Right : HorizontalAlignment.Left,
         };
         var inner = new StackPanel { Spacing = 6 };
-        inner.Children.Add(new TextBlock
+
+        // Header row: Speaker pill + Timestamp + Second Opinion + Cherry-Pick toggle
+        var headerRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        headerRow.Children.Add(new TextBlock
         {
-            Text = v.Role + (v.Stamp.Length > 0 ? "  ·  " + v.Stamp : ""),
+            Text = speakerLabel + (v.Stamp.Length > 0 ? "  ·  " + v.Stamp : ""),
             FontSize = Ui.Meta, FontWeight = FontWeight.Bold,
-            Foreground = Ui.Brush(user ? Ui.Accent : Ui.Muted)
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = user ? Ui.Brush(Ui.Accent) : new SolidColorBrush(ProviderIdentityStyle.TintColor(speakerLabel))
         });
+
+        if (!user)
+        {
+            var reviewBtn = new Button
+            {
+                Content = "✓ Second Opinion",
+                FontSize = Ui.Small,
+                Padding = new Thickness(8, 2),
+                MinHeight = 24
+            };
+            ToolTip.SetTip(reviewBtn, "Have another AI provider review, fact-check, or improve this response");
+            reviewBtn.Click += async (_, _) =>
+            {
+                var owner = TopLevel.GetTopLevel(this) as Window;
+                var aNode = vaultNode ?? new MessageNode
+                {
+                    ChatId = chatId, NodeId = nodeId, Role = "ASSISTANT",
+                    TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Text = v.Text, ModelOrProvider = speakerLabel, ContentHash = ""
+                };
+                var target = new PeerReviewTarget(chatId, chatTitle, null, aNode, _vault.FetchAttachments(chatId));
+                var dlg = new PeerReviewDialog(_vault, target, _ =>
+                {
+                    if (_current is { } cur) Show(cur);
+                });
+                if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+            };
+            headerRow.Children.Add(reviewBtn);
+        }
+
+        string pickId = $"msg|{chatId}|{nodeId}";
+        bool isPicked = _cherryPickBasket.Any(b => b.Id == pickId);
+        var pickBtn = new Button
+        {
+            Content = isPicked ? "✓ Picked" : "+ Pick",
+            FontSize = Ui.Small,
+            Padding = new Thickness(8, 2),
+            MinHeight = 24
+        };
+        ToolTip.SetTip(pickBtn, "Add or remove this turn in your Cherry-Pick Basket to ask any AI");
+        pickBtn.Click += (_, _) =>
+        {
+            if (_cherryPickBasket.RemoveAll(b => b.Id == pickId) == 0)
+            {
+                _cherryPickBasket.Add(new CherryPickItem
+                {
+                    Id = pickId,
+                    Kind = CherryPickKind.MessageExcerpt,
+                    ChatId = chatId,
+                    ChatTitle = chatTitle,
+                    NodeId = nodeId,
+                    Role = v.Role,
+                    Author = speakerLabel,
+                    EditableText = v.Text
+                });
+            }
+            UpdateCherryPickButtonBadge();
+            if (_current is { } cur) Show(cur);
+        };
+        headerRow.Children.Add(pickBtn);
+        inner.Children.Add(headerRow);
+
         if (v.Thinking.Length > 0)
         {
             var exp = new Expander
@@ -613,24 +868,56 @@ internal sealed class ReaderView : UserControl
             };
             inner.Children.Add(exp);
         }
-        foreach (var seg in SplitFences(v.Text))
+        foreach (var seg in ConversationCompactor.SplitMarkdownSegments(v.Text))
         {
             if (seg.IsCode)
             {
+                var codeHeader = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                codeHeader.Children.Add(new TextBlock
+                {
+                    Text = string.IsNullOrEmpty(seg.Language) ? "code" : seg.Language,
+                    FontSize = Ui.Small,
+                    Foreground = Ui.Brush(Ui.Muted),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                var pickCodeBtn = new Button { Content = "+ Pick Code", FontSize = Ui.Small, Padding = new Thickness(6, 2) };
+                pickCodeBtn.Click += (_, _) =>
+                {
+                    string cid = $"code|{chatId}|{nodeId}|{VaultStore.Sha256Hex(seg.Text)[..8]}";
+                    if (_cherryPickBasket.All(b => b.Id != cid))
+                    {
+                        _cherryPickBasket.Add(new CherryPickItem
+                        {
+                            Id = cid,
+                            Kind = CherryPickKind.CodeSnippet,
+                            ChatId = chatId,
+                            ChatTitle = chatTitle,
+                            NodeId = nodeId,
+                            Language = seg.Language,
+                            EditableText = seg.Text
+                        });
+                        UpdateCherryPickButtonBadge();
+                    }
+                };
+                codeHeader.Children.Add(pickCodeBtn);
+
+                var codeStack = new StackPanel { Spacing = 4 };
+                codeStack.Children.Add(codeHeader);
+                codeStack.Children.Add(new SelectableTextBlock
+                {
+                    Text = seg.Text, FontSize = Ui.Meta, TextWrapping = TextWrapping.Wrap,
+                    Foreground = Ui.Brush(Ui.Text)
+                });
                 inner.Children.Add(new Border
                 {
                     Background = Ui.Brush(Ui.Bg),
                     CornerRadius = new CornerRadius(8), Padding = new(10),
-                    Child = new TextBlock
-                    {
-                        Text = seg.Text, FontSize = Ui.Meta, TextWrapping = TextWrapping.Wrap,
-                        Foreground = Ui.Brush(Ui.Text)
-                    }
+                    Child = codeStack
                 });
             }
             else if (seg.Text.Trim().Length > 0)
             {
-                inner.Children.Add(new TextBlock
+                inner.Children.Add(new SelectableTextBlock
                 {
                     Text = seg.Text, FontSize = Ui.Msg,
                     Foreground = Ui.Brush(Ui.Text), TextWrapping = TextWrapping.Wrap
@@ -654,6 +941,18 @@ internal sealed class ReaderView : UserControl
             else
                 inner.Children.Add(AttachmentCard(a));
         }
+
+        if (!user && vaultNode?.Provenance is { Sources.Count: > 0 } prov)
+        {
+            inner.Children.Add(new ProvenanceAttributionControl(prov,
+                onJumpToChat: (targetChatId, _) =>
+                {
+                    var found = _all.FirstOrDefault(c => c.Id == targetChatId);
+                    if (found is not null) _list.SelectedItem = found;
+                },
+                onOpenFile: path => TryOpen(path, false)));
+        }
+
         card.Child = inner;
         return card;
     }
@@ -694,10 +993,385 @@ internal sealed class ReaderView : UserControl
         open.Click += (_, _) => TryOpen(full, false);
         var show = new Button { Content = "Show in folder", Padding = new(12, 4), FontSize = Ui.Meta, MinHeight = Ui.BtnHCompact };
         show.Click += (_, _) => TryOpen(full, true);
+        var pickAtt = new Button { Content = "+ Pick", Padding = new(10, 4), FontSize = Ui.Meta, MinHeight = Ui.BtnHCompact };
+        pickAtt.Click += (_, _) =>
+        {
+            string id = "file|" + Path.GetFullPath(full);
+            if (_cherryPickBasket.All(b => b.Id != id))
+            {
+                _cherryPickBasket.Add(new CherryPickItem
+                {
+                    Id = id,
+                    Kind = CherryPickKind.LocalFile,
+                    ChatId = _current?.Id ?? "",
+                    ChatTitle = _current?.Title ?? "",
+                    LocalFilePath = Path.GetFullPath(full)
+                });
+                UpdateCherryPickButtonBadge();
+            }
+        };
         row.Children.Add(open);
         row.Children.Add(show);
+        row.Children.Add(pickAtt);
         card.Child = row;
         return card;
+    }
+
+    private void UpdateCherryPickButtonBadge()
+    {
+        _cherryPickBtn.Content = _cherryPickBasket.Count == 0
+            ? "Cherry-Pick"
+            : $"Picked ({_cherryPickBasket.Count})";
+    }
+
+    private Control BuildComposerBar()
+    {
+        var bar = new StackPanel { Spacing = 6, Margin = new Thickness(0, 10, 0, 0) };
+        bar.Children.Add(new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto,
+            Content = _composerAttachmentsStrip
+        });
+
+        var addFileBtn = new Button { Content = "+", FontSize = Ui.Body, MinHeight = 36, Padding = new Thickness(10, 4) };
+        ToolTip.SetTip(addFileBtn, "Attach photos, PDFs, or files from this computer");
+        addFileBtn.Click += async (_, _) =>
+        {
+            var top = TopLevel.GetTopLevel(this);
+            if (top is null) return;
+            var picked = await top.StorageProvider.OpenFilePickerAsync(new Avalonia.Platform.Storage.FilePickerOpenOptions
+            {
+                Title = "Attach Photos, PDFs, or Files to Query",
+                AllowMultiple = true
+            });
+            foreach (var f in picked)
+            {
+                if (f.TryGetLocalPath() is { Length: > 0 } lp && !_attachedComposerFiles.Contains(lp))
+                    _attachedComposerFiles.Add(lp);
+            }
+            RebuildComposerAttachmentsStrip();
+        };
+
+        var screenBtn = new Button { Content = "📸 Screen", FontSize = Ui.Small, MinHeight = 36, Padding = new Thickness(10, 4) };
+        ToolTip.SetTip(screenBtn, "Capture any portion of any display for your query");
+        screenBtn.Click += async (_, _) =>
+        {
+            var owner = TopLevel.GetTopLevel(this) as Window;
+            var path = await PlatformScreenCapture.CaptureInteractivePortionAsync(_vault.BackupRootPath, owner);
+            if (path is not null && !_attachedComposerFiles.Contains(path))
+            {
+                _attachedComposerFiles.Add(path);
+                RebuildComposerAttachmentsStrip();
+                _status.Text = $"✓ Attached screen capture: {Path.GetFileName(path)}";
+            }
+        };
+
+        var camBtn = new Button { Content = "📷 Camera", FontSize = Ui.Small, MinHeight = 36, Padding = new Thickness(10, 4) };
+        ToolTip.SetTip(camBtn, "Capture photo from any connected camera");
+        camBtn.Click += async (_, _) =>
+        {
+            var owner = TopLevel.GetTopLevel(this) as Window;
+            var dlg = new CameraCaptureDialog(_vault.BackupRootPath, paths =>
+            {
+                foreach (var p in paths.Where(p => !_attachedComposerFiles.Contains(p)))
+                    _attachedComposerFiles.Add(p);
+                RebuildComposerAttachmentsStrip();
+            });
+            if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+        };
+
+        var voiceBtn = new Button { Content = "🎙", FontSize = Ui.Body, MinHeight = 36, Padding = new Thickness(10, 4) };
+        ToolTip.SetTip(voiceBtn, "Speak a follow-up question out loud and hear the reply");
+        voiceBtn.Click += async (_, _) =>
+        {
+            _status.Text = "🎙 Listening… speak your question now";
+            var spoken = await PlatformVoiceController.ListenSingleUtteranceAsync();
+            if (!string.IsNullOrWhiteSpace(spoken))
+            {
+                _composerInput.Text = spoken;
+                await SendComposerFollowUpAsync(isVoice: true);
+            }
+            else
+            {
+                _status.Text = "Type a question and press Send (or use Phone Voice for QR/call).";
+            }
+        };
+
+        var sendBtn = new Button
+        {
+            Content = "↑ Ask",
+            FontSize = Ui.Small,
+            FontWeight = FontWeight.Bold,
+            MinHeight = 36,
+            Padding = new Thickness(12, 4),
+            Background = Ui.Brush(Ui.Accent),
+            Foreground = Brushes.White
+        };
+        sendBtn.Click += async (_, _) => await SendComposerFollowUpAsync(isVoice: false);
+
+        var row = new Grid { ColumnDefinitions = new("Auto,Auto,Auto,*,Auto,Auto,Auto") };
+        row.Children.Add(addFileBtn); Grid.SetColumn(addFileBtn, 0);
+        screenBtn.Margin = new Thickness(4, 0, 0, 0);
+        row.Children.Add(screenBtn); Grid.SetColumn(screenBtn, 1);
+        camBtn.Margin = new Thickness(4, 0, 4, 0);
+        row.Children.Add(camBtn); Grid.SetColumn(camBtn, 2);
+        row.Children.Add(_composerInput); Grid.SetColumn(_composerInput, 3);
+        _composerProviderCombo.Margin = new Thickness(4, 0, 4, 0);
+        row.Children.Add(_composerProviderCombo); Grid.SetColumn(_composerProviderCombo, 4);
+        row.Children.Add(voiceBtn); Grid.SetColumn(voiceBtn, 5);
+        sendBtn.Margin = new Thickness(4, 0, 0, 0);
+        row.Children.Add(sendBtn); Grid.SetColumn(sendBtn, 6);
+
+        bar.Children.Add(row);
+        return bar;
+    }
+
+    private void RebuildComposerAttachmentsStrip()
+    {
+        _composerAttachmentsStrip.Children.Clear();
+        for (int i = 0; i < _attachedComposerFiles.Count; i++)
+        {
+            int idx = i;
+            string p = _attachedComposerFiles[i];
+            var chip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+            chip.Children.Add(new TextBlock { Text = "📎 " + Path.GetFileName(p), FontSize = Ui.Small, VerticalAlignment = VerticalAlignment.Center });
+            if (AttachmentRecord.Classify(p, "file", null) == AttachmentCategory.Image)
+            {
+                var cropBtn = new Button { Content = "Crop / Mark", FontSize = Ui.Small, Padding = new Thickness(6, 2) };
+                cropBtn.Click += async (_, _) =>
+                {
+                    var owner = TopLevel.GetTopLevel(this) as Window;
+                    var dlg = new ImageCropMarkupDialog(p, _vault.BackupRootPath, edited =>
+                    {
+                        _attachedComposerFiles[idx] = edited;
+                        RebuildComposerAttachmentsStrip();
+                    });
+                    if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+                };
+                chip.Children.Add(cropBtn);
+            }
+            var rmBtn = new Button { Content = "✕", FontSize = Ui.Small, Padding = new Thickness(4, 2) };
+            rmBtn.Click += (_, _) =>
+            {
+                _attachedComposerFiles.RemoveAt(idx);
+                RebuildComposerAttachmentsStrip();
+            };
+            chip.Children.Add(rmBtn);
+            _composerAttachmentsStrip.Children.Add(chip);
+        }
+    }
+
+    private async Task SendComposerFollowUpAsync(bool isVoice)
+    {
+        if (_current is not { } cur) return;
+        string rawPrompt = (_composerInput.Text ?? "").Trim();
+        if (rawPrompt.Length == 0 && _attachedComposerFiles.Count == 0) return;
+        string prompt = rawPrompt.Length > 0
+            ? rawPrompt
+            : "Please examine the attached capture(s) carefully, explain what is shown, and help address any question, error, or detail visible.";
+        _composerInput.Text = "";
+
+        var provider = _allProviders[Math.Clamp(_composerProviderCombo.SelectedIndex, 0, _allProviders.Length - 1)];
+        _status.Text = $"⟳ Asking {provider.BadgeName()}…";
+
+        try
+        {
+            var prepared = new List<PreparedMultimodalAttachment>();
+            var extraAtts = new List<AttachmentRecord>();
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            foreach (var fPath in _attachedComposerFiles)
+            {
+                if (MultimodalPreparer.PrepareFile(fPath) is { } prep)
+                {
+                    prepared.Add(prep);
+                    extraAtts.Add(new AttachmentRecord
+                    {
+                        Id = Guid.NewGuid().ToString("N"),
+                        ChatId = cur.Id,
+                        ChatTitle = cur.Title,
+                        MessageNodeId = "",
+                        Role = "USER",
+                        TimestampMs = nowMs,
+                        Name = prep.FileName,
+                        Kind = prep.Category == AttachmentCategory.Image ? "image" : "file",
+                        MimeType = prep.MimeType,
+                        DeclaredSize = prep.FileSize,
+                        ActualSize = prep.FileSize,
+                        Sha256 = VaultStore.Sha256File(fPath),
+                        AbsoluteOverridePath = fPath,
+                        OnlineState = AttachmentOnlineState.LocalOnly,
+                        OfflineState = AttachmentOfflineState.UserLinked,
+                        ExtractedText = prep.ExtractedText
+                    });
+                }
+            }
+            _attachedComposerFiles.Clear();
+            RebuildComposerAttachmentsStrip();
+
+            var thread = _vault.FetchConversationThread(cur.Id).Messages;
+            if (thread.Count == 0)
+            {
+                thread = _currentViews.Select((mv, i) => new MessageNode
+                {
+                    ChatId = cur.Id, NodeId = $"{cur.Id}-seq-{i}",
+                    Role = mv.Role, TimestampMs = nowMs + i,
+                    Text = mv.Text, Thinking = mv.Thinking, ToolsSummary = mv.Tools,
+                    ContentHash = VaultStore.Sha256Hex(mv.Text)
+                }).ToList();
+                _vault.UpsertSessionGraph(cur.Id, "", cur.Title, nowMs, nowMs, nowMs, thread.LastOrDefault()?.NodeId, thread, Path.GetFileName(_dir));
+            }
+
+            var outReply = await FollowUpService.AskFollowUpAsync(
+                cur.Id, cur.Title, thread, prompt, provider, LocalSecretVault.LoadSettings(), prepared);
+
+            if (!outReply.OpenedInBrowserOnly)
+            {
+                _vault.AppendFollowUpExchange(
+                    cur.Id, null, prompt, outReply.ReplyText, outReply.ProviderBadge,
+                    isVoice ? MessageOriginKind.VoiceTurn : MessageOriginKind.LocalFollowUp,
+                    extraAtts, outReply.Provenance);
+                Show(cur);
+                if (isVoice) PlatformVoiceController.SpeakText(outReply.ReplyText);
+            }
+            _status.Text = $"✓ Answered by {outReply.ProviderBadge}";
+        }
+        catch (MissingGeminiKeyException)
+        {
+            _status.Text = "Opening 2-Click Google Gemini Setup / Signed-In Web Companion…";
+            await OpenGeminiHubAsync(prompt);
+        }
+        catch (Exception ex)
+        {
+            _status.Text = "⚠ " + ex.Message;
+        }
+    }
+
+    private async Task OpenGeminiHubAsync(string? pendingPrompt)
+    {
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var dlg = new GeminiHubDialog(_vault, pendingPrompt, () =>
+        {
+            MergeVaultOnlySessionsIntoAll();
+            _leftCalendar.RefreshActiveDays(_vault.ActiveDays());
+            RebuildSourceFilterOptions();
+            _head.Text = $"Your chats ({_all.Count})";
+            RefreshList();
+        });
+        if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+    }
+
+    private async Task OpenZCodeHubAsync()
+    {
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var dlg = new ZCodeHubDialog(_vault, () =>
+        {
+            MergeVaultOnlySessionsIntoAll();
+            _leftCalendar.RefreshActiveDays(_vault.ActiveDays());
+            RebuildSourceFilterOptions();
+            _head.Text = $"Your chats ({_all.Count})";
+            RefreshList();
+        });
+        if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+    }
+
+    private async Task OpenConciergeAsync()
+    {
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var dlg = new ConciergeDialog(
+            _conciergeDriveEnabled,
+            on =>
+            {
+                _conciergeDriveEnabled = on;
+                _conciergeBtn.Content = on ? "🛞 Concierge (ON)" : "✨ Concierge";
+            },
+            act => ExecuteConciergeAction(act),
+            UndoLastConciergeAction,
+            () => _conciergeUndo.Count > 0);
+        if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+    }
+
+    internal void ExecuteConciergeAction(ConciergePlannedAction act)
+    {
+        _conciergeUndo.Push((act.SummaryLabel, _search.Text ?? "", _leftCalendar.SelectedDay, _leftCalendar.Mode, _activeSourceFilter));
+        switch (act.Kind)
+        {
+            case ConciergeActionKind.ShowAll:
+                _search.Text = "";
+                _activeSourceFilter = "__all__";
+                _leftCalendar.SetDateAndMode(null, TimeTravelMode.OnThisDay, notify: true);
+                break;
+            case ConciergeActionKind.SearchVault:
+                _search.Text = act.QueryOrPrompt ?? "";
+                RefreshList();
+                break;
+            case ConciergeActionKind.TravelToDate:
+                _leftCalendar.SetDateAndMode(act.TargetDate, act.TravelMode, notify: true);
+                break;
+            case ConciergeActionKind.ClearDateFilter:
+                _leftCalendar.SetDateAndMode(null, _leftCalendar.Mode, notify: true);
+                break;
+            case ConciergeActionKind.OpenGeminiSetup or ConciergeActionKind.OpenGeminiSync:
+                _ = OpenGeminiHubAsync(null);
+                break;
+            case ConciergeActionKind.OpenZCodeImport or ConciergeActionKind.OpenZCodeExport:
+                _ = OpenZCodeHubAsync();
+                break;
+            case ConciergeActionKind.OpenCherryPickWorkbench or ConciergeActionKind.CherryPickRecent:
+                _ = OpenCherryPickWorkbenchAsync();
+                break;
+            case ConciergeActionKind.OpenCompactChat:
+                _ = OpenCompactDialogAsync();
+                break;
+            case ConciergeActionKind.SendFollowUpExternal:
+                if (!string.IsNullOrWhiteSpace(act.QueryOrPrompt))
+                {
+                    _composerInput.Text = act.QueryOrPrompt;
+                    _ = SendComposerFollowUpAsync(isVoice: false);
+                }
+                break;
+        }
+        _status.Text = $"✓ Concierge: {act.SummaryLabel}";
+    }
+
+    internal void UndoLastConciergeAction()
+    {
+        if (!_conciergeUndo.TryPop(out var prev)) return;
+        _search.Text = prev.Search;
+        _activeSourceFilter = prev.SrcFilter;
+        _leftCalendar.SetDateAndMode(prev.Day, prev.Mode, notify: true);
+        RefreshList();
+        _status.Text = $"↶ Undid: {prev.Desc}";
+    }
+
+    private async Task OpenCherryPickWorkbenchAsync()
+    {
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var dlg = new CherryPickWorkbenchDialog(_vault, _cherryPickBasket, _ =>
+        {
+            UpdateCherryPickButtonBadge();
+            if (_current is { } cur) Show(cur);
+        });
+        if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
+        UpdateCherryPickButtonBadge();
+    }
+
+    private async Task OpenCompactDialogAsync()
+    {
+        if (_current is not { } cur) return;
+        var owner = TopLevel.GetTopLevel(this) as Window;
+        var msgs = _vault.FetchConversationThread(cur.Id).Messages;
+        if (msgs.Count == 0)
+        {
+            msgs = _currentViews.Select((mv, i) => new MessageNode
+            {
+                ChatId = cur.Id, NodeId = $"{cur.Id}-seq-{i}",
+                Role = mv.Role, TimestampMs = 0, Text = mv.Text,
+                Thinking = mv.Thinking, ToolsSummary = mv.Tools, ContentHash = ""
+            }).ToList();
+        }
+        var src = new ConversationCompactor.SourceChat(cur.Id, cur.Title, cur.UpdatedText, msgs);
+        var dlg = new CompactChatDialog(new List<ConversationCompactor.SourceChat> { src });
+        if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
     }
 
     private static void TryOpen(string full, bool reveal)

@@ -80,10 +80,11 @@ internal static class Ui
 
     // ---- tiny builders so call sites stay readable ------------------------
 
-    public static TextBlock Txt(string text, double size, Color? fg = null) => new()
+    public static TextBlock Txt(string text, double size, Color? fg = null, bool bold = false) => new()
     {
         Text = text, FontSize = size, TextWrapping = TextWrapping.Wrap,
         Foreground = Brush(fg ?? Text),
+        FontWeight = bold ? FontWeight.Bold : FontWeight.Normal,
     };
 
     /// <summary>Map any failure to plain words + the next step. The technical
