@@ -145,6 +145,12 @@ struct ZaiChatRecoveryMacApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
 
+                Button("Find in Current Chat…") {
+                    appState.openInChatSearch()
+                }
+                .keyboardShortcut("f", modifiers: [.command])
+                .disabled(appState.activeSessionId == nil)
+
                 Button("Travel to Any Day…") {
                     appState.showCalendarPopover.toggle()
                 }

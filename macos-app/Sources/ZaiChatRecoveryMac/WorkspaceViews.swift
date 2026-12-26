@@ -146,6 +146,18 @@ final class WorkspaceAppState {
     var scrollToNodeId: String? = nil
     var branchFromNode: MessageNode? = nil
 
+    // In-Chat Keyword & Semantic Search + Auto-Search Jump Target (from Clips / Search / Provenance)
+    var pendingJumpTarget: ChatJumpTarget? = nil
+    var showInChatSearchBar: Bool = false
+    var inChatSearchQuery: String = ""
+    var inChatSearchMode: SearchMatchMode = .hybrid
+    var inChatSearchSpeaker: SearchSpeakerFilter = .all
+    var inChatMatches: [InChatMatch] = []
+    var activeInChatMatchIndex: Int = 0
+    var focusedJumpNodeId: String? = nil
+    var focusedJumpOriginLabel: String? = nil
+    var focusedJumpAttachmentId: String? = nil
+
     // Gemini Continuation & In-App Concierge State
     var pendingGeminiContinuation: PendingGeminiContinuation? = nil
     var conciergeDriveEnabled: Bool = UserDefaults.standard.bool(forKey: "conciergeDriveEnabled") {
@@ -228,12 +240,24 @@ final class WorkspaceAppState {
     }
 
     func selectSession(_ chatId: String?, jumpToNode: String? = nil, revision: ChatRevision? = nil) {
+        let switchedChat = (activeSessionId != chatId)
         activeSessionId = chatId
         if let chatId {
             selectedSessionIds = [chatId]
             inspectedRevision = revision
             branchFromNode = nil
             reloadActiveConversation(chatId: chatId, overrideRevision: revision)
+            if switchedChat {
+                focusedJumpNodeId = jumpToNode
+                focusedJumpOriginLabel = nil
+                focusedJumpAttachmentId = nil
+                if showInChatSearchBar && !inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    performInChatSearch(preferringNodeId: jumpToNode)
+                } else {
+                    inChatMatches = []
+                    activeInChatMatchIndex = 0
+                }
+            }
             if let jumpToNode {
                 scrollToNodeId = jumpToNode
             }
@@ -242,7 +266,135 @@ final class WorkspaceAppState {
             currentNodeDAG = [:]
             currentRevisions = []
             inspectedRevision = nil
+            inChatMatches = []
+            focusedJumpNodeId = nil
         }
+    }
+
+    // MARK: In-Chat Keyword/Semantic Search & Mount-Safe Auto-Search Jump
+
+    func openInChatSearch(prefill: String? = nil, mode: SearchMatchMode? = nil) {
+        showInChatSearchBar = true
+        if let mode { inChatSearchMode = mode }
+        if let prefill {
+            inChatSearchQuery = prefill
+        }
+        performInChatSearch()
+    }
+
+    func performInChatSearch(preferringNodeId: String? = nil) {
+        let q = inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            inChatMatches = []
+            activeInChatMatchIndex = 0
+            return
+        }
+        let matches = InChatSearchEngine.search(
+            in: currentMessages,
+            query: q,
+            mode: inChatSearchMode,
+            speaker: inChatSearchSpeaker
+        )
+        inChatMatches = matches
+        if matches.isEmpty {
+            activeInChatMatchIndex = 0
+            return
+        }
+        if let pref = preferringNodeId,
+           let idx = matches.firstIndex(where: { $0.nodeId == pref }) {
+            activeInChatMatchIndex = idx
+        } else if activeInChatMatchIndex >= matches.count {
+            activeInChatMatchIndex = 0
+        }
+        let active = matches[activeInChatMatchIndex]
+        focusedJumpNodeId = active.nodeId
+        if let attId = active.matchedAttachmentId {
+            focusedJumpAttachmentId = attId
+        }
+        scrollToNodeId = active.nodeId
+    }
+
+    func stepInChatMatch(delta: Int) {
+        guard !inChatMatches.isEmpty else { return }
+        let count = inChatMatches.count
+        activeInChatMatchIndex = (activeInChatMatchIndex + delta % count + count) % count
+        let target = inChatMatches[activeInChatMatchIndex]
+        focusedJumpNodeId = target.nodeId
+        focusedJumpAttachmentId = target.matchedAttachmentId
+        if let activeChat = activeSessionId {
+            pendingJumpTarget = ChatJumpTarget(
+                chatId: activeChat,
+                nodeId: target.nodeId,
+                autoSearchPhrase: inChatSearchQuery,
+                matchMode: inChatSearchMode,
+                highlightAttachmentId: target.matchedAttachmentId,
+                originLabel: focusedJumpOriginLabel
+            )
+        }
+        scrollToNodeId = target.nodeId
+    }
+
+    func clearInChatSearch() {
+        showInChatSearchBar = false
+        inChatSearchQuery = ""
+        inChatMatches = []
+        activeInChatMatchIndex = 0
+        focusedJumpNodeId = nil
+        focusedJumpOriginLabel = nil
+        focusedJumpAttachmentId = nil
+    }
+
+    /// Navigates from any Clip item, Search hit, or Provenance chip directly to the original chat,
+    /// auto-opening Find-in-Chat with the matched phrase, scrolling reliably on mount, and highlighting inline.
+    func jumpToChat(
+        chatId: String,
+        nodeId: String?,
+        autoSearchPhrase: String?,
+        matchMode: SearchMatchMode = .hybrid,
+        highlightAttachmentId: String? = nil,
+        originLabel: String? = nil
+    ) {
+        if case .savedClip = sidebarSelection {
+            sidebarSelection = .allChats
+        } else if sidebarSelection == .allAttachmentsLibrary {
+            sidebarSelection = .allChats
+        }
+
+        // Load conversation first so `currentMessages` is populated before running in-chat search
+        activeSessionId = chatId
+        selectedSessionIds = [chatId]
+        inspectedRevision = nil
+        branchFromNode = nil
+        reloadActiveConversation(chatId: chatId)
+
+        let cleanPhrase = autoSearchPhrase?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        focusedJumpNodeId = nodeId
+        focusedJumpOriginLabel = originLabel
+        focusedJumpAttachmentId = highlightAttachmentId
+
+        if !cleanPhrase.isEmpty {
+            showInChatSearchBar = true
+            inChatSearchQuery = cleanPhrase
+            inChatSearchMode = matchMode
+            inChatSearchSpeaker = .all
+            performInChatSearch(preferringNodeId: nodeId)
+        } else {
+            inChatMatches = []
+            activeInChatMatchIndex = 0
+        }
+
+        let resolvedNodeId = nodeId
+            ?? (inChatMatches.indices.contains(activeInChatMatchIndex) ? inChatMatches[activeInChatMatchIndex].nodeId : nil)
+        focusedJumpNodeId = resolvedNodeId
+        scrollToNodeId = resolvedNodeId
+        pendingJumpTarget = ChatJumpTarget(
+            chatId: chatId,
+            nodeId: resolvedNodeId,
+            autoSearchPhrase: cleanPhrase.isEmpty ? nil : cleanPhrase,
+            matchMode: matchMode,
+            highlightAttachmentId: highlightAttachmentId,
+            originLabel: originLabel
+        )
     }
 
     func reloadActiveConversation(chatId: String, overrideRevision: ChatRevision? = nil) {
@@ -996,23 +1148,49 @@ final class WorkspaceAppState {
         hits: [SearchHit],
         query: String,
         filter: SearchFilter,
-        includeTurnAttachments: Bool
+        includeTurnAttachments: Bool,
+        captureScope: ClipCaptureScope = .wholeConversationAutoPruned,
+        prunePreset: ClipPrunePreset = .topicFocused,
+        precomputedItems: [ClipItem]? = nil
     ) -> SavedClip? {
         let clipId = "clip|\(UUID().uuidString.lowercased())"
-        let items = ClipBuilder.itemsFromSearchHits(
-            hits,
-            clipId: clipId,
-            query: query,
-            includeTurnAttachments: includeTurnAttachments,
-            vault: vault
-        )
-        guard !items.isEmpty else { return nil }
+        let rawItems: [ClipItem]
+        if let precomputedItems {
+            rawItems = precomputedItems.enumerated().map { (idx, it) in
+                var copy = it
+                copy.clipId = clipId
+                copy.position = idx
+                return copy
+            }
+        } else if captureScope == .wholeConversationAutoPruned {
+            let userOnly = filter.speaker == .userOnly || filter.speaker == .userAndFiles
+            rawItems = ConversationChatterPruner.buildWholeConversationClipItems(
+                from: hits,
+                clipId: clipId,
+                query: query,
+                preset: prunePreset,
+                userSaidOnly: userOnly,
+                includeTurnAttachments: includeTurnAttachments,
+                vault: vault
+            )
+        } else {
+            rawItems = ClipBuilder.itemsFromSearchHits(
+                hits,
+                clipId: clipId,
+                query: query,
+                includeTurnAttachments: includeTurnAttachments,
+                vault: vault
+            )
+        }
+        guard !rawItems.isEmpty else { return nil }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let trimmedQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let recipe: ClipQueryRecipe? = trimmedQ.isEmpty ? nil : ClipQueryRecipe(
             queries: [trimmedQ],
             filter: filter,
-            includeUserAttachments: includeTurnAttachments
+            includeUserAttachments: includeTurnAttachments,
+            captureScope: captureScope,
+            prunePreset: prunePreset
         )
         let clip = SavedClip(
             id: clipId,
@@ -1025,7 +1203,7 @@ final class WorkspaceAppState {
             isPinned: false,
             createdAtMs: nowMs,
             updatedAtMs: nowMs,
-            items: items,
+            items: rawItems,
             runCount: 0
         )
         do {
@@ -1042,11 +1220,22 @@ final class WorkspaceAppState {
         title: String,
         notes: String = "",
         defaultPrompt: String = "",
-        overrideBasket: [CherryPickItem]? = nil
+        overrideBasket: [CherryPickItem]? = nil,
+        precomputedItems: [ClipItem]? = nil
     ) -> SavedClip? {
-        let sourceBasket = overrideBasket ?? cherryPickBasket
         let clipId = "clip|\(UUID().uuidString.lowercased())"
-        let items = ClipBuilder.itemsFromCherryPickBasket(sourceBasket, clipId: clipId, vault: vault)
+        let items: [ClipItem]
+        if let precomputedItems {
+            items = precomputedItems.enumerated().map { (idx, it) in
+                var copy = it
+                copy.clipId = clipId
+                copy.position = idx
+                return copy
+            }
+        } else {
+            let sourceBasket = overrideBasket ?? cherryPickBasket
+            items = ClipBuilder.itemsFromCherryPickBasket(sourceBasket, clipId: clipId, vault: vault)
+        }
         guard !items.isEmpty else { return nil }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let clip = SavedClip(
@@ -1509,7 +1698,13 @@ struct RootWorkspaceView: View {
                                     .first(where: { $0.session.id == only })
                                 state.selectSession(only, jumpToNode: match?.jumpToNodeId, revision: match?.revisionAtDay)
                             } else if let hit = searchLookup[only] {
-                                state.selectSession(only, jumpToNode: hit.matchedNodeId)
+                                state.jumpToChat(
+                                    chatId: only,
+                                    nodeId: hit.matchedNodeId,
+                                    autoSearchPhrase: state.searchQuery,
+                                    matchMode: state.searchFilter.mode,
+                                    originLabel: "Search Match"
+                                )
                             } else {
                                 state.selectSession(only)
                             }
@@ -2136,6 +2331,123 @@ private struct ConversationCanvasView: View {
                 Divider()
             }
 
+            // Inline Find-in-Chat Bar (Keyword + Sentence-Level Semantic Search & Auto-Search from Clips)
+            if state.showInChatSearchBar {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    TextField("Find keyword or meaning in this chat…", text: $state.inChatSearchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .onSubmit {
+                            if state.inChatMatches.isEmpty {
+                                state.performInChatSearch()
+                            } else {
+                                state.stepInChatMatch(delta: 1)
+                            }
+                        }
+                        .onChange(of: state.inChatSearchQuery) { _, _ in
+                            state.performInChatSearch(preferringNodeId: state.focusedJumpNodeId)
+                        }
+
+                    // Match Counter + Prev/Next Stepper
+                    if !state.inChatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if state.inChatMatches.isEmpty {
+                            Text("0 matches")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("\(state.activeInChatMatchIndex + 1) of \(state.inChatMatches.count)")
+                                .font(.caption2.monospacedDigit().weight(.medium))
+                                .foregroundStyle(.primary)
+                        }
+
+                        HStack(spacing: 2) {
+                            Button {
+                                state.stepInChatMatch(delta: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(state.inChatMatches.isEmpty)
+                            .help("Previous match in chat")
+
+                            Button {
+                                state.stepInChatMatch(delta: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(state.inChatMatches.isEmpty)
+                            .help("Next match in chat")
+                        }
+                    }
+
+                    // Match Mode (Exact + Meaning / Exact / Meaning)
+                    Picker("Mode", selection: $state.inChatSearchMode) {
+                        ForEach(SearchMatchMode.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 132)
+                    .controlSize(.small)
+                    .onChange(of: state.inChatSearchMode) { _, _ in
+                        state.performInChatSearch(preferringNodeId: state.focusedJumpNodeId)
+                    }
+
+                    // Speaker Scope (All / What I Said / AI / Files)
+                    Picker("Speaker", selection: $state.inChatSearchSpeaker) {
+                        ForEach(SearchSpeakerFilter.allCases) { sp in
+                            Text(sp.rawValue).tag(sp)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 122)
+                    .controlSize(.small)
+                    .onChange(of: state.inChatSearchSpeaker) { _, _ in
+                        state.performInChatSearch(preferringNodeId: state.focusedJumpNodeId)
+                    }
+
+                    // One-Click Save In-Chat Matches as a Pruned Clip
+                    if !state.inChatMatches.isEmpty {
+                        Button {
+                            let hits = InChatSearchEngine.buildSearchHits(
+                                from: state.inChatMatches,
+                                in: session,
+                                messages: state.currentMessages
+                            )
+                            var flt = SearchFilter()
+                            flt.mode = state.inChatSearchMode
+                            flt.speaker = state.inChatSearchSpeaker
+                            state.activeSheet = .saveClipFromHits(hits, state.inChatSearchQuery, flt)
+                        } label: {
+                            Label("Save Clip…", systemImage: "bookmark.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .help("Save this chat with matched turns highlighted & unnecessary chatter pruned as a reusable Clip")
+                    }
+
+                    Button {
+                        state.clearInChatSearch()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Close Find-in-Chat bar")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Color.accentColor.opacity(0.06))
+                Divider()
+            }
+
             // Scrollable Message Stream (or Quick Visual Capture Starter when session is brand-new)
             if state.currentMessages.isEmpty {
                 VStack(spacing: 16) {
@@ -2203,12 +2515,31 @@ private struct ConversationCanvasView: View {
                         .padding(.vertical, 18)
                     }
                     .textSelection(.enabled)
-                    .onChange(of: state.scrollToNodeId) { _, target in
-                        if let target {
+                    .task(id: state.pendingJumpTarget?.id) {
+                        guard let target = state.pendingJumpTarget,
+                              target.chatId == session.id,
+                              let targetNode = target.nodeId else { return }
+                        // Yield briefly so LazyVStack materializes target rows after mounting from SavedClipDetailView
+                        try? await Task.sleep(for: .milliseconds(70))
+                        await MainActor.run {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(targetNode, anchor: .center)
+                            }
+                            if state.scrollToNodeId == targetNode {
+                                state.scrollToNodeId = nil
+                            }
+                        }
+                    }
+                    .task(id: state.scrollToNodeId) {
+                        guard let target = state.scrollToNodeId else { return }
+                        try? await Task.sleep(for: .milliseconds(40))
+                        await MainActor.run {
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 proxy.scrollTo(target, anchor: .center)
                             }
-                            state.scrollToNodeId = nil
+                            if state.scrollToNodeId == target {
+                                state.scrollToNodeId = nil
+                            }
                         }
                     }
                 }
@@ -2223,6 +2554,18 @@ private struct ConversationCanvasView: View {
         .navigationSubtitle("\(state.currentMessages.count) messages · \(session.savedAttachmentCount) saved files\(session.revisionCount > 1 ? " · \(session.revisionCount) versions" : "")")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    if state.showInChatSearchBar {
+                        state.clearInChatSearch()
+                    } else {
+                        state.openInChatSearch()
+                    }
+                } label: {
+                    Label("Find in Chat", systemImage: "magnifyingglass")
+                }
+                .tint(state.showInChatSearchBar ? .accentColor : nil)
+                .help("Search keywords or meaning inside this conversation (⌘F)")
+
                 Button {
                     state.activeSheet = .concierge
                 } label: {
@@ -2312,6 +2655,27 @@ private struct MessageBubbleView: View {
     @ViewState private var showPreviousEdit = false
     @ViewState private var copiedCodeIndex: Int? = nil
 
+    private var nodeMatches: [InChatMatch] {
+        state.inChatMatches.filter { $0.nodeId == message.nodeId }
+    }
+
+    private var activeFocusedMatch: InChatMatch? {
+        guard state.inChatMatches.indices.contains(state.activeInChatMatchIndex) else { return nil }
+        let m = state.inChatMatches[state.activeInChatMatchIndex]
+        return m.nodeId == message.nodeId ? m : nil
+    }
+
+    private var isFocusedJumpBubble: Bool {
+        activeFocusedMatch != nil || state.focusedJumpNodeId == message.nodeId
+    }
+
+    private var primarySemanticSentence: String? {
+        if let active = activeFocusedMatch, active.kind == .semanticSentence {
+            return active.matchedPhrase
+        }
+        return nodeMatches.first(where: { $0.kind == .semanticSentence })?.matchedPhrase
+    }
+
     var body: some View {
         HStack {
             if message.isUser { Spacer(minLength: 48) }
@@ -2346,6 +2710,29 @@ private struct MessageBubbleView: View {
                         diffPillView
                     } else if case .alternateBranch(let idx, let total, let siblings) = badge {
                         branchSwitcher(index: idx, total: total, siblings: siblings)
+                    }
+
+                    if isFocusedJumpBubble, let origin = state.focusedJumpOriginLabel, !origin.isEmpty {
+                        Label(origin, systemImage: "scope")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.20), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else if let sem = nodeMatches.first(where: { $0.kind == .semanticSentence }), let score = sem.semanticScore {
+                        Text("Related meaning · \(Int(round(score * 100)))%")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.mint.opacity(0.22), in: Capsule())
+                            .foregroundStyle(.teal)
+                    } else if let attHit = nodeMatches.first(where: { $0.kind == .attachmentText }) {
+                        Label("Matched in \(attHit.matchedAttachmentName ?? "file")", systemImage: "doc.text.magnifyingglass")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.orange)
                     }
 
                     Spacer(minLength: 4)
@@ -2462,7 +2849,7 @@ private struct MessageBubbleView: View {
             .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 12))
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
-                    .stroke(bubbleBorderColor, lineWidth: 1)
+                    .stroke(bubbleBorderColor, lineWidth: isFocusedJumpBubble ? 2.2 : 1)
             )
 
             if !message.isUser { Spacer(minLength: 48) }
@@ -2472,10 +2859,22 @@ private struct MessageBubbleView: View {
     @ViewBuilder
     private var segmentsView: some View {
         let segments = ConversationCompactor.splitMarkdownSegments(message.text)
+        let activeQuery = state.showInChatSearchBar ? state.inChatSearchQuery : ""
+        let semSent = primarySemanticSentence
+        let hasHighlight = !activeQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || semSent != nil
         ForEach(segments.indices, id: \.self) { idx in
             let seg = segments[idx]
             if seg.isCode {
-                codeSegmentCard(idx: idx, language: seg.language, code: seg.text)
+                codeSegmentCard(idx: idx, language: seg.language, code: seg.text, highlightQuery: hasHighlight ? activeQuery : "")
+            } else if hasHighlight {
+                Text(InChatSearchEngine.highlightedAttributedString(
+                    for: seg.text,
+                    query: activeQuery,
+                    semanticSentence: semSent,
+                    isFocusedBubble: isFocusedJumpBubble
+                ))
+                .font(.system(size: 14.5 * state.textScaleMultiplier))
+                .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(seg.text)
                     .font(.system(size: 14.5 * state.textScaleMultiplier))
@@ -2484,7 +2883,7 @@ private struct MessageBubbleView: View {
         }
     }
 
-    private func codeSegmentCard(idx: Int, language: String, code: String) -> some View {
+    private func codeSegmentCard(idx: Int, language: String, code: String, highlightQuery: String = "") -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(language.isEmpty ? "code" : language)
@@ -2523,9 +2922,20 @@ private struct MessageBubbleView: View {
             .background(Color.primary.opacity(0.05))
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(code)
+                if !highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(InChatSearchEngine.highlightedAttributedString(
+                        for: code,
+                        query: highlightQuery,
+                        semanticSentence: nil,
+                        isFocusedBubble: isFocusedJumpBubble
+                    ))
                     .font(.system(size: 12.5 * state.textScaleMultiplier, design: .monospaced))
                     .padding(10)
+                } else {
+                    Text(code)
+                        .font(.system(size: 12.5 * state.textScaleMultiplier, design: .monospaced))
+                        .padding(10)
+                }
             }
         }
         .background(Color(nsColor: .textBackgroundColor).opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
@@ -2545,6 +2955,12 @@ private struct MessageBubbleView: View {
     }
 
     private var bubbleBackground: Color {
+        if isFocusedJumpBubble {
+            return Color.orange.opacity(0.09)
+        }
+        if !nodeMatches.isEmpty {
+            return Color.yellow.opacity(0.07)
+        }
         if message.isUser {
             return Color.accentColor.opacity(0.11)
         }
@@ -2552,6 +2968,12 @@ private struct MessageBubbleView: View {
     }
 
     private var bubbleBorderColor: Color {
+        if isFocusedJumpBubble {
+            return Color.orange.opacity(0.85)
+        }
+        if !nodeMatches.isEmpty {
+            return Color.yellow.opacity(0.65)
+        }
         if showDiffHighlight {
             switch badge {
             case .addedInRevision: return Color.green.opacity(0.45)
@@ -2715,7 +3137,21 @@ private struct InlineAttachmentCard: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+            .background(
+                (state.focusedJumpAttachmentId == attachment.id || state.inChatMatches.contains(where: { $0.matchedAttachmentId == attachment.id }))
+                    ? Color.orange.opacity(0.14)
+                    : Color.primary.opacity(0.04),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(
+                        (state.focusedJumpAttachmentId == attachment.id || state.inChatMatches.contains(where: { $0.matchedAttachmentId == attachment.id }))
+                            ? Color.orange.opacity(0.85)
+                            : Color.clear,
+                        lineWidth: 1.5
+                    )
+            )
         }
         .task(id: fileURL) {
             if attachment.category == .image, let url = fileURL {
@@ -3315,7 +3751,14 @@ struct ProvenanceAttributionCard: View {
                 if let chatId = src.sourceChatId, !chatId.isEmpty, state.vault.fetchSession(id: chatId) != nil {
                     Button("Jump to Source Conversation") {
                         inspectedSource = nil
-                        state.selectSession(chatId, jumpToNode: src.sourceNodeId)
+                        let anchor = ClipBuilder.extractAnchorPhrase(from: src.excerptPreview) ?? src.label
+                        state.jumpToChat(
+                            chatId: chatId,
+                            nodeId: src.sourceNodeId,
+                            autoSearchPhrase: anchor,
+                            matchMode: .hybrid,
+                            originLabel: "Source [\(src.tag)]"
+                        )
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)

@@ -411,7 +411,11 @@ final class VaultStore: @unchecked Sendable {
                 attachment_category TEXT,
                 attachment_sha256 TEXT,
                 local_file_path TEXT,
-                is_included INTEGER NOT NULL DEFAULT 1
+                is_included INTEGER NOT NULL DEFAULT 1,
+                turn_index INTEGER NOT NULL DEFAULT -1,
+                is_direct_hit INTEGER NOT NULL DEFAULT 0,
+                topic_segment_id INTEGER NOT NULL DEFAULT 0,
+                prune_reason TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_clip_items_clip ON clip_items(clip_id, position ASC);
 
@@ -434,6 +438,10 @@ final class VaultStore: @unchecked Sendable {
             try? exec("ALTER TABLE sessions ADD COLUMN workspace_path TEXT;")
             try? exec("ALTER TABLE sessions ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';")
             try? exec("ALTER TABLE message_embeddings ADD COLUMN role TEXT NOT NULL DEFAULT '';")
+            try? exec("ALTER TABLE clip_items ADD COLUMN turn_index INTEGER NOT NULL DEFAULT -1;")
+            try? exec("ALTER TABLE clip_items ADD COLUMN is_direct_hit INTEGER NOT NULL DEFAULT 0;")
+            try? exec("ALTER TABLE clip_items ADD COLUMN topic_segment_id INTEGER NOT NULL DEFAULT 0;")
+            try? exec("ALTER TABLE clip_items ADD COLUMN prune_reason TEXT;")
         }
     }
 
@@ -1955,15 +1963,17 @@ final class VaultStore: @unchecked Sendable {
                 id, clip_id, position, item_kind, chat_id, chat_title, node_id, role, speaker_label,
                 timestamp_ms, source_query, match_source, language, original_text, edited_text,
                 transcribed_text, attachment_id, attachment_name, attachment_mime, attachment_category,
-                attachment_sha256, local_file_path, is_included
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                attachment_sha256, local_file_path, is_included,
+                turn_index, is_direct_hit, topic_segment_id, prune_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, binds: [
                 item.id, clipId, position, item.kind.rawValue, item.chatId, item.chatTitle,
                 item.nodeId, item.role, item.speakerLabel, item.timestampMs, item.sourceQuery,
                 item.matchSource, item.language, item.originalText, item.editedText,
                 item.transcribedText, item.attachmentId, item.attachmentName, item.attachmentMime,
                 item.attachmentCategoryRaw, item.attachmentSha256, item.localFilePath,
-                item.isIncluded ? 1 : 0
+                item.isIncluded ? 1 : 0,
+                item.turnIndex, item.isDirectHit ? 1 : 0, item.topicSegmentId, item.pruneReason
             ])
     }
 
@@ -2029,7 +2039,8 @@ final class VaultStore: @unchecked Sendable {
             SELECT id, clip_id, position, item_kind, chat_id, chat_title, node_id, role, speaker_label,
                    timestamp_ms, source_query, match_source, language, original_text, edited_text,
                    transcribed_text, attachment_id, attachment_name, attachment_mime, attachment_category,
-                   attachment_sha256, local_file_path, is_included
+                   attachment_sha256, local_file_path, is_included,
+                   turn_index, is_direct_hit, topic_segment_id, prune_reason
             FROM clip_items WHERE clip_id = ? ORDER BY position ASC;
             """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -2060,7 +2071,11 @@ final class VaultStore: @unchecked Sendable {
                 attachmentCategoryRaw: colOptString(stmt, 19),
                 attachmentSha256: colOptString(stmt, 20),
                 localFilePath: colOptString(stmt, 21),
-                isIncluded: sqlite3_column_int(stmt, 22) != 0
+                isIncluded: sqlite3_column_int(stmt, 22) != 0,
+                turnIndex: Int(sqlite3_column_int(stmt, 23)),
+                isDirectHit: sqlite3_column_int(stmt, 24) != 0,
+                topicSegmentId: Int(sqlite3_column_int(stmt, 25)),
+                pruneReason: colOptString(stmt, 26)
             ))
         }
         return out
@@ -2406,8 +2421,10 @@ final class VaultStore: @unchecked Sendable {
         for node in nodes where !node.text.isEmpty {
             try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, ?, 'message', ?, ?);",
                     binds: [chatId, node.nodeId, title, node.text])
-            let combined = "\(title): \(node.text)"
-            if let vec = LocalSemanticEmbedder.embed(combined) {
+            // Embed the turn's own text directly (chat title already has its own `|title` vector) so
+            // short filler turns or off-topic tangents never inherit the chat title's semantic vector.
+            if node.text.trimmingCharacters(in: .whitespacesAndNewlines).count >= 16,
+               let vec = LocalSemanticEmbedder.embed(node.text) {
                 let snip = String(node.text.replacingOccurrences(of: "\n", with: " ").prefix(180))
                 try saveEmbeddingLocked(chunkId: "\(chatId)|\(node.nodeId)", chatId: chatId, nodeId: node.nodeId, timestampMs: node.timestampMs, snippet: snip, vector: vec, role: node.role)
             }

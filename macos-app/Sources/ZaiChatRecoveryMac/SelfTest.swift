@@ -956,10 +956,10 @@ enum MacVaultSelfTest {
                     }
                 }
 
-                // Verify SQLite round-trip reload
+                // Verify SQLite round-trip reload (whole-chat capture preserves AI turn as unchecked pruned item + 4 included user/file items)
                 let reloadedClip = vault.fetchClip(id: savedClipId)
-                check(reloadedClip?.items.count == 4 && reloadedClip?.transcribedFileCount == 2,
-                      "SQLite round-trip lost clip items or transcribed text (items=\(reloadedClip?.items.count ?? -1), transcribed=\(reloadedClip?.transcribedFileCount ?? -1))")
+                check(reloadedClip?.includedItems.count == 4 && reloadedClip?.prunedItemCount == 1 && reloadedClip?.transcribedFileCount == 2,
+                      "SQLite round-trip lost clip items or transcribed text (included=\(reloadedClip?.includedItems.count ?? -1), pruned=\(reloadedClip?.prunedItemCount ?? -1), transcribed=\(reloadedClip?.transcribedFileCount ?? -1))")
 
                 // Verify Privacy Scrubber + Multi-Format Export + Provider Assembly + Portable Folder Bundle
                 if let rc = reloadedClip {
@@ -1087,6 +1087,244 @@ enum MacVaultSelfTest {
                     }
                 }
                 report.append("14. Message-level search, 'What I Said' filter, Photo/PDF OCR transcription & Saved Clips: OK")
+            }
+
+            // 15. Whole-Conversation Canonical Ordering & On-Device Chatter Pruning (Reviewable OFF Checkmarks + Gap Markers)
+            do {
+                let pChatId = "chat-prune-order"
+                let t0 = MessageNode(
+                    chatId: pChatId, nodeId: "p0", parentId: nil, childrenIds: ["p1"],
+                    role: "USER", timestampMs: dec25Ms + 10_000,
+                    text: "Goal: plan our home battery backup project with a strict budget under $12,000.",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("p0"), attachments: []
+                )
+                let t1 = MessageNode(
+                    chatId: pChatId, nodeId: "p1", parentId: "p0", childrenIds: ["p2"],
+                    role: "USER", timestampMs: dec25Ms + 11_000,
+                    text: "ok thanks!",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("p1"), attachments: []
+                )
+                let t2 = MessageNode(
+                    chatId: pChatId, nodeId: "p2", parentId: "p1", childrenIds: ["p3"],
+                    role: "USER", timestampMs: dec25Ms + 12_000,
+                    text: "Totally unrelated question: how do I boil spaghetti al dente with roasted garlic and parmesan cheese?",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("p2"), attachments: []
+                )
+                let t3 = MessageNode(
+                    chatId: pChatId, nodeId: "p3", parentId: "p2", childrenIds: ["p4"],
+                    role: "ASSISTANT", timestampMs: dec25Ms + 13_000,
+                    text: "Salt the boiling water generously, cook pasta 8 minutes, toss with garlic olive oil and parmesan.",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "glm-5",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("p3"), attachments: []
+                )
+                let t4 = MessageNode(
+                    chatId: pChatId, nodeId: "p4", parentId: "p3", childrenIds: ["p5"],
+                    role: "USER", timestampMs: dec25Ms + 14_000,
+                    text: "Compare Powerwall and Enphase lithium battery storage pricing for our backup panel.",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("p4"), attachments: []
+                )
+                let t5 = MessageNode(
+                    chatId: pChatId, nodeId: "p5", parentId: "p4", childrenIds: ["p6"],
+                    role: "ASSISTANT", timestampMs: dec25Ms + 15_000,
+                    text: "Powerwall 3 runs ~$11,500 installed; Enphase IQ 5P is modular around $10,800.",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "glm-5",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("p5"), attachments: []
+                )
+                let t6 = MessageNode(
+                    chatId: pChatId, nodeId: "p6", parentId: "p5", childrenIds: ["p7"],
+                    role: "USER", timestampMs: dec25Ms + 16_000,
+                    text: "Actually make that 15% cheaper and prioritize whole-home transfer switch support.",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("p6"), attachments: []
+                )
+                let t7 = MessageNode(
+                    chatId: pChatId, nodeId: "p7", parentId: "p6", childrenIds: [],
+                    role: "USER", timestampMs: dec25Ms + 17_000,
+                    text: "great, sounds good",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("p7"), attachments: []
+                )
+
+                try vault.upsertSessionGraph(
+                    chatId: pChatId, accountEmail: "alice@example.invalid", title: "Battery Backup & Tangents",
+                    createdAtMs: dec25Ms + 10_000, updatedAtMs: dec25Ms + 17_000, capturedAtMs: dec25Ms + 17_000,
+                    activeLeafId: "p7", nodes: [t0, t1, t2, t3, t4, t5, t6, t7], snapshotFolder: nil, sourceKind: .zai
+                )
+
+                var f = SearchFilter()
+                f.speaker = .all
+                let hits = vault.searchHits(query: "Powerwall Enphase lithium battery", filter: f).filter { $0.chatId == pChatId }
+                check(!hits.isEmpty, "Suite 15 expected search hits for Powerwall/Enphase battery")
+
+                let prunedItems = ConversationChatterPruner.buildWholeConversationClipItems(
+                    from: hits,
+                    clipId: "clip-prune-test",
+                    query: "Powerwall Enphase lithium battery",
+                    preset: .topicFocused,
+                    userSaidOnly: false,
+                    includeTurnAttachments: true,
+                    vault: vault
+                )
+
+                // 1. All 8 turns preserved in strict canonical order (0, 1, 2, ..., 7)
+                let turnIndices = prunedItems.map(\.turnIndex)
+                check(turnIndices == [0, 1, 2, 3, 4, 5, 6, 7],
+                      "Whole-conversation capture broke canonical turn order: \(turnIndices)")
+
+                // 2. Direct hit (p4), Opening Goal (p0), and Coreference Follow-up (p6) stay CHECKED (included)
+                check(prunedItems[0].isIncluded, "Opening goal turn p0 should be rescued & checked")
+                check(prunedItems[4].isIncluded && prunedItems[4].isDirectHit, "Direct hit turn p4 must be checked & marked isDirectHit")
+                check(prunedItems[6].isIncluded, "Coreference correction turn p6 ('Actually make that 15% cheaper') should be rescued & checked")
+
+                // 3. Filler (p1, p7) and Off-Topic Spaghetti Tangent (p2, p3) are UNCHECKED with clear pruneReason!
+                check(!prunedItems[1].isIncluded && prunedItems[1].pruneReason == "Short ack / filler",
+                      "Filler turn p1 should be unchecked as 'Short ack / filler' (got included=\(prunedItems[1].isIncluded), reason=\(prunedItems[1].pruneReason ?? "nil"))")
+                check(!prunedItems[7].isIncluded && prunedItems[7].pruneReason == "Short ack / filler",
+                      "Trailing filler turn p7 should be unchecked as 'Short ack / filler'")
+                check(!prunedItems[2].isIncluded && prunedItems[2].pruneReason == "Off-topic tangent",
+                      "Off-topic spaghetti turn p2 should be unchecked as 'Off-topic tangent' (got included=\(prunedItems[2].isIncluded), reason=\(prunedItems[2].pruneReason ?? "nil"), segs=\(prunedItems.map(\.topicSegmentId)))")
+
+                // 4. SQLite round-trip preserves turnIndex, isDirectHit, topicSegmentId, pruneReason, and OFF checkmarks
+                let pruneClip = SavedClip(
+                    id: "clip-prune-test",
+                    title: "Battery Backup Pruned Clip",
+                    notes: "Reviewable pruned chat",
+                    mode: .smartRefreshable,
+                    queryRecipe: ClipQueryRecipe(queries: ["Powerwall Enphase lithium battery"], filter: f, includeUserAttachments: true, captureScope: .wholeConversationAutoPruned, prunePreset: .topicFocused),
+                    defaultPrompt: "Recommend the best battery backup.",
+                    tags: [],
+                    isPinned: false,
+                    createdAtMs: dec25Ms + 18_000,
+                    updatedAtMs: dec25Ms + 18_000,
+                    items: prunedItems,
+                    runCount: 0
+                )
+                try vault.saveClip(pruneClip)
+                let fetchedPruneClip = vault.fetchClip(id: "clip-prune-test")
+                check(fetchedPruneClip?.items.count == 8
+                      && fetchedPruneClip?.items[2].isIncluded == false
+                      && fetchedPruneClip?.items[2].pruneReason == "Off-topic tangent"
+                      && fetchedPruneClip?.items[4].turnIndex == 4
+                      && fetchedPruneClip?.items[4].isDirectHit == true,
+                      "SQLite round-trip lost pruning metadata or canonical turnIndex")
+
+                // 5. Gap-marked LLM Markdown preserves canonical order, excludes unchecked chatter, and inserts omission markers
+                if let fc = fetchedPruneClip {
+                    let md = ClipQueryFormatter.formatExportText(clip: fc, format: .promptMarkdown)
+                    check(!md.contains("spaghetti") && !md.contains("ok thanks!") && !md.contains("great, sounds good"),
+                          "Gap-marked LLM export leaked unchecked pruned chatter into prompt")
+                    check(md.contains("omitted") && md.contains("Turn 1") && md.contains("Turn 5"),
+                          "Gap-marked LLM export missing canonical turn numbers or omission gap markers")
+                    if let idx1 = md.range(of: "Turn 1")?.lowerBound,
+                       let idx5 = md.range(of: "Turn 5")?.lowerBound,
+                       let idx7 = md.range(of: "Turn 7")?.lowerBound {
+                        check(idx1 < idx5 && idx5 < idx7, "LLM export did not preserve strict Turn 1 < Turn 5 < Turn 7 order")
+                    } else {
+                        problems.append("LLM export missing expected Turn 1 / Turn 5 / Turn 7 headers")
+                    }
+
+                    // 6. Switching presets non-destructively re-checks everything on KeepEverything and tightens on TightWindow
+                    let allKept = ConversationChatterPruner.reapplyPrunePreset(.keepEverything, userSaidOnly: false, to: fc.items)
+                    check(allKept.allSatisfy(\.isIncluded), "keepEverything preset failed to re-check all items")
+                    let tight = ConversationChatterPruner.reapplyPrunePreset(.tightWindow, userSaidOnly: false, to: fc.items)
+                    check(!tight[1].isIncluded && !tight[2].isIncluded && tight[4].isIncluded, "tightWindow preset failed")
+                }
+                report.append("15. Canonical turn ordering, whole-chat capture, on-device chatter pruning (OFF checkmarks) & gap-marked export: OK")
+
+                // 16. In-Chat Keyword/Semantic Search, Sentence Highlighting & Auto-Search Jump from Saved Clip
+                do {
+                    let pruneThread = vault.fetchConversationThread(chatId: pChatId).messages
+                    let exactAll = InChatSearchEngine.search(in: pruneThread, query: "Enphase", mode: .keywordOnly, speaker: .all)
+                    check(exactAll.map(\.nodeId) == ["p4", "p5"],
+                          "In-chat exact search should return [p4, p5] in canonical turn order, got \(exactAll.map(\.nodeId))")
+
+                    let exactUser = InChatSearchEngine.search(in: pruneThread, query: "Enphase", mode: .keywordOnly, speaker: .userOnly)
+                    check(exactUser.map(\.nodeId) == ["p4"],
+                          "In-chat userOnly filter should return only [p4], got \(exactUser.map(\.nodeId))")
+
+                    let semHits = InChatSearchEngine.search(in: pruneThread, query: "Italian pasta cooking recipe", mode: .semanticOnly, speaker: .all)
+                    check(semHits.contains(where: { ($0.nodeId == "p2" || $0.nodeId == "p3") && $0.kind == .semanticSentence && !$0.matchedPhrase.isEmpty }),
+                          "In-chat sentence-level semantic search missed spaghetti turns: \(semHits.map { "\($0.nodeId):\($0.kind.rawValue)" })")
+
+                    let solarThread = vault.fetchConversationThread(chatId: "chat-clip-solar").messages
+                    let attMatches = InChatSearchEngine.search(in: solarThread, query: "14,900", mode: .keywordOnly, speaker: .attachmentsOnly)
+                    let foundPdfAtt = attMatches.contains(where: { $0.kind == .attachmentText && $0.matchedAttachmentId == "att-clip-pdf" })
+                    check(foundPdfAtt, "In-chat attachment search missed transcribed PDF text (count=\(attMatches.count))")
+
+                    // Verify AttributedString inline highlighting applies background colors for exact & semantic matches
+                    let highlightedExact = InChatSearchEngine.highlightedAttributedString(
+                        for: t4.text, query: "Enphase lithium", semanticSentence: nil, isFocusedBubble: true
+                    )
+                    let hasExactBg = highlightedExact.runs.contains { $0.backgroundColor != nil }
+                    check(hasExactBg, "InChatSearchEngine.highlightedAttributedString applied no exact highlight background")
+
+                    let semForT2 = semHits.first(where: { $0.nodeId == "p2" })?.matchedPhrase
+                    let semForT3 = semHits.first(where: { $0.nodeId == "p3" })?.matchedPhrase
+                    let semTargetText = semForT2 != nil ? t2.text : t3.text
+                    let semTargetPhrase = semForT2 ?? semForT3 ?? t2.text
+                    let highlightedSem = InChatSearchEngine.highlightedAttributedString(
+                        for: semTargetText, query: "Italian noodles", semanticSentence: semTargetPhrase, isFocusedBubble: true
+                    )
+                    let hasSemBg = highlightedSem.runs.contains { $0.backgroundColor != nil }
+                    check(hasSemBg, "InChatSearchEngine.highlightedAttributedString applied no semantic sentence highlight background")
+
+                    // Verify anchorPhraseForJump selects trimmed phrase vs sourceQuery cleanly
+                    if let fc = fetchedPruneClip, let hitItem = fc.items.first(where: { $0.nodeId == "p4" }) {
+                        let anchorFromQuery = ClipBuilder.anchorPhraseForJump(item: hitItem)
+                        check(anchorFromQuery.phrase == "Powerwall Enphase lithium battery" && anchorFromQuery.mode == .hybrid,
+                              "anchorPhraseForJump failed to pick sourceQuery: \(anchorFromQuery)")
+
+                        var trimmedItem = hitItem
+                        trimmedItem.editedText = "Enphase lithium battery storage pricing"
+                        let anchorFromTrim = ClipBuilder.anchorPhraseForJump(item: trimmedItem)
+                        check(anchorFromTrim.phrase == "Enphase lithium battery storage pricing" && anchorFromTrim.mode == .keywordOnly,
+                              "anchorPhraseForJump failed to prioritize trimmed user phrase: \(anchorFromTrim)")
+
+                        // End-to-end jumpToChat from SavedClipDetailView -> auto-opens Find-in-Chat, focuses exact bubble & steps cleanly
+                        MainActor.assumeIsolated {
+                            let stJump = WorkspaceAppState(vault: vault)
+                            stJump.sidebarSelection = .savedClip(fc.id)
+                            stJump.jumpToChat(
+                                chatId: pChatId,
+                                nodeId: hitItem.nodeId,
+                                autoSearchPhrase: anchorFromTrim.phrase,
+                                matchMode: anchorFromTrim.mode,
+                                originLabel: "From Clip"
+                            )
+                            check(stJump.sidebarSelection == .allChats, "jumpToChat did not leave .savedClip view")
+                            check(stJump.activeSessionId == pChatId && stJump.showInChatSearchBar,
+                                  "jumpToChat did not open source chat with Find-in-Chat bar active")
+                            check(stJump.inChatSearchQuery == "Enphase lithium battery storage pricing"
+                                  && stJump.focusedJumpNodeId == "p4"
+                                  && stJump.pendingJumpTarget?.nodeId == "p4"
+                                  && !stJump.inChatMatches.isEmpty,
+                                  "jumpToChat failed to auto-search and focus exact turn p4 (matches=\(stJump.inChatMatches.count), focused=\(stJump.focusedJumpNodeId ?? "nil"))")
+
+                            // Step across multiple in-chat matches cleanly
+                            stJump.inChatSearchQuery = "Enphase"
+                            stJump.performInChatSearch(preferringNodeId: "p4")
+                            check(stJump.inChatMatches.count == 2 && stJump.activeInChatMatchIndex == 0,
+                                  "in-chat search expected 2 matches starting at index 0")
+                            stJump.stepInChatMatch(delta: 1)
+                            check(stJump.activeInChatMatchIndex == 1 && stJump.focusedJumpNodeId == "p5",
+                                  "stepInChatMatch(+1) failed to advance to p5")
+                            stJump.stepInChatMatch(delta: -1)
+                            check(stJump.activeInChatMatchIndex == 0 && stJump.focusedJumpNodeId == "p4",
+                                  "stepInChatMatch(-1) failed to return to p4")
+
+                            // Verify RootWorkspaceView renders Find-in-Chat bar + highlighted MessageBubbleView cleanly
+                            let jumpHost = NSHostingView(rootView: RootWorkspaceView(state: stJump))
+                            jumpHost.frame = NSRect(x: 0, y: 0, width: 1220, height: 780)
+                            jumpHost.layoutSubtreeIfNeeded()
+                            check(jumpHost.bounds.width == 1220, "RootWorkspaceView with active Find-in-Chat bar failed layout")
+                        }
+                    }
+                    report.append("16. In-chat keyword/semantic search, sentence highlighting & auto-search jump from Clips: OK")
+                }
             }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")

@@ -13,6 +13,7 @@
 
 import AppKit
 import Foundation
+import NaturalLanguage
 import SwiftUI
 
 // MARK: - Outbound Privacy Scrubber (Optional Before Sending a Clip Externally)
@@ -58,12 +59,670 @@ enum ClipPrivacyScrubber {
     }
 }
 
+// MARK: - On-Device Conversation Chatter Pruner (Canonical Order + Topic Segmentation + Noise Pruning + Optional Smart AI Prune)
+
+enum ConversationChatterPruner {
+    private static let stopWords: Set<String> = [
+        "that", "this", "with", "from", "your", "have", "will", "what", "when", "where",
+        "which", "their", "there", "about", "would", "could", "should", "into", "more",
+        "than", "also", "just", "like", "here", "please", "some", "them", "they", "then",
+        "been", "were", "very", "much", "need", "want", "make", "give", "tell", "know"
+    ]
+
+    private static let fillerPhrases: Set<String> = [
+        "ok", "okay", "k", "kk", "thanks", "thank you", "thx", "ty", "tysm",
+        "got it", "gotcha", "sounds good", "looks good", "cool", "great", "nice",
+        "awesome", "perfect", "wonderful", "excellent", "amazing", "fantastic",
+        "continue", "go on", "keep going", "please continue", "next", "proceed",
+        "try again", "retry", "regenerate", "yes", "yep", "yup", "yeah", "sure",
+        "alright", "all right", "understood", "noted", "hi", "hello", "hey",
+        "good morning", "good afternoon", "good evening", "bye", "goodbye", "cheers"
+    ]
+
+    private static let decisionOverrideCues: [String] = [
+        "option", "choose", "pick", "use ", "instead", "cancel", "budget", "under ",
+        "over ", "don't", "do not", "switch", "change", "prefer", "keep ", "drop ",
+        "remove", "add ", "include", "exclude", "limit", "max ", "min ", "$"
+    ]
+
+    private static let coreferenceCues: [String] = [
+        "actually", "wait", "instead", "also ", "what about", "change that",
+        "make it", "make that", "swap ", "switch to", "on second thought",
+        "rather ", "correction", "one more thing", "forget that", "never mind",
+        "and make", "but make", "can we make", "let's make", "update that",
+        "adjust that", "lower that", "raise that", "cheaper", "faster", "shorter"
+    ]
+
+    private static let openingConstraintCues: [String] = [
+        "budget", "goal", "constraint", "requirement", "designing", "planning",
+        "building", "project", "max ", "under $", "maximum", "minimum", "deadline",
+        "my plan", "i want to", "i need to", "we are", "help me plan"
+    ]
+
+    static func significantTokens(_ text: String) -> Set<String> {
+        let lower = text.lowercased()
+        let parts = lower.components(separatedBy: CharacterSet.alphanumerics.inverted)
+        return Set(parts.filter { $0.count >= 4 && !stopWords.contains($0) })
+    }
+
+    static func jaccard(_ a: Set<String>, _ b: Set<String>) -> Double {
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        let inter = a.intersection(b).count
+        let union = a.union(b).count
+        return union > 0 ? Double(inter) / Double(union) : 0
+    }
+
+    static func isFillerTurn(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if decisionOverrideCues.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        // Strip trailing/leading punctuation to match short conversational acks
+        let cleaned = lower
+            .components(separatedBy: CharacterSet.alphanumerics.union(.whitespaces).inverted)
+            .joined(separator: " ")
+            .components(separatedBy: .whitespaces)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        if fillerPhrases.contains(cleaned) { return true }
+        let words = cleaned.split(separator: " ")
+        if words.count <= 4 && trimmed.count <= 40 {
+            let fillerWordSet: Set<String> = [
+                "ok", "okay", "thanks", "thank", "you", "so", "much", "thx", "great",
+                "awesome", "perfect", "cool", "nice", "got", "it", "sounds", "good",
+                "looks", "yes", "yep", "sure", "please", "continue", "go", "on",
+                "keep", "going", "try", "again", "hi", "hello", "hey", "alright", "noted"
+            ]
+            if !words.isEmpty && words.allSatisfy({ fillerWordSet.contains(String($0)) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isCoreferenceFollowUp(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return coreferenceCues.contains { cue in
+            lower.hasPrefix(cue) || lower.contains(" \(cue)")
+        }
+    }
+
+    private struct TurnSignal {
+        let index: Int
+        let isUser: Bool
+        let text: String
+        let hasAttachment: Bool
+        let isDirectHit: Bool
+        let tokens: Set<String>
+        let embedding: [Float]?
+    }
+
+    private static func cosine(_ a: [Float], _ b: [Float]) -> Float {
+        guard a.count == b.count, !a.isEmpty else { return 0 }
+        return b.withUnsafeBufferPointer { buf in
+            LocalSemanticEmbedder.cosineSimilarity(a, buf)
+        }
+    }
+
+    /// Segments a linearized conversation into contiguous semantic Topic Segments (TextTiling-style).
+    /// New topic boundaries are only evaluated on substantive USER turns so Q→A pairs stay unified.
+    private static func computeTopicSegments(signals: [TurnSignal]) -> [Int] {
+        guard !signals.isEmpty else { return [] }
+        var segments = Array(repeating: 0, count: signals.count)
+        var currentSeg = 0
+        var lastSubstantiveIdx: Int? = nil
+        var lastSubstantiveUserIdx: Int? = nil
+
+        for i in signals.indices {
+            let s = signals[i]
+            let filler = !s.isDirectHit && !s.hasAttachment && isFillerTurn(s.text)
+            if filler {
+                segments[i] = currentSeg
+                continue
+            }
+
+            if s.isUser, let prevIdx = lastSubstantiveIdx {
+                // Coreference follow-ups belong to the active topic segment
+                if !isCoreferenceFollowUp(s.text) {
+                    var bestSim: Double = 0
+                    var bestLex: Double = 0
+
+                    let compareIndices = [prevIdx, lastSubstantiveUserIdx].compactMap { $0 }
+                    for cmpIdx in compareIndices {
+                        let cmp = signals[cmpIdx]
+                        let lex = jaccard(s.tokens, cmp.tokens)
+                        if lex > bestLex { bestLex = lex }
+                        if let e1 = s.embedding, let e2 = cmp.embedding {
+                            let c = Double(cosine(e1, e2))
+                            if c > bestSim { bestSim = c }
+                        }
+                    }
+
+                    let hasEmbeddings = s.embedding != nil && compareIndices.contains(where: { signals[$0].embedding != nil })
+                    let isBoundary: Bool
+                    if hasEmbeddings {
+                        // Apple NLEmbedding English sentence vectors typically sit in [0.30, 0.85];
+                        // a shift with zero lexical overlap and cosine < 0.56 signals a topic boundary.
+                        isBoundary = (bestSim < 0.56 && bestLex < 0.06) || (bestSim < 0.44 && bestLex < 0.12)
+                    } else {
+                        isBoundary = bestLex < 0.06 && s.tokens.count >= 2
+                    }
+                    if isBoundary {
+                        currentSeg += 1
+                    }
+                }
+            }
+
+            segments[i] = currentSeg
+            lastSubstantiveIdx = i
+            if s.isUser { lastSubstantiveUserIdx = i }
+        }
+        return segments
+    }
+
+    private struct PruneDecision {
+        let isIncluded: Bool
+        let reason: String?
+    }
+
+    private static func evaluatePruning(
+        signals: [TurnSignal],
+        topicSegments: [Int],
+        preset: ClipPrunePreset,
+        userSaidOnly: Bool
+    ) -> [PruneDecision] {
+        let n = signals.count
+        guard n > 0 else { return [] }
+
+        let directHitIndices = Set(signals.indices.filter { signals[$0].isDirectHit })
+        let anchorSegments = Set(directHitIndices.map { topicSegments[$0] })
+
+        // 1. Deterministic filler & superseded near-duplicate retry detection
+        var isFiller = Array(repeating: false, count: n)
+        var isSuperseded = Array(repeating: false, count: n)
+
+        for i in 0..<n {
+            let s = signals[i]
+            if !s.isDirectHit && !s.hasAttachment && isFillerTurn(s.text) {
+                isFiller[i] = true
+            }
+            if s.isUser && !s.isDirectHit && !s.hasAttachment && !isFiller[i] {
+                var userAhead = 0
+                for j in (i + 1)..<n where signals[j].isUser {
+                    userAhead += 1
+                    if userAhead > 2 { break }
+                    let lex = jaccard(s.tokens, signals[j].tokens)
+                    let sem: Double = {
+                        if let e1 = s.embedding, let e2 = signals[j].embedding {
+                            return Double(cosine(e1, e2))
+                        }
+                        return 0
+                    }()
+                    let normA = s.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let normB = signals[j].text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if normA == normB || lex >= 0.80 || sem >= 0.88 {
+                        isSuperseded[i] = true
+                        break
+                    }
+                }
+            }
+        }
+
+        // 2. Base keep set before rescues
+        var kept = Set<Int>()
+        for i in 0..<n {
+            let s = signals[i]
+            if userSaidOnly && !s.isUser { continue }
+            if preset == .keepEverything {
+                kept.insert(i)
+                continue
+            }
+            if s.isDirectHit {
+                kept.insert(i)
+                continue
+            }
+            if isFiller[i] || isSuperseded[i] { continue }
+            switch preset {
+            case .keepEverything, .lightCleanup:
+                kept.insert(i)
+            case .topicFocused:
+                if anchorSegments.contains(topicSegments[i]) {
+                    kept.insert(i)
+                }
+            case .tightWindow:
+                let nearHit = directHitIndices.contains { abs($0 - i) <= 1 }
+                if nearHit {
+                    kept.insert(i)
+                }
+            }
+        }
+
+        // 3. Opening Goal / Constraint Rescue (Turn 0 or first substantive user turn)
+        if preset == .topicFocused || preset == .tightWindow {
+            if let firstUser = signals.indices.first(where: { signals[$0].isUser && !isFiller[$0] && !isSuperseded[$0] }),
+               !kept.contains(firstUser), firstUser <= 1 {
+                let s0 = signals[firstUser]
+                let lower0 = s0.text.lowercased()
+                let hasGoalCue = openingConstraintCues.contains { lower0.contains($0) }
+                let anchorOverlap = directHitIndices.contains { hitIdx in
+                    let hit = signals[hitIdx]
+                    if !s0.tokens.intersection(hit.tokens).isEmpty { return true }
+                    if let e0 = s0.embedding, let eh = hit.embedding, cosine(e0, eh) >= 0.28 { return true }
+                    return false
+                }
+                if hasGoalCue || anchorOverlap {
+                    kept.insert(firstUser)
+                }
+            }
+        }
+
+        // 4. Coreference / Correction Rescue (chained follow-ups right after a kept turn)
+        if preset == .topicFocused || preset == .tightWindow {
+            var changed = true
+            while changed {
+                changed = false
+                for i in 1..<n where !kept.contains(i) && !isFiller[i] && !isSuperseded[i] {
+                    let s = signals[i]
+                    if userSaidOnly && !s.isUser { continue }
+                    let prevKept = kept.contains(i - 1) || (i >= 2 && kept.contains(i - 2) && !signals[i - 1].isUser)
+                    if prevKept && isCoreferenceFollowUp(s.text) {
+                        kept.insert(i)
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        // 5. Build final non-destructive PruneDecision array with clear plain-English reasons
+        return (0..<n).map { i in
+            let s = signals[i]
+            if kept.contains(i) {
+                return PruneDecision(isIncluded: true, reason: nil)
+            }
+            if userSaidOnly && !s.isUser {
+                return PruneDecision(isIncluded: false, reason: "AI reply (user-only filter)")
+            }
+            if isFiller[i] {
+                return PruneDecision(isIncluded: false, reason: "Short ack / filler")
+            }
+            if isSuperseded[i] {
+                return PruneDecision(isIncluded: false, reason: "Superseded retry")
+            }
+            if preset == .tightWindow {
+                return PruneDecision(isIncluded: false, reason: "Outside ±1 match window")
+            }
+            return PruneDecision(isIncluded: false, reason: "Off-topic tangent")
+        }
+    }
+
+    /// Captures the ENTIRE linearized conversation(s) containing `hits` in canonical `turnIndex` order,
+    /// anchors each turn's attached photos/PDFs (with transcribed text) right under that turn, and
+    /// soft-prunes unnecessary chatter by setting `isIncluded = false` + `pruneReason` so users can review every pruned turn.
+    static func buildWholeConversationClipItems(
+        from hits: [SearchHit],
+        clipId: String,
+        query: String,
+        preset: ClipPrunePreset,
+        userSaidOnly: Bool,
+        includeTurnAttachments: Bool,
+        vault: VaultStore
+    ) -> [ClipItem] {
+        guard !hits.isEmpty else { return [] }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hitsByChat = Dictionary(grouping: hits, by: \.chatId)
+
+        // Order conversations chronologically (oldest session first, tie-breaking by earliest hit timestamp)
+        let orderedChatIds = hitsByChat.keys.sorted { a, b in
+            let sa = vault.fetchSession(id: a)
+            let sb = vault.fetchSession(id: b)
+            let ta = (sa?.createdAtMs ?? 0) > 0 ? sa!.createdAtMs : (hitsByChat[a]?.map(\.timestampMs).min() ?? 0)
+            let tb = (sb?.createdAtMs ?? 0) > 0 ? sb!.createdAtMs : (hitsByChat[b]?.map(\.timestampMs).min() ?? 0)
+            if ta != tb { return ta < tb }
+            return (sa?.title ?? a) < (sb?.title ?? b)
+        }
+
+        var out: [ClipItem] = []
+        var seen = Set<String>()
+
+        for chatId in orderedChatIds {
+            let chatHits = hitsByChat[chatId] ?? []
+            let session = vault.fetchSession(id: chatId)
+            let chatTitle = session?.title ?? (chatHits.first?.chatTitle ?? "Conversation")
+            let thread = vault.fetchConversationThread(chatId: chatId).messages
+            guard !thread.isEmpty else { continue }
+
+            var hitMatchSourceByNode: [String: String] = [:]
+            var keywordHitNodeIds = Set<String>()
+            var rawHitNodeIds = Set<String>()
+            var directHitAttachmentIds = Set<String>()
+            for h in chatHits {
+                if let nid = h.nodeId, !nid.isEmpty {
+                    rawHitNodeIds.insert(nid)
+                    if h.matchSource == .keywordMessage || h.matchSource == .hybridBoth || h.matchSource == .attachmentText {
+                        keywordHitNodeIds.insert(nid)
+                    }
+                    if hitMatchSourceByNode[nid] == nil {
+                        hitMatchSourceByNode[nid] = h.matchSource.rawValue
+                    }
+                }
+                if let att = h.matchedAttachment {
+                    directHitAttachmentIds.insert(att.id)
+                    if !att.messageNodeId.isEmpty {
+                        rawHitNodeIds.insert(att.messageNodeId)
+                        keywordHitNodeIds.insert(att.messageNodeId)
+                        if hitMatchSourceByNode[att.messageNodeId] == nil {
+                            hitMatchSourceByNode[att.messageNodeId] = h.matchSource.rawValue
+                        }
+                    }
+                }
+            }
+
+            let queryTokens = significantTokens(trimmedQuery)
+            let queryEmb = trimmedQuery.isEmpty ? nil : LocalSemanticEmbedder.embed(trimmedQuery)
+
+            // Verify true content hits on each turn's OWN text (preventing chat-title semantic spillover
+            // from marking filler or off-topic turns as direct hits).
+            var directHitNodeIds = Set<String>()
+            for node in thread where rawHitNodeIds.contains(node.nodeId) {
+                if keywordHitNodeIds.contains(node.nodeId) {
+                    directHitNodeIds.insert(node.nodeId)
+                    continue
+                }
+                // Pure semantic hit: verify turn isn't filler and genuinely relates to query on its own text
+                let turnTokens = significantTokens(node.text)
+                let sharesQueryWord = !queryTokens.isEmpty && !turnTokens.intersection(queryTokens).isEmpty
+                if isFillerTurn(node.text) && !sharesQueryWord { continue }
+                if sharesQueryWord {
+                    directHitNodeIds.insert(node.nodeId)
+                } else if let qEmb = queryEmb, let tEmb = LocalSemanticEmbedder.embed(node.text), cosine(qEmb, tEmb) >= 0.45 {
+                    directHitNodeIds.insert(node.nodeId)
+                }
+            }
+            if directHitNodeIds.isEmpty {
+                // Fallback if every hit was title-only or below strict threshold: keep non-filler raw hits
+                directHitNodeIds = Set(thread.filter { rawHitNodeIds.contains($0.nodeId) && !isFillerTurn($0.text) }.map(\.nodeId))
+                if directHitNodeIds.isEmpty { directHitNodeIds = rawHitNodeIds }
+            }
+
+            // Build semantic & lexical signals on each turn's OWN text (no chatTitle bias!)
+            let signals: [TurnSignal] = thread.enumerated().map { (idx, node) in
+                let isHit = directHitNodeIds.contains(node.nodeId)
+                return TurnSignal(
+                    index: idx,
+                    isUser: node.isUser,
+                    text: node.text,
+                    hasAttachment: !node.attachments.isEmpty,
+                    isDirectHit: isHit,
+                    tokens: significantTokens(node.text),
+                    embedding: LocalSemanticEmbedder.embed(node.text)
+                )
+            }
+
+            let topicSegments = computeTopicSegments(signals: signals)
+            let decisions = evaluatePruning(
+                signals: signals,
+                topicSegments: topicSegments,
+                preset: preset,
+                userSaidOnly: userSaidOnly
+            )
+
+            for (turnIdx, node) in thread.enumerated() {
+                let dec = decisions[turnIdx]
+                let isHit = directHitNodeIds.contains(node.nodeId)
+                let speaker = node.isUser ? "You" : (node.modelOrProvider.isEmpty ? "AI" : node.modelOrProvider)
+
+                if !node.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let item = ClipItem(
+                        id: "clipitem|\(UUID().uuidString.lowercased())",
+                        clipId: clipId,
+                        position: out.count,
+                        kind: .messageExcerpt,
+                        chatId: chatId,
+                        chatTitle: chatTitle,
+                        nodeId: node.nodeId,
+                        role: node.role,
+                        speakerLabel: speaker,
+                        timestampMs: node.timestampMs,
+                        sourceQuery: isHit && !trimmedQuery.isEmpty ? trimmedQuery : nil,
+                        matchSource: hitMatchSourceByNode[node.nodeId],
+                        language: "",
+                        originalText: node.text,
+                        editedText: node.text,
+                        transcribedText: "",
+                        attachmentId: nil,
+                        attachmentName: nil,
+                        attachmentMime: nil,
+                        attachmentCategoryRaw: nil,
+                        attachmentSha256: nil,
+                        localFilePath: nil,
+                        isIncluded: dec.isIncluded,
+                        turnIndex: turnIdx,
+                        isDirectHit: isHit,
+                        topicSegmentId: topicSegments[turnIdx],
+                        pruneReason: dec.reason
+                    )
+                    if seen.insert(item.dedupKey).inserted {
+                        out.append(item)
+                    }
+                }
+
+                // Anchor attached photos, PDFs & files directly beneath their owning turn
+                if includeTurnAttachments {
+                    for att in node.attachments {
+                        let attIsHit = directHitAttachmentIds.contains(att.id)
+                        let attIncluded = attIsHit || dec.isIncluded
+                        let snap = session?.latestSnapshotFolder
+                        let resolved = att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: snap)
+                        let preserved: (preservedURL: URL?, transcribedText: String?, sha256: String?, mimeType: String?)
+                        if let resolved {
+                            preserved = vault.preserveAndTranscribeFile(sourceURL: resolved, existingAttachment: att, highAccuracyOCR: true)
+                        } else {
+                            preserved = (nil, att.extractedText, att.sha256, att.mimeType)
+                        }
+                        let attItem = ClipItem(
+                            id: "clipitem|\(UUID().uuidString.lowercased())",
+                            clipId: clipId,
+                            position: out.count,
+                            kind: .vaultAttachment,
+                            chatId: att.chatId,
+                            chatTitle: chatTitle,
+                            nodeId: att.messageNodeId,
+                            role: att.role.isEmpty ? node.role : att.role,
+                            speakerLabel: node.isUser ? "You (Attached File)" : "Attached File",
+                            timestampMs: att.timestampMs > 0 ? att.timestampMs : node.timestampMs,
+                            sourceQuery: attIsHit && !trimmedQuery.isEmpty ? trimmedQuery : nil,
+                            matchSource: attIsHit ? "Matched file" : "Attached to turn \(turnIdx + 1)",
+                            language: "",
+                            originalText: "",
+                            editedText: "",
+                            transcribedText: preserved.transcribedText ?? "",
+                            attachmentId: att.id,
+                            attachmentName: att.name,
+                            attachmentMime: preserved.mimeType ?? att.mimeType,
+                            attachmentCategoryRaw: att.category.rawValue,
+                            attachmentSha256: preserved.sha256 ?? att.sha256,
+                            localFilePath: preserved.preservedURL?.path ?? resolved?.path,
+                            isIncluded: attIncluded,
+                            turnIndex: turnIdx,
+                            isDirectHit: attIsHit,
+                            topicSegmentId: topicSegments[turnIdx],
+                            pruneReason: attIncluded ? nil : dec.reason
+                        )
+                        if seen.insert(attItem.dedupKey).inserted {
+                            out.append(attItem)
+                        }
+                    }
+                }
+            }
+        }
+
+        return out
+    }
+
+    /// Non-destructively re-applies a `ClipPrunePreset` to an existing Clip's items (preserving exact order and verbatim text).
+    static func reapplyPrunePreset(
+        _ preset: ClipPrunePreset,
+        userSaidOnly: Bool,
+        to items: [ClipItem]
+    ) -> [ClipItem] {
+        guard !items.isEmpty else { return items }
+        var updated = items
+
+        // Group message items per chat in order
+        let messageIndicesByChat = Dictionary(grouping: updated.indices.filter { !updated[$0].isAttachment }) { idx in
+            updated[idx].chatId ?? "__local__"
+        }
+
+        var turnDecisionByChatAndTurn: [String: PruneDecision] = [:]
+
+        for (chatKey, indices) in messageIndicesByChat {
+            let ordered = indices.sorted { a, b in
+                let ta = updated[a].turnIndex
+                let tb = updated[b].turnIndex
+                if ta >= 0 && tb >= 0 && ta != tb { return ta < tb }
+                return updated[a].position < updated[b].position
+            }
+            let attTurns = Set(updated.filter { $0.isAttachment && ($0.chatId ?? "__local__") == chatKey }.map(\.turnIndex))
+
+            let signals: [TurnSignal] = ordered.enumerated().map { (pos, itemIdx) in
+                let it = updated[itemIdx]
+                let hasAtt = it.turnIndex >= 0 && attTurns.contains(it.turnIndex)
+                return TurnSignal(
+                    index: pos,
+                    isUser: it.isUserSaid,
+                    text: it.editedText.isEmpty ? it.originalText : it.editedText,
+                    hasAttachment: hasAtt,
+                    isDirectHit: it.isDirectHit,
+                    tokens: significantTokens(it.editedText.isEmpty ? it.originalText : it.editedText),
+                    embedding: LocalSemanticEmbedder.embed(it.editedText.isEmpty ? it.originalText : it.editedText)
+                )
+            }
+            let topicSegments = computeTopicSegments(signals: signals)
+            let decisions = evaluatePruning(
+                signals: signals,
+                topicSegments: topicSegments,
+                preset: preset,
+                userSaidOnly: userSaidOnly
+            )
+
+            for (pos, itemIdx) in ordered.enumerated() {
+                let dec = decisions[pos]
+                updated[itemIdx].isIncluded = dec.isIncluded
+                updated[itemIdx].pruneReason = dec.reason
+                updated[itemIdx].topicSegmentId = topicSegments[pos]
+                if updated[itemIdx].turnIndex >= 0 {
+                    turnDecisionByChatAndTurn["\(chatKey)|\(updated[itemIdx].turnIndex)"] = dec
+                }
+            }
+        }
+
+        // Sync attachment items with their owning turn's prune decision (direct-hit files stay checked!)
+        for idx in updated.indices where updated[idx].isAttachment {
+            if preset == .keepEverything || updated[idx].isDirectHit {
+                updated[idx].isIncluded = true
+                updated[idx].pruneReason = nil
+                continue
+            }
+            let chatKey = updated[idx].chatId ?? "__local__"
+            if updated[idx].turnIndex >= 0,
+               let dec = turnDecisionByChatAndTurn["\(chatKey)|\(updated[idx].turnIndex)"] {
+                updated[idx].isIncluded = dec.isIncluded
+                updated[idx].pruneReason = dec.reason
+            }
+        }
+
+        return updated
+    }
+
+    /// Optional Smart AI Pruner: asks the chosen local or online LLM to return ONLY strict JSON
+    /// turn indices to keep (never rewriting or distorting verbatim user words!).
+    static func applySmartAIPrune(
+        clip: SavedClip,
+        provider: FollowUpProviderKind,
+        settings: ProviderSettings
+    ) async throws -> (updatedItems: [ClipItem], keptCount: Int, prunedCount: Int) {
+        let queriesText = clip.queryRecipe?.queries.joined(separator: ", ") ?? clip.title
+        var outlineLines: [String] = []
+        for (idx, item) in clip.items.enumerated() {
+            let roleTag = item.isAttachment ? "FILE(\(item.attachmentName ?? "file"))" : (item.isUserSaid ? "USER" : "AI")
+            let hitTag = item.isDirectHit ? " [MATCH]" : ""
+            let previewSource = item.isAttachment
+                ? (item.transcribedText.isEmpty ? item.editedText : item.transcribedText)
+                : item.editedText
+            let cleanPreview = String(previewSource.replacingOccurrences(of: "\n", with: " ").prefix(240))
+            outlineLines.append("[\(idx)] \(roleTag)\(hitTag): \(cleanPreview)")
+        }
+
+        let systemContext = """
+        You are pruning unnecessary chatter from a saved conversation clip so another LLM can understand the essential context cleanly.
+        Return ONLY valid JSON with this exact shape (no prose outside JSON):
+        {"keep": [0, 3, 4], "reasons": {"1": "Short greeting/filler", "2": "Off-topic tangent"}}
+        Rules:
+        1. ALWAYS keep items marked [MATCH] and any opening turn that establishes goals/constraints.
+        2. Keep follow-up corrections/decisions that modify or build on matched items.
+        3. Prune filler ("ok", "thanks"), duplicate retries, and unrelated off-topic tangents.
+        """
+        let userPrompt = """
+        Clip topic / search query: \(queriesText)
+        Numbered items in canonical conversation order:
+        \(outlineLines.joined(separator: "\n"))
+        """
+
+        let outcome = try await FollowUpService.dispatchMultimodalQuery(
+            systemContext: systemContext,
+            userPrompt: userPrompt,
+            attachments: [],
+            provider: provider,
+            settings: settings
+        )
+
+        // Extract JSON object from model response
+        let raw = outcome.replyText
+        guard let start = raw.firstIndex(of: "{"),
+              let end = raw.lastIndex(of: "}"),
+              start < end,
+              let jsonData = String(raw[start...end]).data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
+              let keepArr = obj["keep"] as? [Any] else {
+            throw NSError(domain: "ConversationChatterPruner", code: 422, userInfo: [
+                NSLocalizedDescriptionKey: "The AI provider did not return a valid JSON keep-list. Try Topic-Focused local pruning instead."
+            ])
+        }
+
+        var keepSet = Set<Int>()
+        for v in keepArr {
+            if let n = v as? Int { keepSet.insert(n) }
+            else if let num = v as? NSNumber { keepSet.insert(num.intValue) }
+        }
+        let reasonsMap = (obj["reasons"] as? [String: String]) ?? [:]
+
+        var updated = clip.items
+        var keptCount = 0
+        var prunedCount = 0
+        for idx in updated.indices {
+            // Never drop direct search matches unless user manually unchecks them
+            if updated[idx].isDirectHit || keepSet.contains(idx) {
+                updated[idx].isIncluded = true
+                updated[idx].pruneReason = nil
+                keptCount += 1
+            } else {
+                updated[idx].isIncluded = false
+                updated[idx].pruneReason = reasonsMap["\(idx)"] ?? "Pruned by AI (\(outcome.providerBadge))"
+                prunedCount += 1
+            }
+        }
+        return (updated, keptCount, prunedCount)
+    }
+}
+
 // MARK: - Clip Builder, File Preservation/Transcription & Smart Refresh
 
 enum ClipBuilder {
-    /// Converts selected message/attachment `SearchHit`s into deduplicated `ClipItem`s.
-    /// When `includeTurnAttachments` is true, also saves attached photos, PDFs, and files
-    /// belonging to matched turns, preserving verified offline copies and transcribing any text.
+    /// Converts selected message/attachment `SearchHit`s into deduplicated `ClipItem`s ordered canonically
+    /// by conversation chronology and ascending `turnIndex` (never scrambled by relevance score).
     static func itemsFromSearchHits(
         _ hits: [SearchHit],
         clipId: String,
@@ -75,7 +734,33 @@ enum ClipBuilder {
         var seen = Set<String>()
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        func addAttachmentRecord(_ att: AttachmentRecord, sourceQuery: String?, matchSource: String?) {
+        // Precompute canonical `nodeId -> turnIndex` per chat so excerpts always preserve exact chat order
+        var turnIndexByChatAndNode: [String: Int] = [:]
+        var chatCreatedMs: [String: Int64] = [:]
+        for chatId in Set(hits.map(\.chatId)) {
+            let thread = vault.fetchConversationThread(chatId: chatId).messages
+            for (idx, m) in thread.enumerated() {
+                turnIndexByChatAndNode["\(chatId)|\(m.nodeId)"] = idx
+            }
+            chatCreatedMs[chatId] = vault.fetchSession(id: chatId)?.createdAtMs ?? 0
+        }
+
+        // Order hits canonically: conversation chronology -> ascending turnIndex -> messages before attachments
+        let orderedHits = hits.sorted { a, b in
+            if a.chatId != b.chatId {
+                let ca = chatCreatedMs[a.chatId] ?? 0
+                let cb = chatCreatedMs[b.chatId] ?? 0
+                if ca != cb { return ca < cb }
+                return a.chatTitle < b.chatTitle
+            }
+            let ta = a.nodeId.flatMap { turnIndexByChatAndNode["\(a.chatId)|\($0)"] } ?? Int.max
+            let tb = b.nodeId.flatMap { turnIndexByChatAndNode["\(b.chatId)|\($0)"] } ?? Int.max
+            if ta != tb { return ta < tb }
+            if a.isAttachmentHit != b.isAttachmentHit { return !a.isAttachmentHit }
+            return a.timestampMs < b.timestampMs
+        }
+
+        func addAttachmentRecord(_ att: AttachmentRecord, turnIdx: Int, isDirectHit: Bool, sourceQuery: String?, matchSource: String?) {
             let snap = vault.fetchSession(id: att.chatId)?.latestSnapshotFolder
             let resolved = att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: snap)
             let preserved: (preservedURL: URL?, transcribedText: String?, sha256: String?, mimeType: String?)
@@ -107,16 +792,21 @@ enum ClipBuilder {
                 attachmentCategoryRaw: att.category.rawValue,
                 attachmentSha256: preserved.sha256 ?? att.sha256,
                 localFilePath: preserved.preservedURL?.path ?? resolved?.path,
-                isIncluded: true
+                isIncluded: true,
+                turnIndex: turnIdx,
+                isDirectHit: isDirectHit,
+                topicSegmentId: 0,
+                pruneReason: nil
             )
             if seen.insert(item.dedupKey).inserted {
                 out.append(item)
             }
         }
 
-        for hit in hits {
+        for hit in orderedHits {
+            let turnIdx = hit.nodeId.flatMap { turnIndexByChatAndNode["\(hit.chatId)|\($0)"] } ?? -1
             if let att = hit.matchedAttachment {
-                addAttachmentRecord(att, sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery, matchSource: hit.matchSource.rawValue)
+                addAttachmentRecord(att, turnIdx: turnIdx, isDirectHit: true, sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery, matchSource: hit.matchSource.rawValue)
                 continue
             }
 
@@ -144,7 +834,11 @@ enum ClipBuilder {
                     attachmentCategoryRaw: nil,
                     attachmentSha256: nil,
                     localFilePath: nil,
-                    isIncluded: true
+                    isIncluded: true,
+                    turnIndex: turnIdx,
+                    isDirectHit: true,
+                    topicSegmentId: 0,
+                    pruneReason: nil
                 )
                 if seen.insert(item.dedupKey).inserted {
                     out.append(item)
@@ -153,7 +847,7 @@ enum ClipBuilder {
 
             if includeTurnAttachments {
                 for att in hit.turnAttachments {
-                    addAttachmentRecord(att, sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery, matchSource: "Attached to matched message")
+                    addAttachmentRecord(att, turnIdx: turnIdx, isDirectHit: false, sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery, matchSource: "Attached to matched message")
                 }
             }
         }
@@ -427,11 +1121,34 @@ enum ClipBuilder {
     static func sortItems(_ items: [ClipItem], by order: ClipSortOrder) -> [ClipItem] {
         var sorted: [ClipItem]
         switch order {
+        case .conversationOrder:
+            // Preserve first-seen conversation order, and strict canonical ascending turnIndex inside each chat
+            var chatOrder: [String: Int] = [:]
+            for it in items {
+                let key = it.chatId ?? it.chatTitle
+                if chatOrder[key] == nil { chatOrder[key] = chatOrder.count }
+            }
+            sorted = items.sorted { a, b in
+                let ka = a.chatId ?? a.chatTitle
+                let kb = b.chatId ?? b.chatTitle
+                if ka != kb {
+                    return (chatOrder[ka] ?? 0) < (chatOrder[kb] ?? 0)
+                }
+                if a.turnIndex >= 0 && b.turnIndex >= 0 && a.turnIndex != b.turnIndex {
+                    return a.turnIndex < b.turnIndex
+                }
+                if a.turnIndex == b.turnIndex && a.isAttachment != b.isAttachment {
+                    return !a.isAttachment
+                }
+                if a.timestampMs != b.timestampMs { return a.timestampMs < b.timestampMs }
+                return a.position < b.position
+            }
         case .manual:
             sorted = items
         case .chronological:
             sorted = items.sorted {
                 if $0.timestampMs != $1.timestampMs { return $0.timestampMs < $1.timestampMs }
+                if $0.turnIndex != $1.turnIndex { return $0.turnIndex < $1.turnIndex }
                 return $0.position < $1.position
             }
         case .reverseChronological:
@@ -442,6 +1159,7 @@ enum ClipBuilder {
         case .byChat:
             sorted = items.sorted {
                 if $0.chatTitle != $1.chatTitle { return $0.chatTitle.localizedCaseInsensitiveCompare($1.chatTitle) == .orderedAscending }
+                if $0.turnIndex >= 0 && $1.turnIndex >= 0 && $0.turnIndex != $1.turnIndex { return $0.turnIndex < $1.turnIndex }
                 return $0.timestampMs < $1.timestampMs
             }
         }
@@ -476,11 +1194,355 @@ enum ClipBuilder {
         let tokens = max(1, (chars + 3) / 4)
         return (chars, pages, tokens)
     }
+
+    /// Selects the sharpest auto-search phrase when jumping from a Clip item back to its original chat
+    /// so the user's eye lands directly on the exact phrase or attached file without manual hunting.
+    static func anchorPhraseForJump(item: ClipItem) -> (phrase: String?, mode: SearchMatchMode) {
+        if item.isAttachment {
+            if let q = item.sourceQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+                return (q, .hybrid)
+            }
+            if let name = item.attachmentName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return (name, .keywordOnly)
+            }
+            return (nil, .hybrid)
+        }
+
+        let edited = item.editedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let original = item.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceQ = item.sourceQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Priority 1: If the user trimmed the clip down to a specific phrase, highlight that exact phrase!
+        if !edited.isEmpty && !original.isEmpty && edited.count + 8 < original.count {
+            if let anchor = extractAnchorPhrase(from: edited) {
+                return (anchor, .keywordOnly)
+            }
+        }
+
+        // Priority 2: If this item came from a keyword or semantic search query, auto-search with that query!
+        if !sourceQ.isEmpty {
+            return (sourceQ, .hybrid)
+        }
+
+        // Priority 3: Otherwise extract a clean 6-10 word verbatim anchor phrase from the excerpt!
+        if let anchor = extractAnchorPhrase(from: edited.isEmpty ? original : edited) {
+            return (anchor, .keywordOnly)
+        }
+        return (nil, .hybrid)
+    }
+
+    static func extractAnchorPhrase(from text: String) -> String? {
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("```") && !$0.hasPrefix("_(") }
+        guard let firstLine = lines.first, !firstLine.isEmpty else { return nil }
+        // Strip leading markdown bullets/hashes
+        let cleaned = firstLine.replacingOccurrences(of: #"^(?:[#>\-\*\d\.\)]+\s*)+"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        if cleaned.count <= 68 { return cleaned }
+        let words = cleaned.split(separator: " ")
+        let snippet = words.prefix(9).joined(separator: " ")
+        return snippet.count >= 6 ? snippet : String(cleaned.prefix(64))
+    }
+}
+
+// MARK: - In-Chat Keyword & Sentence-Level Semantic Search Engine
+
+enum InChatSearchEngine {
+    /// Searches within a single chat's linearized turns in strict canonical `turnIndex` order,
+    /// supporting exact keyword/phrase matching, attachment text matching, and sentence-level
+    /// on-device semantic matching (`NLTokenizer` + `LocalSemanticEmbedder` + `Accelerate vDSP`).
+    static func search(
+        in messages: [MessageNode],
+        query: String,
+        mode: SearchMatchMode = .hybrid,
+        speaker: SearchSpeakerFilter = .all
+    ) -> [InChatMatch] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !messages.isEmpty else { return [] }
+
+        let queryTokens = trimmed
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 2 }
+        let queryVec: [Float]? = (mode != .keywordOnly) ? LocalSemanticEmbedder.embed(trimmed) : nil
+
+        var results: [InChatMatch] = []
+
+        for (turnIdx, msg) in messages.enumerated() {
+            let allowMsg: Bool = {
+                switch speaker {
+                case .all: return true
+                case .userOnly, .userAndFiles: return msg.isUser
+                case .assistantOnly: return !msg.isUser
+                case .attachmentsOnly: return false
+                }
+            }()
+            let allowFiles: Bool = {
+                switch speaker {
+                case .all, .userAndFiles, .attachmentsOnly: return true
+                case .userOnly, .assistantOnly: return false
+                }
+            }()
+
+            var matchedTextExactly = false
+
+            // 1. Exact phrase / multi-token keyword search inside message body
+            if allowMsg && mode != .semanticOnly && !msg.text.isEmpty {
+                if let range = msg.text.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) {
+                    let exactSlice = String(msg.text[range])
+                    results.append(InChatMatch(
+                        id: "\(msg.nodeId)|exact",
+                        nodeId: msg.nodeId,
+                        turnIndex: turnIdx,
+                        kind: .exactPhrase,
+                        matchedPhrase: exactSlice,
+                        semanticScore: nil,
+                        matchedAttachmentId: nil,
+                        matchedAttachmentName: nil
+                    ))
+                    matchedTextExactly = true
+                } else if !queryTokens.isEmpty {
+                    let lowerBody = msg.text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                    let matchedToks = queryTokens.filter { lowerBody.contains($0) }
+                    if matchedToks.count == queryTokens.count || (queryTokens.count >= 3 && matchedToks.count >= max(2, (queryTokens.count * 2) / 3)) {
+                        results.append(InChatMatch(
+                            id: "\(msg.nodeId)|exact",
+                            nodeId: msg.nodeId,
+                            turnIndex: turnIdx,
+                            kind: .exactPhrase,
+                            matchedPhrase: matchedToks.first ?? trimmed,
+                            semanticScore: nil,
+                            matchedAttachmentId: nil,
+                            matchedAttachmentName: nil
+                        ))
+                        matchedTextExactly = true
+                    }
+                }
+            }
+
+            // 2. Exact keyword match inside attached file names or transcribed/extracted PDF & photo text
+            if allowFiles && mode != .semanticOnly {
+                for att in msg.attachments {
+                    let haystack = "\(att.name)\n\(att.extractedText ?? "")"
+                    let hitExact = haystack.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                    let hitTokens: Bool = {
+                        guard !hitExact, !queryTokens.isEmpty else { return false }
+                        let folded = haystack.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                        return queryTokens.allSatisfy { folded.contains($0) }
+                    }()
+                    if hitExact || hitTokens {
+                        results.append(InChatMatch(
+                            id: "\(msg.nodeId)|att|\(att.id)",
+                            nodeId: msg.nodeId,
+                            turnIndex: turnIdx,
+                            kind: .attachmentText,
+                            matchedPhrase: trimmed,
+                            semanticScore: nil,
+                            matchedAttachmentId: att.id,
+                            matchedAttachmentName: att.name
+                        ))
+                    }
+                }
+            }
+
+            // 3. Sentence-level semantic search inside message body (highlights the exact best sentence!)
+            if allowMsg && !matchedTextExactly, let qVec = queryVec,
+               msg.text.trimmingCharacters(in: .whitespacesAndNewlines).count >= 14 {
+                let sentences = splitCandidateSentences(msg.text)
+                var bestSentence: String? = nil
+                var bestSim: Float = 0
+
+                for sent in sentences.prefix(24) {
+                    guard sent.count >= 12, let sVec = LocalSemanticEmbedder.embed(sent) else { continue }
+                    let sim = sVec.withUnsafeBufferPointer { LocalSemanticEmbedder.cosineSimilarity(qVec, $0) }
+                    if sim > bestSim {
+                        bestSim = sim
+                        bestSentence = sent
+                    }
+                }
+                // Fallback to whole-turn embedding if sentence split yielded nothing above threshold
+                if bestSim < 0.44, let fullVec = LocalSemanticEmbedder.embed(msg.text) {
+                    let fullSim = fullVec.withUnsafeBufferPointer { LocalSemanticEmbedder.cosineSimilarity(qVec, $0) }
+                    if fullSim >= 0.42 {
+                        bestSim = fullSim
+                        bestSentence = bestSentence ?? sentences.first ?? String(msg.text.prefix(160))
+                    }
+                }
+
+                if bestSim >= 0.42, let bestSentence {
+                    results.append(InChatMatch(
+                        id: "\(msg.nodeId)|sem",
+                        nodeId: msg.nodeId,
+                        turnIndex: turnIdx,
+                        kind: .semanticSentence,
+                        matchedPhrase: bestSentence,
+                        semanticScore: Double(bestSim),
+                        matchedAttachmentId: nil,
+                        matchedAttachmentName: nil
+                    ))
+                }
+            }
+
+            // 4. Semantic match inside attached file transcribed text
+            if allowFiles, let qVec = queryVec {
+                let alreadyMatchedAttIds = Set(results.filter { $0.nodeId == msg.nodeId }.compactMap(\.matchedAttachmentId))
+                for att in msg.attachments where !alreadyMatchedAttIds.contains(att.id) {
+                    guard let ext = att.extractedText, ext.count >= 14,
+                          let aVec = LocalSemanticEmbedder.embed("\(att.name): \(ext)") else { continue }
+                    let sim = aVec.withUnsafeBufferPointer { LocalSemanticEmbedder.cosineSimilarity(qVec, $0) }
+                    if sim >= 0.42 {
+                        results.append(InChatMatch(
+                            id: "\(msg.nodeId)|attsem|\(att.id)",
+                            nodeId: msg.nodeId,
+                            turnIndex: turnIdx,
+                            kind: .attachmentText,
+                            matchedPhrase: att.name,
+                            semanticScore: Double(sim),
+                            matchedAttachmentId: att.id,
+                            matchedAttachmentName: att.name
+                        ))
+                    }
+                }
+            }
+        }
+
+        return results
+    }
+
+    static func splitCandidateSentences(_ text: String) -> [String] {
+        var out: [String] = []
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = text
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            let s = text[range].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty { out.append(s) }
+            return true
+        }
+        if out.isEmpty {
+            out = text.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        return out
+    }
+
+    /// Produces a SwiftUI `AttributedString` with warm yellow/amber highlighting on exact keyword/phrase hits
+    /// and soft mint/cyan highlighting on semantically matched sentences.
+    static func highlightedAttributedString(
+        for text: String,
+        query: String,
+        semanticSentence: String?,
+        isFocusedBubble: Bool
+    ) -> AttributedString {
+        var attr = AttributedString(text)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Highlight semantic sentence first (soft mint/cyan) so exact tokens can layer cleanly on top
+        if let sent = semanticSentence?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sent.isEmpty,
+           let strRange = text.range(of: sent, options: [.caseInsensitive, .diacriticInsensitive]),
+           let attrRange = Range(strRange, in: attr) {
+            attr[attrRange].backgroundColor = Color.mint.opacity(isFocusedBubble ? 0.36 : 0.22)
+        }
+
+        guard !trimmed.isEmpty else { return attr }
+
+        let exactBg = isFocusedBubble ? Color.orange.opacity(0.42) : Color.yellow.opacity(0.36)
+
+        // 2. Highlight all verbatim phrase occurrences
+        var highlightedAnyExact = false
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<text.endIndex) {
+            if let attrRange = Range(range, in: attr) {
+                attr[attrRange].backgroundColor = exactBg
+                highlightedAnyExact = true
+            }
+            searchStart = range.upperBound
+        }
+
+        // 3. Fallback: highlight individual matching tokens (length >= 3) when query is multi-word
+        if !highlightedAnyExact {
+            let tokens = trimmed
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 3 }
+            for tok in tokens {
+                var start = text.startIndex
+                while start < text.endIndex,
+                      let range = text.range(of: tok, options: [.caseInsensitive, .diacriticInsensitive], range: start..<text.endIndex) {
+                    if let attrRange = Range(range, in: attr) {
+                        attr[attrRange].backgroundColor = exactBg
+                    }
+                    start = range.upperBound
+                }
+            }
+        }
+
+        return attr
+    }
+
+    /// Converts in-chat search matches directly into `SearchHit`s so users can click "Save Matches as Clip…" from inside any chat.
+    static func buildSearchHits(
+        from matches: [InChatMatch],
+        in session: ChatSessionSummary,
+        messages: [MessageNode]
+    ) -> [SearchHit] {
+        let byNodeId = Dictionary(uniqueKeysWithValues: messages.map { ($0.nodeId, $0) })
+        var out: [SearchHit] = []
+        var seen = Set<String>()
+        for m in matches {
+            guard let node = byNodeId[m.nodeId] else { continue }
+            if let attId = m.matchedAttachmentId,
+               let att = node.attachments.first(where: { $0.id == attId }) {
+                let key = "\(session.id)|\(node.nodeId)|attachment|\(att.name)"
+                guard seen.insert(key).inserted else { continue }
+                out.append(SearchHit(
+                    id: key,
+                    chatId: session.id,
+                    chatTitle: session.title,
+                    nodeId: node.nodeId,
+                    role: "ATTACHMENT",
+                    speakerLabel: att.name,
+                    timestampMs: att.timestampMs > 0 ? att.timestampMs : node.timestampMs,
+                    snippet: String((att.extractedText ?? att.name).prefix(200)),
+                    fullText: att.extractedText ?? att.name,
+                    matchSource: .attachmentText,
+                    score: m.semanticScore ?? 1.0,
+                    matchedAttachment: att,
+                    turnAttachments: [att]
+                ))
+            } else {
+                let key = "\(session.id)|\(node.nodeId)|message"
+                guard seen.insert(key).inserted else { continue }
+                out.append(SearchHit(
+                    id: key,
+                    chatId: session.id,
+                    chatTitle: session.title,
+                    nodeId: node.nodeId,
+                    role: node.role,
+                    speakerLabel: node.isUser ? "You" : (node.modelOrProvider.isEmpty ? "AI" : node.modelOrProvider),
+                    timestampMs: node.timestampMs,
+                    snippet: String(m.matchedPhrase.prefix(200)),
+                    fullText: node.text,
+                    matchSource: m.kind == .semanticSentence ? .semanticMeaning : .keywordMessage,
+                    score: m.semanticScore ?? 1.0,
+                    matchedAttachment: nil,
+                    turnAttachments: node.attachments
+                ))
+            }
+        }
+        return out
+    }
 }
 
 // MARK: - Universal Clip Query Formatter, External Web Launcher & Portable Bundle Exporter
 
 enum ClipQueryFormatter {
+    /// Produces canonically ordered, conversation-grouped, gap-marked context for ANY local or online LLM,
+    /// keeping attached photos/PDFs and transcribed text anchored directly beneath their owning turns.
     static func assembleForProvider(
         items: [ClipItem],
         vault: VaultStore,
@@ -492,13 +1554,37 @@ enum ClipQueryFormatter {
         attachmentRecords: [AttachmentRecord],
         sourceRefs: [ContextSourceRef]
     ) {
-        let basket = ClipBuilder.cherryPickItems(from: items, vault: vault)
-        return CherryPickAssembler.assemble(
+        let orderedAll = ClipBuilder.sortItems(items, by: .conversationOrder)
+        let includedOrdered = orderedAll.filter(\.isIncluded)
+        let basket = ClipBuilder.cherryPickItems(from: includedOrdered, vault: vault)
+        let base = CherryPickAssembler.assemble(
             items: basket,
             vault: vault,
             scrubPrivacy: scrubPrivacy,
             includeTranscribedFileText: includeTranscribedFileText
         )
+
+        // If items carry canonical turnIndex / pruned chatter metadata, render conversation-grouped
+        // markdown with explicit gap markers so downstream LLMs preserve exact causal context!
+        let hasCanonicalTurns = orderedAll.contains { $0.turnIndex >= 0 }
+        guard hasCanonicalTurns else { return base }
+
+        let syntheticClip = SavedClip(
+            id: "assemble",
+            title: "Conversation Context",
+            createdAtMs: 0,
+            updatedAtMs: 0,
+            items: orderedAll
+        )
+        let structuredMD = formatExportText(
+            clip: syntheticClip,
+            format: .promptMarkdown,
+            customPrompt: "",
+            scrubPrivacy: scrubPrivacy,
+            onlyUserSaid: false,
+            includeTranscribedFileText: includeTranscribedFileText
+        )
+        return (structuredMD, base.preparedFiles, base.attachmentRecords, base.sourceRefs)
     }
 
     static func formatExportText(
@@ -513,7 +1599,8 @@ enum ClipQueryFormatter {
             scrubPrivacy ? ClipPrivacyScrubber.scrub(s) : s
         }
 
-        let activeItems = clip.items.filter { item in
+        let orderedAll = ClipBuilder.sortItems(clip.items, by: .conversationOrder)
+        let activeItems = orderedAll.filter { item in
             guard item.isIncluded else { return false }
             if onlyUserSaid {
                 return item.isUserSaid || item.isAttachment
@@ -529,37 +1616,93 @@ enum ClipQueryFormatter {
                 md += "_\(maybeScrub(clip.notes))_\n"
             }
             md += "\n"
-            var sIdx = 0
-            var fIdx = 0
-            for item in activeItems {
-                if item.isAttachment {
-                    fIdx += 1
-                    let name = item.attachmentName ?? "Attached File"
-                    let note = maybeScrub(item.editedText.trimmingCharacters(in: .whitespacesAndNewlines))
-                    let transcript = maybeScrub(item.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines))
-                    md += "### [F\(fIdx)] Attached \(item.category.rawValue): `\(name)`"
-                    if !item.chatTitle.isEmpty { md += " *(from \"\(maybeScrub(item.chatTitle))\")*" }
-                    md += "\n"
-                    if !note.isEmpty { md += "Note: \(note)\n" }
-                    if includeTranscribedFileText && !transcript.isEmpty {
-                        md += "\n**Transcribed text from `\(name)`:**\n"
-                        md += "```text\n\(transcript)\n```\n"
-                    }
-                    md += "\n"
-                } else if item.kind == .codeSnippet {
-                    sIdx += 1
-                    md += "### [S\(sIdx)] Code (\(item.language.isEmpty ? "code" : item.language)) — \(maybeScrub(item.chatTitle))\n"
-                    md += "```\(item.language)\n\(maybeScrub(item.editedText))\n```\n\n"
-                } else {
-                    sIdx += 1
-                    let who = item.role.uppercased().contains("USER") ? "You" : item.speakerLabel
-                    let dateStr = item.timestampMs > 0
-                        ? " · " + Date(timeIntervalSince1970: Double(item.timestampMs) / 1000.0).formatted(date: .abbreviated, time: .omitted)
-                        : ""
-                    md += "### [S\(sIdx)] \(who) — \(maybeScrub(item.chatTitle))\(dateStr)\n"
-                    md += "\(maybeScrub(item.editedText.trimmingCharacters(in: .whitespacesAndNewlines)))\n\n"
+
+            // Preserve conversation grouping + exact turn order + explicit gap markers for pruned turns
+            var chatOrder: [String] = []
+            var totalTurnsByChat: [String: Int] = [:]
+            for it in orderedAll {
+                let key = it.chatId ?? it.chatTitle
+                if !chatOrder.contains(key) { chatOrder.append(key) }
+                if !it.isAttachment {
+                    totalTurnsByChat[key, default: 0] += 1
                 }
             }
+
+            var sIdx = 0
+            var fIdx = 0
+            var convNum = 0
+
+            for chatKey in chatOrder {
+                let chatActive = activeItems.filter { ($0.chatId ?? $0.chatTitle) == chatKey }
+                guard !chatActive.isEmpty else { continue }
+                convNum += 1
+                let title = maybeScrub(chatActive.first?.chatTitle ?? "Conversation")
+                let totalTurns = totalTurnsByChat[chatKey] ?? chatActive.filter { !$0.isAttachment }.count
+                let keptTurns = chatActive.filter { !$0.isAttachment }.count
+                let firstTs = chatActive.compactMap { $0.timestampMs > 0 ? $0.timestampMs : nil }.min()
+                let dateNote = firstTs.map {
+                    " (" + Date(timeIntervalSince1970: Double($0) / 1000.0).formatted(date: .abbreviated, time: .omitted) + ")"
+                } ?? ""
+                md += "## Conversation \(convNum): \"\(title)\"\(dateNote) — \(keptTurns) of \(max(totalTurns, keptTurns)) turns kept\n\n"
+
+                var lastRenderedTurnIdx: Int? = nil
+                let allChatTurnIndices = Set(orderedAll.filter { ($0.chatId ?? $0.chatTitle) == chatKey && !$0.isAttachment && $0.turnIndex >= 0 }.map(\.turnIndex))
+
+                for item in chatActive {
+                    // Emit explicit gap marker if pruned turns sit before this turn in the conversation
+                    if !item.isAttachment, item.turnIndex >= 0 {
+                        if let prevTurn = lastRenderedTurnIdx {
+                            if item.turnIndex > prevTurn + 1 {
+                                let gapStart = prevTurn + 2 // 1-based for humans/LLMs
+                                let gapEnd = item.turnIndex // 1-based
+                                let omittedCount = item.turnIndex - prevTurn - 1
+                                md += "_(… \(omittedCount) pruned turn\(omittedCount == 1 ? "" : "s") omitted: turns \(gapStart)–\(gapEnd) …)_\n\n"
+                            }
+                        } else if item.turnIndex > 0 && allChatTurnIndices.contains(where: { $0 < item.turnIndex }) {
+                            md += "_(… \(item.turnIndex) earlier pruned turn\(item.turnIndex == 1 ? "" : "s") omitted: turns 1–\(item.turnIndex) …)_\n\n"
+                        }
+                        lastRenderedTurnIdx = item.turnIndex
+                    }
+
+                    if item.isAttachment {
+                        fIdx += 1
+                        let name = item.attachmentName ?? "Attached File"
+                        let note = maybeScrub(item.editedText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let transcript = maybeScrub(item.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        let turnSuffix = item.turnIndex >= 0 ? " *(attached at Turn \(item.turnIndex + 1))*" : ""
+                        md += "### [F\(fIdx)] Attached \(item.category.rawValue): `\(name)`\(turnSuffix)\n"
+                        if !note.isEmpty { md += "Note: \(note)\n" }
+                        if includeTranscribedFileText && !transcript.isEmpty {
+                            md += "\n**Transcribed text from `\(name)`:**\n"
+                            md += "```text\n\(transcript)\n```\n"
+                        }
+                        md += "\n"
+                    } else if item.kind == .codeSnippet {
+                        sIdx += 1
+                        md += "### [S\(sIdx)] Code (\(item.language.isEmpty ? "code" : item.language)) — \(title)\n"
+                        md += "```\(item.language)\n\(maybeScrub(item.editedText))\n```\n\n"
+                    } else {
+                        sIdx += 1
+                        let who = item.role.uppercased().contains("USER") ? "You" : item.speakerLabel
+                        let turnTag = item.turnIndex >= 0 ? "Turn \(item.turnIndex + 1) · " : ""
+                        let hitTag = item.isDirectHit ? " ★" : ""
+                        let dateStr = item.timestampMs > 0
+                            ? " · " + Date(timeIntervalSince1970: Double(item.timestampMs) / 1000.0).formatted(date: .abbreviated, time: .omitted)
+                            : ""
+                        md += "### [S\(sIdx)] \(turnTag)\(who)\(hitTag)\(dateStr)\n"
+                        md += "\(maybeScrub(item.editedText.trimmingCharacters(in: .whitespacesAndNewlines)))\n\n"
+                    }
+                }
+
+                // Trailing omitted turns note if conversation ended with pruned chatter
+                if let lastTurn = lastRenderedTurnIdx,
+                   let maxTurn = allChatTurnIndices.max(),
+                   maxTurn > lastTurn {
+                    let trailingCount = maxTurn - lastTurn
+                    md += "_(… \(trailingCount) trailing pruned turn\(trailingCount == 1 ? "" : "s") omitted: turns \(lastTurn + 2)–\(maxTurn + 1) …)_\n\n"
+                }
+            }
+
             if !prompt.isEmpty {
                 md += "---\n\n### Question / Instruction\n\(prompt)\n"
             }
@@ -572,12 +1715,18 @@ enum ClipQueryFormatter {
                 lines.append("")
             }
             lines.append("Context from my saved notes & files (\(maybeScrub(clip.title))):")
+            var currentChatKey = ""
             for item in activeItems {
+                let cKey = item.chatId ?? item.chatTitle
+                if cKey != currentChatKey && !item.chatTitle.isEmpty {
+                    currentChatKey = cKey
+                    lines.append("")
+                    lines.append("=== \(maybeScrub(item.chatTitle)) ===")
+                }
                 if item.isAttachment {
                     let name = item.attachmentName ?? "Attached File"
                     let note = maybeScrub(item.editedText.trimmingCharacters(in: .whitespacesAndNewlines))
                     let transcript = maybeScrub(item.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines))
-                    lines.append("")
                     lines.append("[Attached \(item.category.rawValue): \(name)]" + (note.isEmpty ? "" : " — \(note)"))
                     if includeTranscribedFileText && !transcript.isEmpty {
                         lines.append(transcript)
@@ -585,7 +1734,8 @@ enum ClipQueryFormatter {
                 } else {
                     let body = maybeScrub(item.editedText.trimmingCharacters(in: .whitespacesAndNewlines))
                     if !body.isEmpty {
-                        lines.append("- \(body)")
+                        let turnPrefix = item.turnIndex >= 0 ? "[Turn \(item.turnIndex + 1)] " : ""
+                        lines.append("- \(turnPrefix)\(body)")
                     }
                 }
             }
@@ -600,10 +1750,14 @@ enum ClipQueryFormatter {
                     "speaker": item.speakerLabel,
                     "chat_title": maybeScrub(item.chatTitle),
                     "timestamp_ms": item.timestampMs,
+                    "turn_index": item.turnIndex,
+                    "is_direct_hit": item.isDirectHit,
+                    "topic_segment_id": item.topicSegmentId,
                     "text": maybeScrub(item.editedText),
                     "is_included": item.isIncluded
                 ]
                 if let q = item.sourceQuery { d["source_query"] = q }
+                if let pr = item.pruneReason { d["prune_reason"] = pr }
                 if let name = item.attachmentName { d["attachment_name"] = name }
                 if let mime = item.attachmentMime { d["attachment_mime"] = mime }
                 if let sha = item.attachmentSha256 { d["attachment_sha256"] = sha }
@@ -630,7 +1784,9 @@ enum ClipQueryFormatter {
                     "queries": recipe.queries,
                     "speaker": recipe.filter.speaker.rawValue,
                     "match_mode": recipe.filter.mode.rawValue,
-                    "include_user_attachments": recipe.includeUserAttachments
+                    "include_user_attachments": recipe.includeUserAttachments,
+                    "capture_scope": recipe.captureScope.rawValue,
+                    "prune_preset": recipe.prunePreset.rawValue
                 ]
             }
             if let data = try? SafeJSON.encode(root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
@@ -969,7 +2125,14 @@ struct SearchHitsColumnView: View {
 
                     HStack(spacing: 10) {
                         Button("Open in Chat") {
-                            state.selectSession(hit.chatId, jumpToNode: hit.nodeId)
+                            state.jumpToChat(
+                                chatId: hit.chatId,
+                                nodeId: hit.nodeId,
+                                autoSearchPhrase: state.searchQuery,
+                                matchMode: state.searchFilter.mode,
+                                highlightAttachmentId: hit.matchedAttachment?.id,
+                                originLabel: "Search Result"
+                            )
                         }
                         .font(.caption2)
                         .buttonStyle(.borderless)
@@ -1032,42 +2195,35 @@ struct SaveClipSheet: View {
     @ViewState private var notes: String = ""
     @ViewState private var defaultPrompt: String = ""
     @ViewState private var clipMode: ClipMode = .smartRefreshable
+    @ViewState private var captureScope: ClipCaptureScope = .wholeConversationAutoPruned
+    @ViewState private var prunePreset: ClipPrunePreset = .topicFocused
     @ViewState private var includeTurnAttachments: Bool = true
     @ViewState private var onlyKeepUserSaid: Bool = false
+    @ViewState private var previewItems: [ClipItem] = []
+    @ViewState private var previewFilter: Int = 0 // 0 = All, 1 = Included, 2 = Pruned (Off)
     @ViewState private var isSaving: Bool = false
     @ViewState private var errorMessage: String? = nil
 
-    private var previewCounts: (excerpts: Int, files: Int) {
-        switch source {
-        case .searchHits(let hits, _, _):
-            let filtered = onlyKeepUserSaid ? hits.filter { $0.isUserMessage || $0.isAttachmentHit } : hits
-            var excerpts = 0
-            var fileIds = Set<String>()
-            for h in filtered {
-                if let att = h.matchedAttachment {
-                    fileIds.insert(att.id)
-                } else {
-                    excerpts += 1
-                    if includeTurnAttachments {
-                        for att in h.turnAttachments { fileIds.insert(att.id) }
-                    }
-                }
+    private var includedCount: Int { previewItems.filter(\.isIncluded).count }
+    private var prunedCount: Int { previewItems.filter { !$0.isIncluded }.count }
+    private var includedFileCount: Int { previewItems.filter { $0.isIncluded && $0.isAttachment }.count }
+
+    private var visiblePreviewIndices: [Int] {
+        previewItems.indices.filter { idx in
+            switch previewFilter {
+            case 1: return previewItems[idx].isIncluded
+            case 2: return !previewItems[idx].isIncluded
+            default: return true
             }
-            return (excerpts, fileIds.count)
-        case .cherryPickBasket:
-            let active = state.cherryPickBasket.filter(\.isIncluded)
-            let filtered = onlyKeepUserSaid ? active.filter { $0.isUserSaid || $0.isAttachment } : active
-            let files = filtered.filter(\.isAttachment).count
-            return (filtered.count - files, files)
         }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Save Reusable Clip")
                     .font(.title3.bold())
-                Text("Save what you said along with attached photos, PDFs, and their transcribed text so you can reuse them as a query with any local or online AI service.")
+                Text("Preserves exact conversation order, attached photos/PDFs & transcribed text, and soft-prunes unnecessary chatter (unchecked below so you can review every pruned turn).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1076,28 +2232,149 @@ struct SaveClipSheet: View {
                 TextField("Clip Title", text: $title, prompt: Text("e.g. Roofing Quotes & Decisions"))
                 TextField("Notes (optional)", text: $notes, prompt: Text("What this clip is for…"))
                 TextField("Default Query Prompt (optional)", text: $defaultPrompt, prompt: Text("e.g. Compare my past requirements and attached quotes…"), axis: .vertical)
-                    .lineLimit(2...4)
+                    .lineLimit(2...3)
 
                 if case .searchHits = source {
+                    Picker("Capture Scope", selection: $captureScope) {
+                        ForEach(ClipCaptureScope.allCases) { s in
+                            Text(s.displayName).tag(s)
+                        }
+                    }
+
+                    if captureScope == .wholeConversationAutoPruned {
+                        Picker("Chatter Pruning", selection: $prunePreset) {
+                            ForEach(ClipPrunePreset.allCases) { p in
+                                Text(p.displayName).tag(p)
+                            }
+                        }
+                        Text(prunePreset.plainDescription)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Picker("Clip Behavior", selection: $clipMode) {
                         ForEach(ClipMode.allCases) { m in
                             Text(m.displayName).tag(m)
                         }
                     }
 
-                    Toggle("Save attached photos, PDFs & files from matched turns (and transcribe text)", isOn: $includeTurnAttachments)
+                    Toggle("Save attached photos, PDFs & files (and transcribe text)", isOn: $includeTurnAttachments)
                 }
 
                 Toggle("Filter to only what I said (+ attached files)", isOn: $onlyKeepUserSaid)
             }
             .formStyle(.grouped)
+            .frame(maxHeight: 270)
 
-            HStack(spacing: 10) {
-                Label("\(previewCounts.excerpts) excerpt\(previewCounts.excerpts == 1 ? "" : "s")", systemImage: "quote.bubble")
-                Label("\(previewCounts.files) attached file\(previewCounts.files == 1 ? "" : "s") (photos/PDFs transcribed on save)", systemImage: "doc.text.viewfinder")
+            // Live Reviewable List of Kept (Checked) vs Pruned (Unchecked) Turns
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Review Clip Items (Exact Chat Order)")
+                        .font(.caption.weight(.semibold))
+
+                    Picker("Preview Filter", selection: $previewFilter) {
+                        Text("All (\(previewItems.count))").tag(0)
+                        Text("Included (\(includedCount))").tag(1)
+                        Text("Pruned / Off (\(prunedCount))").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(maxWidth: 320)
+
+                    Spacer()
+
+                    Label("\(includedFileCount) file\(includedFileCount == 1 ? "" : "s")", systemImage: "doc.text.viewfinder")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if visiblePreviewIndices.isEmpty {
+                    Text(previewFilter == 2 ? "No turns were pruned." : "No items match this filter.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 90, alignment: .center)
+                        .background(Color.secondary.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 5) {
+                            ForEach(visiblePreviewIndices, id: \.self) { idx in
+                                let item = previewItems[idx]
+                                HStack(alignment: .top, spacing: 8) {
+                                    Toggle("", isOn: Binding(
+                                        get: { previewItems[idx].isIncluded },
+                                        set: { newVal in
+                                            previewItems[idx].isIncluded = newVal
+                                            if newVal {
+                                                previewItems[idx].pruneReason = nil
+                                            } else if previewItems[idx].pruneReason == nil {
+                                                previewItems[idx].pruneReason = "Manually unchecked"
+                                            }
+                                        }
+                                    ))
+                                    .labelsHidden()
+                                    .padding(.top, 2)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            if item.turnIndex >= 0 {
+                                                Text("T\(item.turnIndex + 1)")
+                                                    .font(.caption2.monospaced().weight(.semibold))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Text(item.isAttachment ? (item.attachmentName ?? "File") : (item.isUserSaid ? "You" : item.speakerLabel))
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(item.isAttachment ? .orange : (item.isUserSaid ? Color.accentColor : .secondary))
+                                            if item.isDirectHit {
+                                                Text("★ Match")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.yellow.opacity(0.22))
+                                                    .foregroundStyle(.orange)
+                                                    .clipShape(Capsule())
+                                            }
+                                            if !item.isIncluded {
+                                                Text("Pruned · \(item.pruneReason ?? "Excluded")")
+                                                    .font(.caption2)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.secondary.opacity(0.16))
+                                                    .foregroundStyle(.secondary)
+                                                    .clipShape(Capsule())
+                                            }
+                                            Spacer()
+                                            Text(item.chatTitle)
+                                                .font(.caption2)
+                                                .foregroundStyle(.tertiary)
+                                                .lineLimit(1)
+                                        }
+
+                                        let bodyPreview = item.isAttachment
+                                            ? (item.hasTranscribedText ? "Transcribed: \(item.transcribedText)" : "Attached \(item.category.rawValue)")
+                                            : item.editedText
+                                        Text(bodyPreview.replacingOccurrences(of: "\n", with: " "))
+                                            .font(.caption2)
+                                            .foregroundStyle(item.isIncluded ? .primary : .secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(item.isIncluded ? Color(nsColor: .controlBackgroundColor) : Color.secondary.opacity(0.06))
+                                .opacity(item.isIncluded ? 1.0 : 0.68)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .frame(height: 190)
+                    .background(Color.secondary.opacity(0.05))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.2)))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
 
             if let err = errorMessage {
                 Label(err, systemImage: "exclamationmark.triangle.fill")
@@ -1106,6 +2383,9 @@ struct SaveClipSheet: View {
             }
 
             HStack {
+                Text("Checked items (\(includedCount)) are sent to AI services; unchecked pruned items (\(prunedCount)) stay hidden & reviewable.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -1115,16 +2395,16 @@ struct SaveClipSheet: View {
                     if isSaving {
                         ProgressView().controlSize(.small)
                     } else {
-                        Label("Save Clip", systemImage: "bookmark.fill")
+                        Label("Save Clip (\(includedCount) Included)", systemImage: "bookmark.fill")
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isSaving || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || includedCount == 0)
             }
         }
         .padding(18)
-        .frame(width: 540)
+        .frame(width: 660, height: 640)
         .onAppear {
             switch source {
             case .searchHits(_, let query, let filter):
@@ -1135,11 +2415,59 @@ struct SaveClipSheet: View {
                 onlyKeepUserSaid = (filter.speaker == .userOnly || filter.speaker == .userAndFiles)
                 includeTurnAttachments = state.includeTurnAttachmentsOnClip
                 clipMode = .smartRefreshable
+                captureScope = .wholeConversationAutoPruned
+                prunePreset = .topicFocused
             case .cherryPickBasket:
                 if title.isEmpty {
                     title = "Curated Clip (\(Date().formatted(date: .abbreviated, time: .omitted)))"
                 }
                 clipMode = .staticSnapshot
+            }
+            rebuildPreview()
+        }
+        .onChange(of: captureScope) { _, _ in rebuildPreview() }
+        .onChange(of: prunePreset) { _, _ in rebuildPreview() }
+        .onChange(of: includeTurnAttachments) { _, _ in rebuildPreview() }
+        .onChange(of: onlyKeepUserSaid) { _, _ in rebuildPreview() }
+    }
+
+    private func rebuildPreview() {
+        let previewId = "preview-clip"
+        switch source {
+        case .searchHits(let hits, let query, _):
+            if captureScope == .wholeConversationAutoPruned {
+                previewItems = ConversationChatterPruner.buildWholeConversationClipItems(
+                    from: hits,
+                    clipId: previewId,
+                    query: query,
+                    preset: prunePreset,
+                    userSaidOnly: onlyKeepUserSaid,
+                    includeTurnAttachments: includeTurnAttachments,
+                    vault: state.vault
+                )
+            } else {
+                let targetHits = onlyKeepUserSaid ? hits.filter { $0.isUserMessage || $0.isAttachmentHit } : hits
+                previewItems = ClipBuilder.itemsFromSearchHits(
+                    targetHits,
+                    clipId: previewId,
+                    query: query,
+                    includeTurnAttachments: includeTurnAttachments,
+                    vault: state.vault
+                )
+            }
+        case .cherryPickBasket:
+            let items = ClipBuilder.itemsFromCherryPickBasket(state.cherryPickBasket, clipId: previewId, vault: state.vault)
+            if onlyKeepUserSaid {
+                previewItems = items.map { it in
+                    var copy = it
+                    if !copy.isUserSaid && !copy.isAttachment {
+                        copy.isIncluded = false
+                        copy.pruneReason = "AI reply (user-only filter)"
+                    }
+                    return copy
+                }
+            } else {
+                previewItems = items
             }
         }
     }
@@ -1156,16 +2484,18 @@ struct SaveClipSheet: View {
             if onlyKeepUserSaid && filter.speaker == .all {
                 filter.speaker = includeTurnAttachments ? .userAndFiles : .userOnly
             }
-            let targetHits = onlyKeepUserSaid ? hits.filter { $0.isUserMessage || $0.isAttachmentHit } : hits
             if let saved = state.createAndSaveClip(
                 title: cleanTitle,
                 notes: cleanNotes,
                 defaultPrompt: cleanPrompt,
                 mode: clipMode,
-                hits: targetHits,
+                hits: hits,
                 query: query,
                 filter: filter,
-                includeTurnAttachments: includeTurnAttachments
+                includeTurnAttachments: includeTurnAttachments,
+                captureScope: captureScope,
+                prunePreset: prunePreset,
+                precomputedItems: previewItems
             ) {
                 state.selectSavedClip(saved.id)
                 dismiss()
@@ -1175,14 +2505,11 @@ struct SaveClipSheet: View {
             }
 
         case .cherryPickBasket:
-            let items = onlyKeepUserSaid
-                ? state.cherryPickBasket.filter { $0.isUserSaid || $0.isAttachment }
-                : state.cherryPickBasket
             if let saved = state.createAndSaveClipFromBasket(
                 title: cleanTitle,
                 notes: cleanNotes,
                 defaultPrompt: cleanPrompt,
-                overrideBasket: items
+                precomputedItems: previewItems
             ) {
                 state.selectSavedClip(saved.id)
                 dismiss()
@@ -1204,7 +2531,8 @@ struct SavedClipDetailView: View {
     @ViewState private var runs: [ClipRunRecord] = []
     @ViewState private var selectedItemId: String? = nil
     @ViewState private var itemFilter: ClipItemFilter = .all
-    @ViewState private var sortOrder: ClipSortOrder = .manual
+    @ViewState private var sortOrder: ClipSortOrder = .conversationOrder
+    @ViewState private var isRunningSmartPrune: Bool = false
 
     // Query & Provider Runner
     @ViewState private var queryPrompt: String = ""
@@ -1243,6 +2571,8 @@ struct SavedClipDetailView: View {
             let item = clip.items[idx]
             switch itemFilter {
             case .all: return true
+            case .includedOnly: return item.isIncluded
+            case .prunedOnly: return !item.isIncluded
             case .userSaidOnly: return item.isUserSaid
             case .filesOnly: return item.isAttachment
             }
@@ -1355,9 +2685,15 @@ struct SavedClipDetailView: View {
                 .font(.headline)
 
                 HStack(spacing: 8) {
-                    Text("\(currentClip.userExcerptCount) user excerpt\(currentClip.userExcerptCount == 1 ? "" : "s")")
+                    Text("\(currentClip.includedItems.count) included")
+                        .foregroundStyle(.primary)
+                    if currentClip.prunedItemCount > 0 {
+                        Text("·")
+                        Text("\(currentClip.prunedItemCount) pruned (unchecked)")
+                            .foregroundStyle(.orange)
+                    }
                     Text("·")
-                    Text("\(currentClip.fileCount) attached file\(currentClip.fileCount == 1 ? "" : "s") (\(currentClip.transcribedFileCount) with transcribed text)")
+                    Text("\(currentClip.fileCount) file\(currentClip.fileCount == 1 ? "" : "s") (\(currentClip.transcribedFileCount) transcribed)")
                     Text("·")
                     Text("~\(sizeEst.pages) page\(sizeEst.pages == 1 ? "" : "s") · ~\(sizeEst.tokens) tokens")
                 }
@@ -1420,9 +2756,8 @@ struct SavedClipDetailView: View {
                     Text(f.rawValue).tag(f)
                 }
             }
-            .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 320)
+            .frame(width: 170)
             .controlSize(.small)
 
             Picker("Sort", selection: $sortOrder) {
@@ -1439,6 +2774,54 @@ struct SavedClipDetailView: View {
                 clip = c
                 persistClip()
             }
+
+            Menu {
+                Section("Local Chatter Pruning (Unchecks Noise — Fully Reviewable)") {
+                    ForEach(ClipPrunePreset.allCases) { preset in
+                        Button(preset.displayName) {
+                            guard var c = clip else { return }
+                            let userOnly = itemFilter == .userSaidOnly || (c.queryRecipe?.filter.speaker == .userOnly)
+                            c.items = ConversationChatterPruner.reapplyPrunePreset(preset, userSaidOnly: userOnly, to: c.items)
+                            if var recipe = c.queryRecipe {
+                                recipe.prunePreset = preset
+                                c.queryRecipe = recipe
+                            }
+                            clip = c
+                            persistClip()
+                            statusBanner = "Applied \(preset.displayName): \(c.includedItems.count) included, \(c.prunedItemCount) unchecked for review."
+                        }
+                    }
+                }
+                Divider()
+                Button {
+                    Task { await runSmartAIPrune(currentClip) }
+                } label: {
+                    Label("Smart AI Prune (\(selectedProvider.badgeName))", systemImage: "wand.and.stars")
+                }
+                .disabled(isRunningSmartPrune || currentClip.items.isEmpty)
+
+                if currentClip.prunedItemCount > 0 {
+                    Divider()
+                    Button("Remove All \(currentClip.prunedItemCount) Unchecked Item(s) Permanently", role: .destructive) {
+                        guard var c = clip else { return }
+                        c.items.removeAll { !$0.isIncluded }
+                        clip = c
+                        if let sel = selectedItemId, !c.items.contains(where: { $0.id == sel }) {
+                            selectedItemId = c.items.first?.id
+                        }
+                        persistClip()
+                        statusBanner = "Removed unchecked pruned items from this Clip."
+                    }
+                }
+            } label: {
+                if isRunningSmartPrune {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Label("Prune Chatter", systemImage: "scissors")
+                }
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
 
             Button("Trim Long Text") {
                 guard var c = clip else { return }
@@ -1497,22 +2880,54 @@ struct SavedClipDetailView: View {
                         HStack(spacing: 7) {
                             Toggle("", isOn: Binding(
                                 get: { clip?.items[idx].isIncluded ?? true },
-                                set: { clip?.items[idx].isIncluded = $0; persistClip() }
+                                set: { newVal in
+                                    clip?.items[idx].isIncluded = newVal
+                                    if newVal {
+                                        clip?.items[idx].pruneReason = nil
+                                    } else if clip?.items[idx].pruneReason == nil {
+                                        clip?.items[idx].pruneReason = "Manually unchecked"
+                                    }
+                                    persistClip()
+                                }
                             ))
                             .labelsHidden()
 
                             Image(systemName: iconForClipItem(item))
-                                .foregroundStyle(item.isAttachment ? .orange : Color.accentColor)
+                                .foregroundStyle(item.isIncluded ? (item.isAttachment ? .orange : Color.accentColor) : .secondary)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(item.displayTitle)
-                                    .font(.caption.weight(.medium))
-                                    .lineLimit(1)
                                 HStack(spacing: 4) {
-                                    Text(item.displaySubtitle)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    if item.turnIndex >= 0 {
+                                        Text("T\(item.turnIndex + 1)")
+                                            .font(.caption2.monospaced().weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(item.displayTitle)
+                                        .font(.caption.weight(.medium))
                                         .lineLimit(1)
+                                    if item.isDirectHit {
+                                        Text("★")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                            .help("Direct keyword or semantic match")
+                                    }
+                                }
+                                HStack(spacing: 4) {
+                                    if !item.isIncluded {
+                                        Text("Pruned · \(item.pruneReason ?? "Excluded")")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.orange.opacity(0.14))
+                                            .foregroundStyle(.orange)
+                                            .clipShape(Capsule())
+                                            .lineLimit(1)
+                                    } else {
+                                        Text(item.displaySubtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                     if item.isAttachment && item.hasTranscribedText {
                                         Image(systemName: "text.viewfinder")
                                             .font(.caption2)
@@ -1521,6 +2936,7 @@ struct SavedClipDetailView: View {
                                     }
                                 }
                             }
+                            .opacity(item.isIncluded ? 1.0 : 0.62)
 
                             Spacer()
 
@@ -1549,8 +2965,15 @@ struct SavedClipDetailView: View {
                                 }
                                 if let cid = item.chatId, !cid.isEmpty {
                                     Button("Jump to Original Chat") {
-                                        state.sidebarSelection = .allChats
-                                        state.selectSession(cid, jumpToNode: item.nodeId)
+                                        let anchor = ClipBuilder.anchorPhraseForJump(item: item)
+                                        state.jumpToChat(
+                                            chatId: cid,
+                                            nodeId: item.nodeId,
+                                            autoSearchPhrase: anchor.phrase,
+                                            matchMode: anchor.mode,
+                                            highlightAttachmentId: item.attachmentId,
+                                            originLabel: "From Clip"
+                                        )
                                     }
                                 }
                                 Divider()
@@ -1605,8 +3028,15 @@ struct SavedClipDetailView: View {
                                 Spacer()
                                 if let cid = item.chatId, !cid.isEmpty {
                                     Button("Open Source Chat") {
-                                        state.sidebarSelection = .allChats
-                                        state.selectSession(cid, jumpToNode: item.nodeId)
+                                        let anchor = ClipBuilder.anchorPhraseForJump(item: item)
+                                        state.jumpToChat(
+                                            chatId: cid,
+                                            nodeId: item.nodeId,
+                                            autoSearchPhrase: anchor.phrase,
+                                            matchMode: anchor.mode,
+                                            highlightAttachmentId: item.attachmentId,
+                                            originLabel: "From Clip"
+                                        )
                                     }
                                     .font(.caption)
                                     .buttonStyle(.bordered)
@@ -2080,6 +3510,24 @@ struct SavedClipDetailView: View {
                         : "Transcribed \(extracted.count) characters of text from \(url.lastPathComponent)."
                 }
             }
+        }
+    }
+
+    private func runSmartAIPrune(_ currentClip: SavedClip) async {
+        isRunningSmartPrune = true
+        errorMessage = nil
+        defer { isRunningSmartPrune = false }
+        do {
+            let res = try await ConversationChatterPruner.applySmartAIPrune(
+                clip: currentClip,
+                provider: selectedProvider,
+                settings: state.providerSettings
+            )
+            clip?.items = res.updatedItems
+            persistClip()
+            statusBanner = "Smart AI Prune finished: \(res.keptCount) included, \(res.prunedCount) unchecked for review."
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

@@ -441,6 +441,51 @@ struct SearchResultItem: Identifiable, Hashable, Sendable {
     let matchedDateMs: Int64?
 }
 
+enum InChatMatchKind: String, Hashable, Sendable {
+    case exactPhrase = "Exact match"
+    case semanticSentence = "Related meaning"
+    case attachmentText = "Inside file"
+}
+
+struct InChatMatch: Identifiable, Hashable, Sendable {
+    let id: String
+    let nodeId: String
+    let turnIndex: Int
+    let kind: InChatMatchKind
+    let matchedPhrase: String
+    let semanticScore: Double?
+    let matchedAttachmentId: String?
+    let matchedAttachmentName: String?
+}
+
+struct ChatJumpTarget: Equatable, Hashable, Sendable {
+    let id: UUID
+    let chatId: String
+    let nodeId: String?
+    let autoSearchPhrase: String?
+    let matchMode: SearchMatchMode
+    let highlightAttachmentId: String?
+    let originLabel: String?
+
+    init(
+        id: UUID = UUID(),
+        chatId: String,
+        nodeId: String? = nil,
+        autoSearchPhrase: String? = nil,
+        matchMode: SearchMatchMode = .hybrid,
+        highlightAttachmentId: String? = nil,
+        originLabel: String? = nil
+    ) {
+        self.id = id
+        self.chatId = chatId
+        self.nodeId = nodeId
+        self.autoSearchPhrase = autoSearchPhrase
+        self.matchMode = matchMode
+        self.highlightAttachmentId = highlightAttachmentId
+        self.originLabel = originLabel
+    }
+}
+
 enum TimeTravelMode: String, CaseIterable, Identifiable, Sendable {
     case onThisDay = "Conversations on This Day"
     case libraryAsOfDay = "Vault State As of Day"
@@ -758,6 +803,7 @@ enum ClipItemKind: String, Codable, Hashable, Sendable {
 }
 
 enum ClipSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case conversationOrder = "Conversation Order"
     case manual = "Manual Order"
     case chronological = "Timeline (Oldest First)"
     case reverseChronological = "Newest First"
@@ -767,11 +813,58 @@ enum ClipSortOrder: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum ClipItemFilter: String, CaseIterable, Identifiable, Sendable {
-    case all = "All Items"
+    case all = "All (Kept + Pruned)"
+    case includedOnly = "Included"
+    case prunedOnly = "Pruned (Review)"
     case userSaidOnly = "Only What I Said"
     case filesOnly = "Photos, PDFs & Files"
 
     var id: String { rawValue }
+}
+
+enum ClipCaptureScope: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case wholeConversationAutoPruned = "whole_pruned"
+    case matchedExcerptsOnly = "excerpts_only"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .wholeConversationAutoPruned: return "Whole Matching Chat(s) · Auto-Pruned"
+        case .matchedExcerptsOnly: return "Matched Excerpts Only (Ordered)"
+        }
+    }
+}
+
+enum ClipPrunePreset: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case topicFocused = "topic_focused"
+    case tightWindow = "tight_window"
+    case lightCleanup = "light_cleanup"
+    case keepEverything = "keep_all"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .topicFocused: return "Topic-Focused (Recommended)"
+        case .tightWindow: return "Matched Moments (±1 Turn)"
+        case .lightCleanup: return "Light Cleanup (Filler Only)"
+        case .keepEverything: return "Keep Everything"
+        }
+    }
+
+    var plainDescription: String {
+        switch self {
+        case .topicFocused:
+            return "Keeps full relevant topic section(s), opening context, and follow-up corrections; unchecks off-topic tangents & filler."
+        case .tightWindow:
+            return "Keeps direct keyword/semantic hits ±1 turn plus opening context & corrections; unchecks everything else."
+        case .lightCleanup:
+            return "Keeps the full conversation in order; unchecks only short acknowledgments ('ok', 'thanks') & duplicate retries."
+        case .keepEverything:
+            return "Checks every turn verbatim in canonical conversation order."
+        }
+    }
 }
 
 enum ClipExportFormat: String, CaseIterable, Identifiable, Sendable {
@@ -808,6 +901,31 @@ struct ClipQueryRecipe: Codable, Hashable, Sendable {
     var queries: [String]
     var filter: SearchFilter
     var includeUserAttachments: Bool = true
+    var captureScope: ClipCaptureScope = .wholeConversationAutoPruned
+    var prunePreset: ClipPrunePreset = .topicFocused
+
+    init(
+        queries: [String],
+        filter: SearchFilter,
+        includeUserAttachments: Bool = true,
+        captureScope: ClipCaptureScope = .wholeConversationAutoPruned,
+        prunePreset: ClipPrunePreset = .topicFocused
+    ) {
+        self.queries = queries
+        self.filter = filter
+        self.includeUserAttachments = includeUserAttachments
+        self.captureScope = captureScope
+        self.prunePreset = prunePreset
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        queries = try c.decode([String].self, forKey: .queries)
+        filter = try c.decode(SearchFilter.self, forKey: .filter)
+        includeUserAttachments = (try? c.decode(Bool.self, forKey: .includeUserAttachments)) ?? true
+        captureScope = (try? c.decode(ClipCaptureScope.self, forKey: .captureScope)) ?? .wholeConversationAutoPruned
+        prunePreset = (try? c.decode(ClipPrunePreset.self, forKey: .prunePreset)) ?? .topicFocused
+    }
 }
 
 struct ClipItem: Identifiable, Codable, Hashable, Sendable {
@@ -834,6 +952,10 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     var attachmentSha256: String?
     var localFilePath: String?
     var isIncluded: Bool = true
+    var turnIndex: Int = -1               // Canonical 0-based turn index along linearized conversation thread
+    var isDirectHit: Bool = false         // True if turn directly matched keyword/semantic search
+    var topicSegmentId: Int = 0           // On-device semantic topic segment ID within the chat
+    var pruneReason: String? = nil        // Non-nil when unchecked/soft-pruned by ConversationChatterPruner
 
     var isAttachment: Bool {
         kind == .vaultAttachment || kind == .localFile
@@ -926,6 +1048,8 @@ struct SavedClip: Identifiable, Codable, Hashable, Sendable {
     var runCount: Int = 0
 
     var includedItems: [ClipItem] { items.filter(\.isIncluded) }
+    var prunedItemCount: Int { items.filter { !$0.isIncluded }.count }
+    var directHitCount: Int { items.filter(\.isDirectHit).count }
     var userExcerptCount: Int { items.filter(\.isUserSaid).count }
     var fileCount: Int { items.filter(\.isAttachment).count }
     var transcribedFileCount: Int { items.filter { $0.isAttachment && $0.hasTranscribedText }.count }
