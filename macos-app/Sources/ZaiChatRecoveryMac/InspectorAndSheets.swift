@@ -1056,6 +1056,7 @@ struct CherryPickWorkbenchSheet: View {
     @ViewState private var selectedItemID: String? = nil
     @ViewState private var userQuestion: String = ""
     @ViewState private var primaryProvider: FollowUpProviderKind = LocalSecretVault.loadProviderSettings().preferredProvider
+    @ViewState private var targetZCodeProjectId: String = ""
     @ViewState private var newConversationTitle: String = "Cherry-Picked Synthesis"
     @ViewState private var isRunningPrimary: Bool = false
     @ViewState private var primaryReply: String = ""
@@ -1459,6 +1460,23 @@ struct CherryPickWorkbenchSheet: View {
                             .foregroundStyle(primaryProvider.isLocalPrivate ? .green : .blue)
                         }
 
+                        if primaryProvider == .zcode {
+                            HStack(spacing: 8) {
+                                Text("ZCode Project:")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("ZCode Project", selection: $targetZCodeProjectId) {
+                                    Text("Auto / Staging Folder").tag("")
+                                    ForEach(state.zcodeProjects) { proj in
+                                        Text(proj.name).tag(proj.projectId)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: 260)
+                                Spacer()
+                            }
+                        }
+
                         HStack(spacing: 12) {
                             Toggle("Include file transcribed text", isOn: $includeTranscribedFileText)
                                 .font(.caption2)
@@ -1494,6 +1512,10 @@ struct CherryPickWorkbenchSheet: View {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(out, forType: .string)
                                     clipStatusBanner = "Copied Clip + transcribed file text to clipboard."
+                                }
+                                Button("Send Selection to ZCode.app (with .zcodetransfer & files)") {
+                                    primaryProvider = .zcode
+                                    Task { await runPrimaryAsk() }
                                 }
                                 Divider()
                                 ForEach(ExternalWebDestination.allCases.filter { $0 != .custom }) { dest in
@@ -1687,6 +1709,7 @@ struct CherryPickWorkbenchSheet: View {
             includeTranscribedFileText: includeTranscribedFileText
         )
         let questionToSend = scrubPrivacyBeforeSend ? ClipPrivacyScrubber.scrub(userQuestion) : userQuestion
+        let selectedProj = state.zcodeProjects.first(where: { $0.projectId == targetZCodeProjectId })
         do {
             let outcome = try await FollowUpService.askCherryPicked(
                 assembledContextMarkdown: assembled.contextMarkdown,
@@ -1694,7 +1717,8 @@ struct CherryPickWorkbenchSheet: View {
                 sourceRefs: assembled.sourceRefs,
                 userQuestion: questionToSend,
                 provider: primaryProvider,
-                settings: state.providerSettings
+                settings: state.providerSettings,
+                targetZCodeProject: selectedProj
             )
             primaryReply = outcome.replyText
             primaryBadge = outcome.providerBadge

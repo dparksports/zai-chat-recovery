@@ -1209,6 +1209,8 @@ struct SavedClipDetailView: View {
     // Query & Provider Runner
     @ViewState private var queryPrompt: String = ""
     @ViewState private var selectedProvider: FollowUpProviderKind = LocalSecretVault.loadProviderSettings().preferredProvider
+    @ViewState private var targetZCodeProjectId: String = ""
+    @ViewState private var zcodeHandoffStartedAtMs: Int64 = 0
     @ViewState private var scrubPrivacyBeforeSend: Bool = false
     @ViewState private var includeTranscribedFileText: Bool = true
     @ViewState private var isRunningQuery: Bool = false
@@ -1715,6 +1717,27 @@ struct SavedClipDetailView: View {
                             Spacer()
                         }
 
+                        if selectedProvider == .zcode {
+                            HStack(spacing: 8) {
+                                Text("ZCode Project:")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("ZCode Project", selection: $targetZCodeProjectId) {
+                                    Text("Auto / Staging Folder").tag("")
+                                    ForEach(state.zcodeProjects) { proj in
+                                        Text(proj.name).tag(proj.projectId)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: 260)
+
+                                Spacer()
+                                Text(ZCodeContinuityService.installedZCodeAppURL() != nil ? "ZCode.app ready" : "Stages .zcodetransfer")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
                         HStack(spacing: 14) {
                             Toggle("Include transcribed text from photos & PDFs", isOn: $includeTranscribedFileText)
                                 .font(.caption)
@@ -1790,6 +1813,10 @@ struct SavedClipDetailView: View {
                                     }
                                 }
                                 Divider()
+                                Button("Send Clip to ZCode.app (with .zcodetransfer & files)") {
+                                    selectedProvider = .zcode
+                                    Task { await runClipQuery(currentClip) }
+                                }
                                 Button("Export Portable Folder (Markdown + JSON + Photos/PDFs)…") {
                                     exportClipBundlePanel(currentClip)
                                 }
@@ -1834,7 +1861,14 @@ struct SavedClipDetailView: View {
                             }
 
                             HStack(spacing: 8) {
-                                if let savedId = savedResultChatId {
+                                if selectedProvider == .zcode || queryBadge.contains("ZCode") {
+                                    Button {
+                                        syncZCodeReplyBack(currentClip)
+                                    } label: {
+                                        Label("Sync ZCode Reply Back", systemImage: "arrow.triangle.2.circlepath")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                } else if let savedId = savedResultChatId {
                                     Button("Open Saved Conversation") {
                                         state.sidebarSelection = .allChats
                                         state.selectSession(savedId)
@@ -2070,6 +2104,10 @@ struct SavedClipDetailView: View {
             includeTranscribedFileText: includeTranscribedFileText
         )
         let promptToSend = scrubPrivacyBeforeSend ? ClipPrivacyScrubber.scrub(queryPrompt) : queryPrompt
+        let selectedProj = state.zcodeProjects.first(where: { $0.projectId == targetZCodeProjectId })
+        if selectedProvider == .zcode {
+            zcodeHandoffStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        }
 
         do {
             let outcome = try await FollowUpService.askCherryPicked(
@@ -2078,7 +2116,8 @@ struct SavedClipDetailView: View {
                 sourceRefs: assembled.sourceRefs,
                 userQuestion: promptToSend,
                 provider: selectedProvider,
-                settings: state.providerSettings
+                settings: state.providerSettings,
+                targetZCodeProject: selectedProj
             )
             queryReply = outcome.replyText
             queryBadge = outcome.providerBadge
@@ -2164,6 +2203,31 @@ struct SavedClipDetailView: View {
             reviewProvenance = out.provenance
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func syncZCodeReplyBack(_ currentClip: SavedClip) {
+        let since = zcodeHandoffStartedAtMs > 0 ? zcodeHandoffStartedAtMs : Int64(Date().timeIntervalSince1970 * 1000) - 3_600_000
+        let projId = targetZCodeProjectId.isEmpty ? nil : targetZCodeProjectId
+        let res = ZCodeContinuityService.syncLatestReply(into: state.vault, sinceMs: since, preferredProjectId: projId)
+        state.reloadVaultMetadata()
+        if let latest = res.latestSession {
+            let runRec = ClipRunRecord(
+                id: "cliprun|\(UUID().uuidString.lowercased())",
+                clipId: currentClip.id,
+                providerKind: FollowUpProviderKind.zcode.rawValue,
+                providerBadge: "ZCode (Synced)",
+                modelName: "ZCode",
+                promptText: queryPrompt,
+                resultChatId: latest.id,
+                ranAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+            )
+            try? state.vault.recordClipRun(runRec)
+            runs = state.vault.fetchClipRuns(clipId: currentClip.id)
+            savedResultChatId = latest.id
+            statusBanner = "Synced \(res.importedTasks) ZCode task(s). Latest: \"\(latest.title)\"."
+        } else {
+            statusBanner = "Checked live ZCode store (\(res.importedTasks) task(s) imported)."
         }
     }
 

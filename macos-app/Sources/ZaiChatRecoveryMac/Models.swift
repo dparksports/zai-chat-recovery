@@ -501,6 +501,7 @@ enum FollowUpProviderKind: String, CaseIterable, Identifiable, Codable, Sendable
     case gemini = "Google Gemini (API Key)"
     case ollamaLocal = "Local Ollama / LM Studio"
     case zaiAPI = "Z.ai API (GLM)"
+    case zcode = "ZCode (Online Agent)"
     case anthropic = "Claude (Anthropic)"
     case openAI = "ChatGPT (OpenAI)"
     case openAICompatible = "Custom Compatible API"
@@ -521,7 +522,7 @@ enum FollowUpProviderKind: String, CaseIterable, Identifiable, Codable, Sendable
         switch self {
         case .zaiAPI, .anthropic, .openAI, .gemini:
             return true
-        case .appleLocal, .zaiWeb, .geminiWeb, .ollamaLocal, .openAICompatible:
+        case .appleLocal, .zaiWeb, .geminiWeb, .zcode, .ollamaLocal, .openAICompatible:
             return false
         }
     }
@@ -533,6 +534,7 @@ enum FollowUpProviderKind: String, CaseIterable, Identifiable, Codable, Sendable
         case .geminiWeb: return "Gemini Web"
         case .ollamaLocal: return "Local Model"
         case .zaiAPI: return "Z.ai GLM"
+        case .zcode: return "ZCode"
         case .anthropic: return "Claude"
         case .openAI: return "OpenAI"
         case .gemini: return "Gemini"
@@ -544,7 +546,7 @@ enum FollowUpProviderKind: String, CaseIterable, Identifiable, Codable, Sendable
         switch self {
         case .appleLocal, .ollamaLocal:
             return true
-        case .zaiWeb, .geminiWeb, .zaiAPI, .anthropic, .openAI, .gemini, .openAICompatible:
+        case .zaiWeb, .geminiWeb, .zaiAPI, .zcode, .anthropic, .openAI, .gemini, .openAICompatible:
             return false
         }
     }

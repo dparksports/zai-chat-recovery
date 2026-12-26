@@ -2064,3 +2064,368 @@ struct ZCodeHubSheet: View {
         }
     }
 }
+
+// MARK: - ZCode Continuity Service (Continue Any Saved Clip or Selection in ZCode)
+
+enum ZCodeContinuityService {
+    struct HandoffOutcome: Sendable {
+        let summaryMessage: String
+        let stagingFolderURL: URL
+        let transferArchiveURL: URL
+        let launchedZCodeApp: Bool
+        let usedCLI: Bool
+        let cliReplyText: String?
+    }
+
+    static func installedZCodeAppURL() -> URL? {
+        let standard = URL(fileURLWithPath: "/Applications/ZCode.app")
+        if FileManager.default.fileExists(atPath: standard.path) {
+            return standard
+        }
+        let userApps = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications/ZCode.app")
+        if FileManager.default.fileExists(atPath: userApps.path) {
+            return userApps
+        }
+        return nil
+    }
+
+    static func findZCodeCLI() -> URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var candidates: [String] = [
+            "/opt/homebrew/bin/zcode",
+            "/usr/local/bin/zcode",
+            "\(home)/.local/bin/zcode",
+            "\(home)/.zcode/bin/zcode",
+            "/Applications/ZCode.app/Contents/Resources/cli/zcode",
+            "/Applications/ZCode.app/Contents/MacOS/zcode-cli"
+        ]
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                candidates.append("\(dir)/zcode")
+            }
+        }
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
+    }
+
+    /// Packages a prompt, context markdown, and attached files (photos, PDFs, docs) into a
+    /// valid `zcode-export` v1 `.zcodetransfer` archive that ZCode can import as a seeded task.
+    @discardableResult
+    static func packageContextAsTransfer(
+        title: String,
+        promptAndContextMarkdown: String,
+        attachments: [PreparedMultimodalAttachment],
+        targetProject: ZCodeProjectSummary?,
+        toArchiveURL archiveURL: URL
+    ) throws -> URL {
+        let fm = FileManager.default
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let taskId = "clip_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+        let msgId = "msg_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+        let partId = "prt_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+        let projId = targetProject?.projectId ?? "proj_vault_handoff"
+        let projName = targetProject?.name ?? "Vault Continuity"
+        let rootPath = (targetProject?.primaryRootPath.isEmpty == false)
+            ? targetProject!.primaryRootPath
+            : archiveURL.deletingLastPathComponent().path
+
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("zcode-handoff-\(UUID().uuidString.lowercased())", isDirectory: true)
+        let bundleRoot = stageDir.appendingPathComponent("zcode-export", isDirectory: true)
+        defer { try? fm.removeItem(at: stageDir) }
+        try fm.createDirectory(at: bundleRoot, withIntermediateDirectories: true)
+
+        var manifestFiles: [String: [String: Any]] = [:]
+        func writeTracked(_ relPath: String, _ bytes: Data) throws {
+            let target = bundleRoot.appendingPathComponent(relPath)
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: target, options: .atomic)
+            let sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            manifestFiles[relPath] = ["sha256": sha, "bytes": bytes.count]
+        }
+
+        // Copy attached files (photos, PDFs, docs) into `sessions/<taskId>/files/`
+        var sessionFiles: [[String: Any]] = []
+        var usedNames = Set<String>()
+        for (idx, att) in attachments.enumerated() where fm.fileExists(atPath: att.fileURL.path) {
+            guard let bytes = try? Data(contentsOf: att.fileURL) else { continue }
+            var fname = att.fileName
+            if !usedNames.insert(fname).inserted {
+                let stem = URL(fileURLWithPath: fname).deletingPathExtension().lastPathComponent
+                let ext = URL(fileURLWithPath: fname).pathExtension
+                fname = ext.isEmpty ? "\(stem)_\(idx + 1)" : "\(stem)_\(idx + 1).\(ext)"
+            }
+            let rel = "attachments/\(taskId)/\(fname)"
+            try writeTracked(rel, bytes)
+            sessionFiles.append([
+                "name": fname,
+                "path": rel,
+                "mimeType": att.mimeType,
+                "bytes": bytes.count
+            ])
+        }
+
+        let projectObj: [String: Any] = [
+            "project_id": projId,
+            "name": projName,
+            "position": 0,
+            "is_pinned": false,
+            "primary_root_path": rootPath,
+            "roots": [rootPath],
+            "git_remote": (targetProject?.gitRemote as Any?) ?? NSNull(),
+            "created_at": nowMs,
+            "updated_at": nowMs
+        ]
+
+        let taskObj: [String: Any] = [
+            "task_id": taskId,
+            "project_id": projId,
+            "title": title.isEmpty ? "Continued From Vault Clip" : title,
+            "mode": "v2",
+            "workspace_path": rootPath,
+            "root_path": rootPath,
+            "created_at": nowMs,
+            "updated_at": nowMs,
+            "pinned": 0,
+            "archived": 0,
+            "deleted": 0,
+            "host_id": "local",
+            "meta_json": "{}"
+        ]
+
+        let messageRow: [String: Any] = [
+            "id": msgId,
+            "session_id": taskId,
+            "role": "user",
+            "time_created": nowMs,
+            "data": [
+                "role": "user",
+                "time": ["created": nowMs]
+            ]
+        ]
+        let partRow: [String: Any] = [
+            "id": partId,
+            "message_id": msgId,
+            "session_id": taskId,
+            "time_created": nowMs,
+            "data": [
+                "type": "text",
+                "text": promptAndContextMarkdown
+            ]
+        ]
+        let sessionBundle: [String: Any] = [
+            "taskId": taskId,
+            "sessionIds": [taskId],
+            "sessions": [[
+                "id": taskId,
+                "title": title,
+                "directory": rootPath,
+                "time_created": nowMs,
+                "time_updated": nowMs
+            ]],
+            "messages": [messageRow],
+            "parts": [partRow],
+            "todos": [],
+            "entries": [],
+            "inputs": [],
+            "files": sessionFiles
+        ]
+        let sessionBytes = try SafeJSON.encode(sessionBundle, options: [.prettyPrinted, .sortedKeys])
+        try writeTracked("sessions/\(taskId).json", sessionBytes)
+
+        let projectsPayload: [String: Any] = [
+            "projects": [projectObj],
+            "project_roots": [[
+                "project_id": projId,
+                "root_path": rootPath,
+                "position": 0
+            ]],
+            "roots": [:],
+            "groups": [:]
+        ]
+        let projectsBytes = try SafeJSON.encode(projectsPayload, options: [.prettyPrinted, .sortedKeys])
+        try writeTracked("projects.json", projectsBytes)
+        let tasksPayload: [String: Any] = ["tasks": [taskObj]]
+        let tasksBytes = try SafeJSON.encode(tasksPayload, options: [.prettyPrinted, .sortedKeys])
+        try writeTracked("tasks.json", tasksBytes)
+
+        let manifest: [String: Any] = [
+            "format": "zcode-export",
+            "formatVersion": 1,
+            "exportedAt": ISO8601DateFormatter().string(from: Date()),
+            "sourceApp": "ZaiChatRecoveryMac",
+            "projectCount": 1,
+            "taskCount": 1,
+            "bundledAttachmentCount": sessionFiles.count,
+            "files": manifestFiles
+        ]
+        let manifestBytes = try SafeJSON.encode(manifest, options: [.prettyPrinted, .sortedKeys])
+        try manifestBytes.write(to: bundleRoot.appendingPathComponent("manifest.json"), options: .atomic)
+
+        var writer = VaultZipArchive.Writer()
+        let rootStdPath = bundleRoot.standardizedFileURL.path
+        let topFolder = archiveURL.deletingPathExtension().lastPathComponent
+        var relPaths: [String] = []
+        if let en = fm.enumerator(atPath: rootStdPath) {
+            while let rel = en.nextObject() as? String {
+                let full = (rootStdPath as NSString).appendingPathComponent(rel)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue {
+                    relPaths.append(rel.replacingOccurrences(of: "\\", with: "/"))
+                }
+            }
+        }
+        relPaths.sort()
+        for rel in relPaths {
+            let fileURL = bundleRoot.appendingPathComponent(rel)
+            let data = try Data(contentsOf: fileURL)
+            writer.add(entryPath: "\(topFolder)/\(rel)", data: data)
+        }
+        try fm.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try writer.finish().write(to: archiveURL, options: .atomic)
+        return archiveURL
+    }
+
+    /// Continues a discussion with ZCode:
+    /// 1. If a headless `zcode` CLI binary is available, executes it in the target project directory.
+    /// 2. Otherwise stages `clip-prompt.md`, copies attached files + `.zcodetransfer` seed archive,
+    ///    copies the prompt to the clipboard, and launches `/Applications/ZCode.app`.
+    static func continueInZCode(
+        title: String,
+        systemContext: String,
+        userPrompt: String,
+        attachments: [PreparedMultimodalAttachment],
+        targetProject: ZCodeProjectSummary?,
+        backupRoot: URL
+    ) async throws -> HandoffOutcome {
+        let fm = FileManager.default
+        let handoffId = String(UUID().uuidString.prefix(8).lowercased())
+        let handoffDir: URL = {
+            if let root = targetProject?.primaryRootPath, !root.isEmpty, fm.fileExists(atPath: root) {
+                return URL(fileURLWithPath: root, isDirectory: true)
+                    .appendingPathComponent(".zcode-clip-context", isDirectory: true)
+                    .appendingPathComponent(handoffId, isDirectory: true)
+            }
+            return backupRoot
+                .appendingPathComponent("_vault_files", isDirectory: true)
+                .appendingPathComponent("zcode-handoffs", isDirectory: true)
+                .appendingPathComponent(handoffId, isDirectory: true)
+        }()
+        try fm.createDirectory(at: handoffDir, withIntermediateDirectories: true)
+
+        // Stage attached files (photos, PDFs, docs) locally so ZCode can read them by path
+        var stagedFileRefs: [String] = []
+        for att in attachments where fm.fileExists(atPath: att.fileURL.path) {
+            let dest = handoffDir.appendingPathComponent(att.fileName)
+            if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+            try? fm.copyItem(at: att.fileURL, to: dest)
+            stagedFileRefs.append("- `\(dest.path)` (\(att.category.rawValue))")
+        }
+
+        var combinedPrompt = "\(systemContext)\n\n"
+        if !stagedFileRefs.isEmpty {
+            combinedPrompt += "### Staged Attached Files (Readable on Disk)\n\(stagedFileRefs.joined(separator: "\n"))\n\n"
+        }
+        combinedPrompt += "---\n\n### Question / Task\n\(userPrompt)"
+
+        let promptFileURL = handoffDir.appendingPathComponent("clip-prompt.md")
+        try Data(combinedPrompt.utf8).write(to: promptFileURL, options: .atomic)
+
+        let transferURL = handoffDir.appendingPathComponent("Vault-Clip-\(handoffId).zcodetransfer")
+        try packageContextAsTransfer(
+            title: title,
+            promptAndContextMarkdown: combinedPrompt,
+            attachments: attachments,
+            targetProject: targetProject,
+            toArchiveURL: transferURL
+        )
+
+        // 1. Try headless ZCode CLI if installed
+        if let cliURL = findZCodeCLI() {
+            let workDir = (targetProject?.primaryRootPath.isEmpty == false && fm.fileExists(atPath: targetProject!.primaryRootPath))
+                ? URL(fileURLWithPath: targetProject!.primaryRootPath, isDirectory: true)
+                : handoffDir
+            if let reply = try? runCLI(cliURL: cliURL, workDir: workDir, prompt: combinedPrompt), !reply.isEmpty {
+                return HandoffOutcome(
+                    summaryMessage: reply,
+                    stagingFolderURL: handoffDir,
+                    transferArchiveURL: transferURL,
+                    launchedZCodeApp: false,
+                    usedCLI: true,
+                    cliReplyText: reply
+                )
+            }
+        }
+
+        // 2. Desktop handoff to ZCode.app (clipboard + staged files + .zcodetransfer seed)
+        let appURL = installedZCodeAppURL()
+        let finalPrompt = combinedPrompt
+        await MainActor.run {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(finalPrompt, forType: .string)
+            if !attachments.isEmpty {
+                NSWorkspace.shared.activateFileViewerSelecting([transferURL, promptFileURL])
+            }
+            if let appURL {
+                NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+            } else if let schemeURL = URL(string: "zcode://") {
+                NSWorkspace.shared.open(schemeURL)
+            }
+        }
+
+        let projLabel = targetProject.map { " in project \"\($0.name)\"" } ?? ""
+        let fileNote = attachments.isEmpty ? "" : " Staged \(attachments.count) attached file(s) and `\(transferURL.lastPathComponent)`."
+        let appNote = appURL != nil
+            ? "Copied your Clip + transcribed file text to the clipboard and opened ZCode.app\(projLabel). Press ⌘V in ZCode to continue, then click \"Sync ZCode Reply Back\" when done!\(fileNote)"
+            : "Copied your Clip + transcribed file text to the clipboard and saved `\(transferURL.lastPathComponent)`.\(fileNote)"
+
+        return HandoffOutcome(
+            summaryMessage: appNote,
+            stagingFolderURL: handoffDir,
+            transferArchiveURL: transferURL,
+            launchedZCodeApp: appURL != nil,
+            usedCLI: false,
+            cliReplyText: nil
+        )
+    }
+
+    private static func runCLI(cliURL: URL, workDir: URL, prompt: String) throws -> String {
+        let proc = Process()
+        proc.executableURL = cliURL
+        proc.currentDirectoryURL = workDir
+        proc.arguments = ["run", prompt]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard proc.terminationStatus == 0, !out.isEmpty else {
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw NSError(domain: "ZCodeContinuityService", code: Int(proc.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: err.isEmpty ? "ZCode CLI exited with code \(proc.terminationStatus)" : err
+            ])
+        }
+        return out
+    }
+
+    /// Pulls the latest ZCode tasks into the Vault and returns the newest ZCode session matching the optional project & timestamp.
+    static func syncLatestReply(
+        into vault: VaultStore,
+        sinceMs: Int64,
+        preferredProjectId: String? = nil
+    ) -> (importedTasks: Int, latestSession: ChatSessionSummary?) {
+        let res = (try? ZCodeVaultManager.importFromLiveStore(into: vault))
+        let zcodeSessions = vault.fetchAllSessions().filter { $0.sourceKind == .zcode }
+        let matching = zcodeSessions.first { sess in
+            if let pid = preferredProjectId, !pid.isEmpty, sess.projectId != pid { return false }
+            return sess.updatedAtMs >= sinceMs
+        } ?? zcodeSessions.first
+        return (res?.importedTasks ?? 0, matching)
+    }
+}

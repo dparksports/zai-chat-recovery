@@ -810,6 +810,8 @@ enum FollowUpService {
                 return lower.contains("mac ai") || lower.contains("on-device")
             case .ollamaLocal:
                 return lower.contains("local (") || lower.contains("ollama")
+            case .zcode:
+                return lower.contains("zcode")
             case .openAICompatible:
                 return false
             }
@@ -819,7 +821,7 @@ enum FollowUpService {
             return preferred
         }
         // Pick the best configured alternative
-        let configuredOrder: [FollowUpProviderKind] = [.anthropic, .openAI, .gemini, .zaiAPI, .appleLocal, .ollamaLocal, .geminiWeb, .zaiWeb]
+        let configuredOrder: [FollowUpProviderKind] = [.anthropic, .openAI, .gemini, .zaiAPI, .zcode, .appleLocal, .ollamaLocal, .geminiWeb, .zaiWeb]
         for candidate in configuredOrder where !wroteOriginal(candidate) {
             if candidate == .appleLocal && isAppleOnDeviceAIAvailable { return candidate }
             if candidate.requiresAPIKey && !LocalSecretVault.apiKey(for: candidate).isEmpty { return candidate }
@@ -897,7 +899,8 @@ enum FollowUpService {
         sourceRefs: [ContextSourceRef] = [],
         userQuestion: String,
         provider: FollowUpProviderKind,
-        settings: ProviderSettings
+        settings: ProviderSettings,
+        targetZCodeProject: ZCodeProjectSummary? = nil
     ) async throws -> ReplyOutcome {
         let systemPrompt = """
         You are answering the user's question based on hand-picked excerpts (`[S1]`, `[S2]`…) and attached photos/PDFs/files (`[F1]`, `[F2]`…) from their conversations.
@@ -912,7 +915,8 @@ enum FollowUpService {
             userPrompt: userQuestion,
             attachments: preparedFiles,
             provider: provider,
-            settings: settings
+            settings: settings,
+            targetZCodeProject: targetZCodeProject
         )
         out.provenance = ProvenanceAnalyzer.buildProvenance(
             providerBadge: out.providerBadge,
@@ -1032,11 +1036,28 @@ enum FollowUpService {
         userPrompt: String,
         attachments: [PreparedMultimodalAttachment],
         provider: FollowUpProviderKind,
-        settings: ProviderSettings
+        settings: ProviderSettings,
+        targetZCodeProject: ZCodeProjectSummary? = nil
     ) async throws -> ReplyOutcome {
         let textFileDigest = buildExtractedFilesTextDigest(attachments)
 
         switch provider {
+        case .zcode:
+            let fullContext = textFileDigest.isEmpty ? systemContext : "\(systemContext)\n\n\(textFileDigest)"
+            let handoff = try await ZCodeContinuityService.continueInZCode(
+                title: String(userPrompt.prefix(64)),
+                systemContext: fullContext,
+                userPrompt: userPrompt,
+                attachments: attachments,
+                targetProject: targetZCodeProject,
+                backupRoot: VaultStore.defaultBackupRootURL
+            )
+            return ReplyOutcome(
+                replyText: handoff.summaryMessage,
+                providerBadge: handoff.usedCLI ? "ZCode CLI" : "ZCode.app Handoff",
+                openedInBrowserOnly: !handoff.usedCLI
+            )
+
         case .zaiWeb:
             var pastePackage = "\(systemContext)\n\n"
             if !textFileDigest.isEmpty {

@@ -1025,6 +1025,28 @@ enum MacVaultSelfTest {
                           && !freshMatches.contains(where: { $0.nodeId == "su1" || $0.nodeId == "su2" }),
                           "Smart Refresh should include su3 and exclude already-clipped su1/su2, got \(freshMatches.map(\.nodeId))")
 
+                    // Verify ZCode Continuity (.zcode provider + .zcodetransfer seed archive round-trip)
+                    let altFromZCode = FollowUpService.suggestReviewerProvider(for: "ZCode.app Handoff", preferred: .zcode)
+                    check(altFromZCode != .zcode, "suggestReviewerProvider picked ZCode to review itself")
+                    let zcodeProjDir = tempRoot.appendingPathComponent("zcode-target-proj", isDirectory: true)
+                    try FileManager.default.createDirectory(at: zcodeProjDir, withIntermediateDirectories: true)
+                    let seedProj = ZCodeProjectSummary(
+                        projectId: "proj-solar-clip", name: "Solar Repo", position: 0, isPinned: false,
+                        primaryRootPath: zcodeProjDir.path, rootPaths: [zcodeProjDir.path],
+                        gitRemote: nil, taskCount: 0, createdAtMs: dec25Ms, updatedAtMs: dec25Ms
+                    )
+                    let seedArchiveURL = tempRoot.appendingPathComponent("clip-seed.zcodetransfer")
+                    try ZCodeContinuityService.packageContextAsTransfer(
+                        title: "Solar Clip Continuation",
+                        promptAndContextMarkdown: assembledClip.contextMarkdown + "\n\nContinue implementing solar calculator.",
+                        attachments: assembledClip.preparedFiles,
+                        targetProject: seedProj,
+                        toArchiveURL: seedArchiveURL
+                    )
+                    let zcodeSeedImport = try ZCodeVaultManager.importFromArchiveOrDirectory(at: seedArchiveURL, into: vault)
+                    check(zcodeSeedImport.importedTasks == 1 && zcodeSeedImport.importedAttachments >= 1,
+                          "ZCodeContinuityService .zcodetransfer seed archive round-trip failed: \(zcodeSeedImport)")
+
                     // Verify SwiftUI hosting & layout of all new Clip Saver views
                     MainActor.assumeIsolated {
                         let st2 = WorkspaceAppState(vault: vault)
