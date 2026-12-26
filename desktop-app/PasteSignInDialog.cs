@@ -8,6 +8,11 @@
 // paste it here. The sign-in lives in memory for the session only: it is
 // never written to disk, and it goes to chat.z.ai alone (auth is host-scoped)
 // - exactly like a sign-in the app discovered itself.
+//
+// The steps are worded for the browser this computer opens web links with:
+// the console is somewhere else in Safari (switched off until asked, and
+// Option-Command-C once it is on) and in Firefox (Option-Command-K). Until
+// 2026-12-25 every browser got the Chromium keys, which do nothing in Safari.
 
 using Avalonia;
 using Avalonia.Controls;
@@ -43,11 +48,7 @@ internal sealed class PasteSignInDialog : Window
         var card = Ui.Card();
         var sp = new StackPanel { Spacing = 10 };
         sp.Children.Add(Ui.Txt("Nothing to change in settings - you copy the sign-in out of your browser yourself.", Ui.Body, Ui.Text));
-        sp.Children.Add(Ui.Txt(
-            "1. In your browser, open chat.z.ai and make sure you are signed in.\n"
-            + $"2. Press {(mac ? "Option-Command-I" : "F12")} and choose Console.\n"
-            + "3. Type  copy(localStorage.token)  and press Return.\n"
-            + "4. Paste it below.", Ui.Msg, Ui.Text));
+        sp.Children.Add(Ui.Txt(Steps(SystemDefaultBrowser(), mac), Ui.Msg, Ui.Text));
         sp.Children.Add(_token);
 
         var go = Ui.Primary("Use this sign-in");
@@ -62,6 +63,32 @@ internal sealed class PasteSignInDialog : Window
         card.Child = sp;
         Content = new Border { Margin = new(18), Child = card };
         Opened += (_, _) => _token.Focus();
+    }
+
+    /// <summary>The system's default browser by name ("Safari"), or null
+    /// when the system does not say. Only used to word the steps.</summary>
+    private static string? SystemDefaultBrowser() => SignInBrowser.SystemDefault(SignInBrowser.Installed()).Name;
+
+    /// <summary>Steps 1 to the paste, for that browser. Static and pure, so
+    /// the self-test checks the wording for browsers this machine does not
+    /// have. An unknown browser gets the generic keys.</summary>
+    internal static string Steps(string? defaultBrowser, bool mac)
+    {
+        string open = defaultBrowser switch
+        {
+            // Safari keeps its developer tools switched off until asked for
+            "Safari" => "2. In Safari, open Settings > Advanced and switch on \"Show features for web developers\" (once).\n"
+                        + "3. Press Option-Command-C. The console opens.",
+            "Firefox" => mac ? "2. Press Option-Command-K. The console opens." : "2. Press F12 and choose Console.",
+            // Chrome, Brave and Edge (and any other Chromium browser) open the console directly
+            "Chrome" or "Brave" or "Edge" => mac ? "2. Press Option-Command-J. The console opens." : "2. Press F12 and choose Console.",
+            _ => mac ? "2. Press Option-Command-I and choose Console." : "2. Press F12 and choose Console.",
+        };
+        int next = open.Contains('\n') ? 4 : 3;
+        return "1. In your browser, open chat.z.ai and make sure you are signed in.\n"
+               + open + "\n"
+               + $"{next}. Type  copy(localStorage.token)  and press Return.\n"
+               + $"{next + 1}. Paste it below.";
     }
 
     /// <summary>Returns the pasted text, or null if cancelled.</summary>

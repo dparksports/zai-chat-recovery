@@ -63,6 +63,16 @@ internal static class Program
         File.AppendAllText(Path.Combine(Path.GetTempPath(), "zai-recovery-crash.log"),
             $"[{DateTime.Now:O}] {ex}{Environment.NewLine}");
 
+    /// <summary>The value after a flag that takes one (`--browser Firefox`),
+    /// or null when the flag is absent or has no value.</summary>
+    private static string? ArgAfter(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i].Equals(flag, StringComparison.OrdinalIgnoreCase) && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                return args[i + 1];
+        return null;
+    }
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -85,7 +95,8 @@ internal static class Program
             // profile: the sign-in window's machinery, end to end minus the
             // login. --close-window stands in for the user closing the window.
             return SignInSelfTest.Run(visible: args.Contains("--visible", StringComparer.OrdinalIgnoreCase),
-                closeWindow: args.Contains("--close-window", StringComparer.OrdinalIgnoreCase));
+                closeWindow: args.Contains("--close-window", StringComparer.OrdinalIgnoreCase),
+                browserName: ArgAfter(args, "--browser"));   // --browser <name>: test that one, not the pick
         if (args.Contains("--signin-dialog-smoke", StringComparer.OrdinalIgnoreCase))
             return UiSmoke(signInDialog: true);
         for (int i = 0; i < args.Length - 1; i++)
@@ -497,7 +508,7 @@ internal sealed class MainWindow : Window
     private Func<Task>? _quiet2Action;
     private readonly Button _heroQuiet2Btn = new() { IsVisible = false };
 
-    // The sign-in window needs a Chromium browser to open (SignInBrowser.
+    // The sign-in window needs a browser that can host it (SignInBrowser.
     // IsAvailable; nothing is started until Sign in is pressed).
     private static readonly bool BrowserInstalled = SignInBrowser.FindBrowser() is not null;   // the smoke's report
     private bool CanSignIn => SignInBrowser.IsAvailable;
@@ -978,12 +989,22 @@ internal sealed class MainWindow : Window
 
     /// <summary>The real sign-in dialog against a real browser window: opened,
     /// live status reached, closed as Cancel does - then the browser must be
-    /// gone and its temporary profile removed.</summary>
+    /// gone and its temporary profile removed. When more than one browser can
+    /// host the window, the pick menu's own action runs while it is open: the
+    /// window is traded for the other browser's, in the same dialog, and both
+    /// windows must be gone afterwards.</summary>
     private async Task<string> RunSignInDialogSmokeAsync()
     {
         if (!BrowserInstalled) return "OK | no browser installed - skipped";
+        // the second browser in menu order: trading the open window for it
+        // exercises a real switch (the first is the one that opens by itself)
+        var installed = SignInBrowser.Installed().OrderBy(b => SignInBrowser.Rank(b.Name)).Select(b => b.Name).ToList();
+        string? other = installed.Count > 1 ? installed[1] : null;
+        string? remembered = SignInBrowser.Remembered();   // a pick is remembered: not on the smoke's account
         int before = Directory.GetDirectories(Path.GetTempPath(), "zai-signin-*").Length;
-        string shown = await SignInDialog.SmokeAsync(this);
+        string shown;
+        try { shown = await SignInDialog.SmokeAsync(this, other); }
+        finally { SignInBrowser.Remember(remembered); }
         bool removed = false;
         for (int i = 0; i < 40 && !removed; i++)
         {
@@ -991,7 +1012,24 @@ internal sealed class MainWindow : Window
             removed = Directory.GetDirectories(Path.GetTempPath(), "zai-signin-*").Length <= before;
         }
         bool live = shown.Contains("Waiting for you to sign in", StringComparison.Ordinal) && shown.Contains("token=none", StringComparison.Ordinal);
-        return (live && removed ? "OK" : "EXCEPTION sign-in dialog") + " | " + shown + " | profile removed: " + removed;
+        // a pick must really have opened the OTHER browser, and its window
+        // must have reached a live "waiting for you" line
+        bool picked = other is null
+            || (shown.Contains("switched=True", StringComparison.Ordinal)
+                && shown.Contains($"after-switch=\"A {other} window just opened.", StringComparison.Ordinal)
+                && LiveAfterSwitch(shown));
+        return (live && removed && picked ? "OK" : "EXCEPTION sign-in dialog") + " | " + shown + " | profile removed: " + removed;
+    }
+
+    /// <summary>Inside the after-switch quote: did the new window reach a
+    /// live "waiting for you" line?</summary>
+    private static bool LiveAfterSwitch(string shown)
+    {
+        int at = shown.IndexOf("after-switch=\"", StringComparison.Ordinal);
+        if (at < 0) return false;
+        string rest = shown[(at + "after-switch=\"".Length)..];
+        int end = rest.IndexOf('"');
+        return end >= 0 && rest[..end].Contains("Waiting for you to sign in", StringComparison.Ordinal);
     }
 
     /// <summary>The hero's primary button exactly as laid out right now.</summary>
@@ -1746,13 +1784,14 @@ internal static class SignInSelfTest
     /// for the user's login, and prove the app notices - then prove the
     /// browser is closed and its temporary profile removed. With
     /// `closeWindow`, stand in for the user closing the window instead, and
-    /// require that it is noticed at once. Nothing here is sent to chat.z.ai
+    /// require that it is noticed at once. `browserName` names the browser to
+    /// test; null takes the app's pick. Nothing here is sent to chat.z.ai
     /// and nothing of the user's everyday browser is touched. Report lands in
     /// %TEMP%/zai-signin-selftest.txt.</summary>
-    public static int Run(bool visible, bool closeWindow = false)
+    public static int Run(bool visible, bool closeWindow = false, string? browserName = null)
     {
         string report;
-        try { report = SignInBrowser.SelfTestAsync(visible, closeWindow).GetAwaiter().GetResult(); }
+        try { report = SignInBrowser.SelfTestAsync(visible, closeWindow, browserName).GetAwaiter().GetResult(); }
         catch (Exception ex) { report = "result: EXCEPTION " + ex.Message; }
         try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "zai-signin-selftest.txt"), report); } catch { }
         try { Console.Out.Write(report); } catch { /* WinExe may have no console */ }

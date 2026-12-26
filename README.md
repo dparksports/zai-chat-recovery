@@ -63,12 +63,12 @@ The Mac blocks apps it doesn't recognize, including this one — that's Gatekeep
 
 Recent macOS keeps each app's data private from other apps, so the app may not be allowed to read the sign-in your browser already saved for chat.z.ai. If it says *"This Mac is keeping Brave's sign-in private"*:
 
-**Easiest — press Sign in.** A browser window opens at chat.z.ai. Sign in there once, with the account whose chats you want. The app notices by itself, closes the window, and carries on. Nothing to change in Settings, and it works the same after every update.
+**Easiest — press Sign in.** A browser window opens at chat.z.ai. Sign in there once, with the account whose chats you want. The app notices by itself, closes the window, and carries on. Nothing to change in Settings, and it works the same after every update. The window opens in your Mac's default browser when that is Brave, Chrome, Edge or Firefox, and otherwise in the first of those the app finds. **Use a different browser** in the sign-in dialog picks another, and the app remembers your pick.
 
 Other ways:
 
 - **Allow access in Settings instead** — a one-time OK for this app to read the sign-in your browser already saved (it reads nothing else there and changes nothing). Keep **ZaiChatRecovery in the Applications folder**, press the button, and under **Files & Folders** switch on **ZaiChatRecovery** (not listed? add it under **Full Disk Access**). Quit and reopen the app, then press **Check again**.
-- **Paste sign-in instead** — the app walks you through copying the sign-in out of your browser yourself. It is used for that session only, never saved, and sent to chat.z.ai only.
+- **Paste sign-in instead** — the app walks you through copying the sign-in out of your browser yourself. It is used for that session only, never saved, and sent to chat.z.ai only. The steps are written for your browser — Safari's included (it needs its developer features switched on first).
 - **Run from Terminal instead** — the app gives you one line to paste into Terminal. If the OS keeps the saved sign-in from that run, a browser window opens right there: sign in to chat.z.ai once and the save continues by itself (no permission needed at all). Or allow **Terminal** under Full Disk Access and the saved sign-in is used directly. Either way, chats are saved to Documents/Z.ai Backups — reopen the app to read them under "My chats".
 
 **After updating the app, allow access again.** macOS identifies each build of this app by its exact contents, so it treats a new version as a new app — the switch you turned on applies only to the version you turned it on for. That is why **Sign in** is the easiest: it needs no switch at all. The other two routes don't depend on it either.
@@ -140,7 +140,8 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 | What you see | What to do |
 |---|---|
 | "Sign in first" / "Sign in again" | Press **Sign in**. A browser window opens at chat.z.ai — sign in there once and the app notices by itself. If the app names accounts it found, none of them still work. |
-| A browser window opened when I pressed Sign in | That is the sign-in window. Sign in to chat.z.ai there with the account whose chats you want; the app reads the sign-in itself and closes the window. It runs on a temporary browser profile that is deleted afterwards — your own browser is not touched. |
+| A browser window opened when I pressed Sign in | That is the sign-in window. Sign in to chat.z.ai there with the account whose chats you want; the app reads the sign-in itself and closes the window. It runs on a temporary browser profile that is deleted afterwards — your own browser is not touched. It opens in your default browser when that is Brave, Chrome, Edge or Firefox; for another, press **Use a different browser** in that dialog — the app remembers your pick. |
+| I only have Safari | The sign-in window needs Brave, Chrome, Edge, Chromium or Firefox. Press **Paste sign-in instead** — its steps are written for Safari — or **Run from Terminal instead**. |
 | "The browser window was closed before you signed in" | The sign-in window was closed (or 15 minutes passed). Press **Sign in** again and keep that window open until the app says it is signed in. |
 | "This account has no chats" / wrong account | Press **Use another account** and sign in with the other one. Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in — check the email it shows. |
 | "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Sign in** (a browser window opens; sign in once, no settings to change). Or press **Allow access in Settings instead**: Privacy & Security → Files & Folders → switch on ZaiChatRecovery, quit and reopen the app. Allowed access before an update? Every update needs the switch again — or just press Sign in, which never does. |
@@ -158,7 +159,7 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 
 Everything happens on your computer; the app only ever talks to chat.z.ai when you press a button, only ever reads (except the one restore button you explicitly approve), and your sign-in never leaves your machine.
 
-The **Sign in** window is a real browser window. Your password goes into chat.z.ai's own page there, never into this app; the app only reads the sign-in that page then holds, keeps it in memory for the session, and deletes the temporary browser profile it opened.
+The **Sign in** window is a real browser window. Your password goes into chat.z.ai's own page there, never into this app; the app only reads the sign-in that page then holds, keeps it in memory for the session, and deletes the temporary browser profile it opened. It can be a Brave, Chrome, Edge, Chromium or Firefox window. Firefox opens it in its automation mode — the page can see that the browser is being driven; nothing of your own Firefox is read or changed.
 
 ## For developers and tinkerers
 
@@ -182,7 +183,7 @@ Two more checks of the desktop app, for when a backup looks wrong:
 
 `--save-check` runs exactly what Save does for that one chat, in a temporary folder that is deleted afterwards. It prints how many prompts and replies were written, how much text and reasoning, and how many files were downloaded and whether their sizes match the website's — never a word of the chat. Paste that output with a bug report.
 
-The desktop app can check itself (nothing is saved by any of these): `--selftest`, `--brief-selftest`, `--ui-smoke`, or `--signin-selftest`, which opens a temporary *headless* browser and runs the sign-in machinery end to end (add `--visible` to watch the window, or `--close-window` to check that a closed window is noticed). Launch it the way you normally launch the app, so the test sees what you see:
+The desktop app can check itself (nothing is saved by any of these): `--selftest`, `--brief-selftest`, `--ui-smoke`, or `--signin-selftest`, which opens a temporary *headless* browser and runs the sign-in machinery end to end (add `--visible` to watch the window, `--close-window` to check that a closed window is noticed, or `--browser Firefox` to test that browser instead of the one the app would pick — once per browser you have installed). Launch it the way you normally launch the app, so the test sees what you see:
 
 ```
 open -n -W -a ZaiChatRecovery --args --signin-selftest   # report: $TMPDIR/zai-signin-selftest.txt

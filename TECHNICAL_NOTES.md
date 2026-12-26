@@ -15,6 +15,9 @@ otherwise.
     under `~/snap/chromium/common/chromium`
 - Firefox keeps `localStorage` in `webappsstore.sqlite` (unencrypted) —
   scanned byte-wise, no SQLite driver needed.
+- Safari is not scanned. Its automation route cannot help the sign-in window
+  either (§20), and finding its store needs a look inside Safari's data on a
+  Mac that has signed in with Safari — which nobody has done yet.
 - chat.z.ai stores its session JWT under the `token` key. The scanners read
   raw bytes of `*.log`/`*.ldb` (both ASCII and UTF-16LE passes) and regex for
   `eyJhbGciOi…` JWTs, decoding each payload's `email` claim.
@@ -267,12 +270,15 @@ button, headless — the line the blocked screen's **Run from Terminal
 instead** hands out; `--save --dry-run` checks and names the destination
 without writing; result also in `%TEMP%/zai-save.txt`), `--signin-selftest`
 (the sign-in window's machinery end to end against a temporary *headless*
-browser; `--visible` opens a real window for six seconds; report in
-`%TEMP%/zai-signin-selftest.txt` — see §15; `--close-window` stands in for
-the user closing the window and requires that it is noticed at once), `--ui-smoke` (renders every
-tab, then checks every hero button by label — `%TEMP%/zai-uismoke.txt`),
-`--signin-dialog-smoke` (the real sign-in dialog against a real browser
-window, closed as Cancel does), `--save-selftest` (offline: the save path
+browser; `--visible` opens a real window for six seconds; `--browser <name>`
+tests that browser instead of the app's pick — run it once per browser that
+is installed; report in `%TEMP%/zai-signin-selftest.txt` — see §15 and §20;
+`--close-window` stands in for the user closing the window and requires that
+it is noticed at once), `--ui-smoke` (renders every tab, then checks every
+hero button by label — `%TEMP%/zai-uismoke.txt`), `--signin-dialog-smoke`
+(the real sign-in dialog against a real browser window, closed as Cancel
+does; with two browsers installed it also trades the open window for the
+other's, as the pick menu does — §20), `--save-selftest` (offline: the save path
 against the API's real shapes — §18), `--save-check <id prefix>` (the real
 save path on one chat; counts only, nothing kept — §18); `--save` takes
 `--no-window` to suppress the sign-in window (§17), `--open-reader
@@ -508,6 +514,8 @@ from that instance.
    and `~/Applications`; Windows: the three `Program Files` / `LOCALAPPDATA`
    locations; Linux: `PATH`). The one whose data folder exists is preferred —
    an existence check, nothing is read.
+   Since 2026-12-25: Firefox too, and the browser is the user's pick, else the
+   system's default — §20.
 2. Launch with `--remote-debugging-port=<free loopback port>
    --user-data-dir=<temp>/zai-signin-<guid> --no-first-run
    --no-default-browser-check --window-size=1100,820 https://chat.z.ai/`.
@@ -585,8 +593,8 @@ from that instance.
 | Any other verdict | — | unchanged, plus a quiet **Use another account** |
 | Reader, **Update from website**, no readable sign-in | a sentence: "log in to chat.z.ai in your browser, then try again" | the button itself becomes **Sign in**; it goes back to Update once a sign-in worked |
 
-Without a browser the old layouts are unchanged (Safari and Firefox have no
-such channel; paste and Terminal remain). A sign-in the user made on purpose
+Without a browser the old layouts are unchanged (Safari has no such channel;
+Firefox does since 2026-12-25, §20; paste and Terminal remain). A sign-in the user made on purpose
 (`manualSignIn`) hides the "also saved on this computer…" and blocked-browser
 hints: that account was chosen, not found.
 
@@ -847,4 +855,155 @@ a full account save was audited:
 Regression tests for `currentId` branching, url-less `id`-only files, and
 `BuildMetaFromDetail` were added to `--save-selftest` and
 `test_python_fixes.py` — confirmed **red** before the fix and green after.
+
+## 20. More browsers for the sign-in window (2026-12-25)
+
+**What was asked.** "Currently, only Brave is being used when logging in to
+the z.ai chats; how would you support users with Safari, Firefox and Chrome?"
+
+**What was true.** Three different things, not one:
+
+| | Saved sign-in scan | Sign-in window |
+|---|---|---|
+| Chrome | worked | worked, but Brave outranked it |
+| Firefox | worked (`webappsstore.sqlite`, §1) | not offered — Firefox is not a Chromium browser |
+| Safari | not scanned | not offered |
+
+`FindBrowser()` ranked Brave first whenever Brave was installed, and its
+"preferred" test (a browser whose data folder exists) was a fixed order in
+disguise: every browser that has ever run has a data folder. A machine with
+only Safari and Firefox, or only Safari, had no Sign in button at all, and
+its paste-sign-in dialog told the user to press Option-Command-I, which does
+nothing in Safari until its developer features are switched on.
+
+**What changed.**
+
+1. **Which browser** (`SignInBrowser.FindBrowser`): the browser the user
+   picked last time; else the system's default browser when it is one of
+   ours; else a fixed order (Brave, Chrome, Edge, Chromium, Firefox). The
+   default is asked of the system itself — LaunchServices on macOS
+   (`LSCopyDefaultApplicationURLForURL`), the https association on Windows
+   (`AssocQueryString`), `xdg-mime` on Linux — so no file of anyone's is read
+   to learn it. The sign-in dialog now says which browser opened and offers
+   **Use a different browser** when more than one can host the window. A
+   pick trades the open window for that browser's in the same dialog and is
+   remembered (`sign-in-browser.txt`, in the app's settings folder). The
+   choice itself is a pure function (`Choose`), so the self-test checks every
+   rule with pretend browsers.
+2. **Firefox over WebDriver BiDi** (`SignInFirefox.cs`). Firefox has no
+   DevTools protocol any more: Mozilla switched CDP off by default in
+   Firefox 129 and reports it "fully gone" in 141. Its remote agent — the
+   same `--remote-debugging-port` — now speaks only BiDi: one WebSocket at
+   `ws://127.0.0.1:<port>/session` (`/json/version` and `/json/list` are
+   404). The capture loop is unchanged, because it never knew what it was
+   talking to: list the open tabs (`browsingContext.getTree`), read the one
+   expression in one of them (`script.evaluate`; `awaitPromise` is
+   required), put it in front once (`browsingContext.activate`), close
+   (`browser.close`).
+3. **Safari: honest words, not a window.** No automation route lets the user
+   type into Safari: `safaridriver`'s windows are covered by a "glass pane"
+   that catches mouse and keyboard input (Apple's own documentation), and a
+   window the user cannot type into cannot host a sign-in. Safari is still
+   not in the scan (§1), and a Mac with only Safari still has no Sign in
+   button. What Safari users got is paste steps that work in Safari.
+4. **Paste steps per browser** (`PasteSignInDialog.Steps`): the console is
+   in a different place in each. Safari: Settings > Advanced > "Show features
+   for web developers" (once), then Option-Command-C. Firefox:
+   Option-Command-K on a Mac, F12 elsewhere. Chromium: Option-Command-J /
+   F12. An unknown browser gets the old generic keys.
+
+**In the code.** The capture loop, its boundaries and its self-test are
+written once against `ISignInChannel` (`SignInChannel.cs`) — start, list
+pages, bring to front, evaluate, close a page, open a tab, close — with one
+implementation per protocol: `ChromiumSignIn` (the DevTools code of §15,
+moved unchanged) and `FirefoxSignIn` (BiDi). A third engine would be a third
+implementation; the loop would not know.
+
+**Probed before anything was written** (Firefox 162.0.2, macOS 27.3.1, Apple
+Silicon; throwaway profiles, no credentials):
+
+- **Firefox must be started through LaunchServices on macOS** (`open -n -a
+  Firefox.app --args …`, as Chromium already is). Executing its binary
+  directly made it exit at once with "Could not find profile folder" — on a
+  Mac where Firefox had never run, inside a sandbox and outside one. After
+  Firefox has run once, a direct start works too. The app never starts it
+  directly on macOS.
+- `--no-remote --profile <dir> --remote-debugging-port <port> <url>` is
+  enough. A stock fresh profile opens exactly one tab (headless and headed
+  both): no onboarding tabs to silence, so no `user.js`.
+- The remote agent answers in under a second and accepts .NET's client as it
+  is (no Origin header, loopback Host): no `--remote-allow-hosts` needed.
+- **Closing the last tab is a no-op.** `browsingContext.close` on Firefox's
+  only tab answers `success` and changes nothing — on chat.z.ai and on
+  `about:blank` alike.
+- **`browser.close` quits Firefox**: 0.3 s after the client hangs up, and
+  within 12 s even when the client does not. (A first probe said otherwise —
+  "still running 20 s later" — because it had ended its session and opened a
+  second one before asking. The app never does that. A mutation run that
+  should have turned red and stayed green is what caught the wrong
+  conclusion.)
+- The page sees `navigator.webdriver === true`: the remote agent always runs
+  Firefox in automation mode. There is no switch to leave out, as with
+  Chromium's `--enable-automation`.
+
+**Gotchas met while building it.**
+
+- *Reply shape, again.* §15 has one for DevTools; BiDi has its own:
+  `{type:"success", result:{type:"success", realm, result:{type,value}}}`.
+  The outer type says the command went through, the inner type says the
+  evaluation returned; the value is one level further in. The first version
+  read it one level too high and every read came back "unreadable" — 59 of
+  59 in the self-test, which prints Firefox's last replies (values redacted)
+  when it fails.
+- *Ending a Firefox this app did not start as a child.* On macOS the browser
+  is launched through `open`, so there is no handle. It is found by the one
+  thing only that instance carries — its temporary profile's name, a fresh
+  guid, on its command line (`pgrep -f`). That is a safety net: with
+  `browser.close` working, there is nothing for it to end.
+- *A snap Firefox cannot see `/tmp`* (Ubuntu's default). Its temporary
+  profile goes under `~/snap/firefox/common/` instead.
+
+**Tests.**
+
+- `--signin-selftest` runs once per browser: `--browser Firefox` names the
+  one to test; without it, the app's pick. Each run needs that browser on
+  the machine.
+- For Firefox, "the user closed the window" is stood in for by the browser
+  quitting (`browser.close`), because closing the last tab does nothing; it
+  must be noticed at once, like the Chromium case. On Windows and Linux that
+  is literally what closing the last window does. On macOS a closed window
+  should show as an empty tab list, which the loop already handles from
+  Chromium — that reading is by inspection.
+- The offline half of the self-test also checks the browser choice (with
+  pretend browsers, a Mac's usual "Safari is the default" state included),
+  the Linux desktop ids, and the paste steps for Safari, Firefox, an unknown
+  browser, Mac and Windows.
+- `--signin-dialog-smoke` now trades the open window for the second
+  browser's while the dialog is up — the pick menu's own action — and needs
+  the new window live and both windows gone afterwards.
+- **Mutation-checked on the real code**, each red before the restore: the
+  system's default ignored ("the system's default browser was not followed;
+  Chrome lost to Brave"); Safari given the generic keys ("paste steps for
+  Safari on mac do not fit it"); a pick that does not trade the window
+  ("switched=False", profile left); a Firefox ended by neither
+  `browser.close` nor the net ("the browser process was left behind"). And
+  green on purpose: with `browser.close` removed, the net alone ends it.
+
+**Verified** (macOS 27.3.1 / Brave 159 / Firefox 162 / Apple Silicon, default
+browser Safari), from the build folder: headless, visible and `--close-window`
+self-tests on both browsers, the dialog smoke with the switch, `--ui-smoke`,
+`--brief-selftest`, `--save-selftest`. And again from an ad-hoc signed bundle
+launched through LaunchServices: the headless and `--close-window` self-tests
+on both browsers, the dialog smoke and `--ui-smoke`.
+
+**Not verified.** Windows and Linux: the Firefox launch by handle, the https
+association lookup, `xdg-mime` and the snap profile folder are by inspection
+only. A real sign-in in the Firefox window (it needs a human and an account),
+Google's in particular. Firefox's own "controlled by automated test software"
+bar: the page reports automation mode, but nobody here has seen the bar. Any
+other Firefox version than 162. And Safari's store for the scan: where
+current Safari keeps `localStorage`, and whether the byte scan sees the
+token, needs a look inside Safari's data on a Mac that has signed in with
+Safari — not done.
+
 

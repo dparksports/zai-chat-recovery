@@ -9,12 +9,20 @@
 // ad-hoc signed app (see TECHNICAL_NOTES §14). So instead of asking for the
 // sign-in the browser already has, the app offers a Sign in button:
 //
-//   1. It starts a Chromium browser (Brave / Chrome / Edge / Chromium) with a
-//      TEMPORARY profile at chat.z.ai - a normal, visible browser window.
+//   1. It starts a browser (Brave, Chrome, Edge or Chromium; Firefox since
+//      2026-12-25) with a TEMPORARY profile at chat.z.ai - a normal, visible
+//      browser window.
 //   2. The user signs in there, with the account whose chats they want.
 //   3. The app reads localStorage.token from that page through the browser's
 //      built-in automation channel (the same channel the developer console
 //      uses) and closes the window.
+//
+// Which browser (2026-12-25): the one the user picked in the sign-in dialog
+// last time; else the one this computer opens web links with, when that is
+// one of ours; else the first one installed in a fixed order. Before that it
+// was always Brave whenever Brave was installed, whatever the user used.
+// HOW each browser is talked to is not this file's business: see
+// SignInChannel.cs, SignInChromium.cs and SignInFirefox.cs.
 //
 // What keeps this honest:
 //   - Nothing is read from the user's everyday browser profile. The channel
@@ -24,12 +32,13 @@
 //     browser - never into this app.
 //   - The temporary profile is deleted afterwards, so no second copy of the
 //     session is left on disk; the sign-in lives in memory for the session.
-//   - --enable-automation is never passed: this is not a scripted browser.
+//   - --enable-automation is never passed to a Chromium browser: this is not
+//     a scripted browser. Firefox has no such switch; its remote agent
+//     always runs the browser in automation mode (the page sees
+//     navigator.webdriver = true) - see TECHNICAL_NOTES §20.
 
 using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
-using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -37,17 +46,19 @@ namespace ZaiChatRecovery.Desktop;
 
 internal static class SignInBrowser
 {
-    public sealed record Browser(string Name, string ExePath, string? AppBundle);
+    public sealed record Browser(string Name, string ExePath, string? AppBundle, Engine Engine);
 
     /// <summary>No usable sign-in / the site's own guest session / a real account.</summary>
     public enum TokenKind { None, Guest, Account }
 
     public sealed record Result(string? Token, string Message, bool WindowOpened);
 
-    private const string ChatZai = "https://chat.z.ai/";
+    internal const string ChatZai = "https://chat.z.ai/";
     /// <summary>What the app says when the sign-in window is gone.</summary>
     internal const string ClosedMessage = "The browser window was closed before you signed in.";
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(3) };
+
+    /// <summary>Browsers that can host the sign-in window, for messages.</summary>
+    internal const string Supported = "Brave, Chrome, Edge, Chromium or Firefox";
 
     /// <summary>Only the site's own pages are ever evaluated: https, and the
     /// host exactly chat.z.ai (where the sign-in lives) - not a look-alike,
@@ -88,11 +99,12 @@ internal static class SignInBrowser
 
     /// <summary>Can the sign-in window be offered on this machine at all? A
     /// handful of file-existence checks; nothing is started until Sign in.</summary>
-    public static bool IsAvailable => SmokeAvailable ?? FindBrowser() is not null;
+    public static bool IsAvailable => SmokeAvailable ?? Installed().Count > 0;
 
-    /// <summary>The best Chromium browser to open the sign-in window in:
-    /// the one this machine already uses, else the first one installed.</summary>
-    public static Browser? FindBrowser()
+    /// <summary>Every browser that can host the sign-in window and is
+    /// installed here. Existence checks only. In the order they are looked
+    /// for, which is not the order they are chosen in (see <see cref="Choose"/>).</summary>
+    public static List<Browser> Installed()
     {
         var found = new List<Browser>();
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -100,16 +112,17 @@ internal static class SignInBrowser
         {
             foreach (var root in new[] { "/Applications", Path.Combine(home, "Applications") })
             {
-                void Add(string name, string app, string exe)
+                void Add(string name, string app, string exe, Engine engine = Engine.Chromium)
                 {
                     var bundle = Path.Combine(root, app);
                     var path = Path.Combine(bundle, "Contents", "MacOS", exe);
-                    if (File.Exists(path)) found.Add(new Browser(name, path, bundle));
+                    if (File.Exists(path)) found.Add(new Browser(name, path, bundle, engine));
                 }
                 Add("Brave", "Brave Browser.app", "Brave Browser");
                 Add("Chrome", "Google Chrome.app", "Google Chrome");
                 Add("Edge", "Microsoft Edge.app", "Microsoft Edge");
                 Add("Chromium", "Chromium.app", "Chromium");
+                Add("Firefox", "Firefox.app", "firefox", Engine.Firefox);
             }
         }
         else if (OperatingSystem.IsWindows())
@@ -117,124 +130,267 @@ internal static class SignInBrowser
             string pf = Environment.GetEnvironmentVariable("ProgramFiles") ?? "";
             string pf86 = Environment.GetEnvironmentVariable("ProgramFiles(x86)") ?? "";
             string la = Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "";
-            void Add(string name, params string[] paths)
+            void Add(string name, Engine engine, params string[] paths)
             {
                 foreach (var p in paths)
-                    if (p.Length > 0 && File.Exists(p)) { found.Add(new Browser(name, p, null)); return; }
+                    if (p.Length > 0 && File.Exists(p)) { found.Add(new Browser(name, p, null, engine)); return; }
             }
-            Add("Chrome",
+            Add("Chrome", Engine.Chromium,
                 Path.Combine(pf, "Google", "Chrome", "Application", "chrome.exe"),
                 Path.Combine(pf86, "Google", "Chrome", "Application", "chrome.exe"),
                 Path.Combine(la, "Google", "Chrome", "Application", "chrome.exe"));
-            Add("Edge",
+            Add("Edge", Engine.Chromium,
                 Path.Combine(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
                 Path.Combine(pf, "Microsoft", "Edge", "Application", "msedge.exe"));
-            Add("Brave",
+            Add("Brave", Engine.Chromium,
                 Path.Combine(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
                 Path.Combine(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
                 Path.Combine(la, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"));
+            // Firefox installs per user by default: LOCALAPPDATA is the common one
+            Add("Firefox", Engine.Firefox,
+                Path.Combine(la, "Mozilla Firefox", "firefox.exe"),
+                Path.Combine(pf, "Mozilla Firefox", "firefox.exe"),
+                Path.Combine(pf86, "Mozilla Firefox", "firefox.exe"));
         }
         else
         {
             foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "")
                          .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-                foreach (var (name, exe) in new[]
+                foreach (var (name, exe, engine) in new[]
                          {
-                             ("Brave", "brave-browser"), ("Brave", "brave"),
-                             ("Chrome", "google-chrome"), ("Chrome", "google-chrome-stable"),
-                             ("Edge", "microsoft-edge"), ("Edge", "microsoft-edge-stable"),
-                             ("Chromium", "chromium"), ("Chromium", "chromium-browser"),
+                             ("Brave", "brave-browser", Engine.Chromium), ("Brave", "brave", Engine.Chromium),
+                             ("Chrome", "google-chrome", Engine.Chromium), ("Chrome", "google-chrome-stable", Engine.Chromium),
+                             ("Edge", "microsoft-edge", Engine.Chromium), ("Edge", "microsoft-edge-stable", Engine.Chromium),
+                             ("Chromium", "chromium", Engine.Chromium), ("Chromium", "chromium-browser", Engine.Chromium),
+                             ("Firefox", "firefox", Engine.Firefox), ("Firefox", "firefox-esr", Engine.Firefox),
                          })
                 {
                     var p = Path.Combine(dir, exe);
-                    if (File.Exists(p) && !found.Any(f => f.Name == name)) found.Add(new Browser(name, p, null));
+                    if (File.Exists(p) && !found.Any(f => f.Name == name)) found.Add(new Browser(name, p, null, engine));
                 }
         }
-        if (found.Count == 0) return null;
-        string? preferred = PreferredBrowserName(home);
-        return found
-            .OrderBy(f => f.Name == preferred ? 0 : 1)
-            .ThenBy(f => f.Name switch { "Brave" => 0, "Chrome" => 1, "Edge" => 2, _ => 3 })
-            .First();
+        return found;
     }
 
-    /// <summary>Which of these browsers this machine uses day to day (its data
-    /// folder exists - a plain existence check, nothing is read).</summary>
-    private static string? PreferredBrowserName(string home)
+    /// <summary>Fixed order, for when nothing else says: Brave, Chrome, Edge,
+    /// Chromium - and Firefox last, the newcomer.</summary>
+    internal static int Rank(string name) => name switch
     {
-        var candidates = OperatingSystem.IsMacOS()
-            ? new[]
+        "Brave" => 0, "Chrome" => 1, "Edge" => 2, "Chromium" => 3, "Firefox" => 4, _ => 5,
+    };
+
+    /// <summary>The browser for the sign-in window, as a pure choice over
+    /// what is installed - so the self-test can check every rule with pretend
+    /// browsers: the one the user picked last time, else the system's default
+    /// browser when that is one of ours, else a fixed order.</summary>
+    internal static Browser? Choose(IReadOnlyList<Browser> installed, string? picked, Browser? systemDefault)
+    {
+        if (installed.Count == 0) return null;
+        if (picked is not null && installed.FirstOrDefault(b => string.Equals(b.Name, picked, StringComparison.OrdinalIgnoreCase)) is { } chosen)
+            return chosen;
+        if (systemDefault is not null && installed.Contains(systemDefault)) return systemDefault;
+        return installed.OrderBy(b => Rank(b.Name)).ThenBy(b => b.Name, StringComparer.Ordinal).First();
+    }
+
+    /// <summary>The browser the sign-in window opens in: `wanted` when a name
+    /// is given (the dialog's picker, the self-test), else the choice above.</summary>
+    public static Browser? FindBrowser(string? wanted = null)
+    {
+        var installed = Installed();
+        if (wanted is not null)
+            return installed.FirstOrDefault(b => string.Equals(b.Name, wanted, StringComparison.OrdinalIgnoreCase));
+        return Choose(installed, Remembered(), SystemDefault(installed).Ours);
+    }
+
+    /// <summary>The system's default browser - the one that opens web links.
+    /// Which of ours it is (null when it is not one: Safari on a Mac, most
+    /// often) and its plain name either way, so the paste-sign-in steps can
+    /// be worded for it. One OS call - LaunchServices on macOS, the https
+    /// file association on Windows, xdg-mime on Linux. Null when the system
+    /// does not say.</summary>
+    internal static (Browser? Ours, string? Name) SystemDefault(List<Browser> installed)
+    {
+        if (OperatingSystem.IsMacOS())
+        {
+            string? app = MacDefaultBrowserApp();
+            if (app is null) return (null, null);
+            var ours = installed.FirstOrDefault(b => b.AppBundle is not null && SamePath(app, b.AppBundle));
+            // "Safari" rather than "Safari.app", whatever it is
+            string name = Path.GetFileName(app.TrimEnd('/'));
+            return (ours, name.EndsWith(".app", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name);
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            string? exe = WindowsDefaultBrowserExe();
+            if (exe is null) return (null, null);
+            var ours = installed.FirstOrDefault(b => SamePath(exe, b.ExePath));
+            return (ours, ours?.Name);
+        }
+        string? id = LinuxDefaultBrowserId();
+        if (id is null) return (null, null);
+        var mine = installed.FirstOrDefault(b => IsDesktopIdFor(id, b.Name));
+        return (mine, mine?.Name);
+    }
+
+    private static bool SamePath(string a, string b) =>
+        string.Equals(a.TrimEnd('/', '\\'), b.TrimEnd('/', '\\'), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Does that desktop id (what xdg-mime answers: "firefox.desktop",
+    /// "google-chrome.desktop", a snap's "firefox_firefox.desktop") name that
+    /// browser? "chromium" is checked before "chrome" on purpose.</summary>
+    internal static bool IsDesktopIdFor(string id, string browser) => browser switch
+    {
+        "Firefox" => id.Contains("firefox", StringComparison.OrdinalIgnoreCase),
+        "Chromium" => id.Contains("chromium", StringComparison.OrdinalIgnoreCase),
+        "Chrome" => id.Contains("chrome", StringComparison.OrdinalIgnoreCase),
+        "Brave" => id.Contains("brave", StringComparison.OrdinalIgnoreCase),
+        "Edge" => id.Contains("edge", StringComparison.OrdinalIgnoreCase),
+        _ => false,
+    };
+
+    private const string CF = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    private const uint Utf8 = 0x08000100;   // kCFStringEncodingUTF8
+
+    [DllImport(CF)] private static extern IntPtr CFStringCreateWithCString(IntPtr allocator, string value, uint encoding);
+    [DllImport(CF)] private static extern IntPtr CFURLCreateWithString(IntPtr allocator, IntPtr url, IntPtr baseUrl);
+    [DllImport("/System/Library/Frameworks/CoreServices.framework/CoreServices")]
+    private static extern IntPtr LSCopyDefaultApplicationURLForURL(IntPtr url, uint roles, out IntPtr error);
+    [DllImport(CF)] private static extern IntPtr CFURLCopyFileSystemPath(IntPtr url, nint style);
+    [DllImport(CF)] private static extern nint CFStringGetLength(IntPtr s);
+    [DllImport(CF)] private static extern byte CFStringGetCString(IntPtr s, IntPtr buffer, nint size, uint encoding);
+    [DllImport(CF)] private static extern void CFRelease(IntPtr cf);
+
+    /// <summary>The app LaunchServices opens web links with
+    /// (/Applications/Safari.app), or null. Asked of the system itself, so
+    /// it is right whatever the user set - and this app reads no file of
+    /// anyone's to learn it.</summary>
+    private static string? MacDefaultBrowserApp()
+    {
+        IntPtr str = IntPtr.Zero, url = IntPtr.Zero, err = IntPtr.Zero, app = IntPtr.Zero, path = IntPtr.Zero, buf = IntPtr.Zero;
+        try
+        {
+            str = CFStringCreateWithCString(IntPtr.Zero, "https://", Utf8);
+            url = CFURLCreateWithString(IntPtr.Zero, str, IntPtr.Zero);
+            app = LSCopyDefaultApplicationURLForURL(url, 0xFFFFFFFF, out err);   // kLSRolesAll
+            if (app == IntPtr.Zero) return null;
+            path = CFURLCopyFileSystemPath(app, 0);   // kCFURLPOSIXPathStyle
+            nint size = CFStringGetLength(path) * 4 + 1;   // UTF-8: at most four bytes a character
+            buf = Marshal.AllocHGlobal(size);
+            return CFStringGetCString(path, buf, size, Utf8) != 0 ? Marshal.PtrToStringUTF8(buf) : null;
+        }
+        catch { return null; }
+        finally
+        {
+            if (buf != IntPtr.Zero) try { Marshal.FreeHGlobal(buf); } catch { }
+            foreach (var cf in new[] { path, app, err, url, str })
+                if (cf != IntPtr.Zero) try { CFRelease(cf); } catch { }
+        }
+    }
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    private static extern int AssocQueryString(uint flags, uint kind, string assoc, string? extra, StringBuilder? output, ref uint size);
+
+    /// <summary>The program that opens web links (the https association's
+    /// executable), or null. By inspection only: no Windows machine was at
+    /// hand for this release.</summary>
+    private static string? WindowsDefaultBrowserExe()
+    {
+        try
+        {
+            uint size = 0;
+            AssocQueryString(0, 2, "https", null, null, ref size);   // ASSOCF_NONE, ASSOCSTR_EXECUTABLE: how long?
+            if (size == 0 || size > 1024) return null;
+            var sb = new StringBuilder((int)size + 1);
+            uint capacity = (uint)sb.Capacity;
+            return AssocQueryString(0, 2, "https", null, sb, ref capacity) == 0 ? sb.ToString() : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>What xdg says opens https ("firefox.desktop"), or null. By
+    /// inspection only: no Linux machine was at hand for this release.</summary>
+    private static string? LinuxDefaultBrowserId()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/xdg-mime")
             {
-                ("Brave", Path.Combine(home, "Library", "Application Support", "BraveSoftware", "Brave-Browser")),
-                ("Chrome", Path.Combine(home, "Library", "Application Support", "Google", "Chrome")),
-                ("Edge", Path.Combine(home, "Library", "Application Support", "Microsoft Edge")),
-            }
-            : OperatingSystem.IsWindows()
-                ? new[]
-                {
-                    ("Chrome", Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "", "Google", "Chrome")),
-                    ("Edge", Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "", "Microsoft", "Edge")),
-                    ("Brave", Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "", "BraveSoftware", "Brave-Browser")),
-                }
-                : new[]
-                {
-                    ("Brave", Path.Combine(home, ".config", "BraveSoftware", "Brave-Browser")),
-                    ("Chrome", Path.Combine(home, ".config", "google-chrome")),
-                    ("Edge", Path.Combine(home, ".config", "microsoft-edge")),
-                };
-        foreach (var (name, root) in candidates)
-            if (root.Length > 0 && Directory.Exists(root)) return name;
-        return null;
+                ArgumentList = { "query", "default", "x-scheme-handler/https" },
+                RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true,
+            };
+            using var p = System.Diagnostics.Process.Start(psi);
+            if (p is null) return null;
+            string id = p.StandardOutput.ReadToEnd().Trim();
+            if (!p.WaitForExit(3000)) { try { p.Kill(); } catch { } }
+            return id.Length == 0 ? null : id;
+        }
+        catch { return null; }
+    }
+
+    // ---- the browser the user picked ----------------------------------------
+
+    private static string SettingsDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ZaiChatRecovery");
+
+    private static string ChoiceFile => Path.Combine(SettingsDir, "sign-in-browser.txt");
+
+    /// <summary>The browser the user picked under "Use a different browser"
+    /// in the sign-in dialog, if any. Only ever a name this app wrote.</summary>
+    internal static string? Remembered()
+    {
+        try { return File.Exists(ChoiceFile) ? File.ReadAllText(ChoiceFile).Trim() : null; }
+        catch { return null; }
+    }
+
+    /// <summary>Remember that pick for next time; null forgets it (back to
+    /// following the system's default browser).</summary>
+    internal static void Remember(string? name)
+    {
+        try
+        {
+            if (name is null) { File.Delete(ChoiceFile); return; }
+            Directory.CreateDirectory(SettingsDir);
+            File.WriteAllText(ChoiceFile, name);
+        }
+        catch { }
     }
 
     // ---- capture ------------------------------------------------------------
+
+    /// <summary>Where the temporary profile lives: the temp folder - except
+    /// for a snap Firefox (Ubuntu's default), whose confinement cannot see
+    /// /tmp. Its profile has to sit under its own folder in the home
+    /// directory. By inspection only for the snap case.</summary>
+    internal static string ProfileRoot(Browser browser) =>
+        browser.Engine == Engine.Firefox && OperatingSystem.IsLinux() && browser.ExePath.Contains("/snap/", StringComparison.Ordinal)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "snap", "firefox", "common")
+            : Path.GetTempPath();
 
     /// <summary>Open the sign-in window and wait for the user to sign in.
     /// Returns the sign-in, or null with a plain reason (cancelled, window
     /// closed, nothing signed in yet). The browser is closed and the temporary
     /// profile deleted on every path, including cancellation and failure.
     /// <paramref name="onGuestSeen"/> is the self-test's hook to stand in for
-    /// the user's login.</summary>
+    /// the user's login. <paramref name="browserName"/>: a named browser (the
+    /// picker), else the app's choice.</summary>
     public static async Task<Result> CaptureSignInAsync(Action<string> progress, CancellationToken ct, bool headless = false,
-        TimeSpan? limit = null, Func<string, Task>? onGuestSeen = null, Action<string>? trace = null)
+        TimeSpan? limit = null, Func<ISignInChannel, SignInPage, Task>? onGuestSeen = null, Action<string>? trace = null,
+        string? browserName = null)
     {
-        var browser = FindBrowser()
-            ?? throw new InvalidOperationException("no supported browser was found (Brave, Chrome, Edge or Chromium).");
-        var profile = Path.Combine(Path.GetTempPath(), "zai-signin-" + Guid.NewGuid().ToString("N"));
+        var browser = FindBrowser(browserName)
+            ?? throw new InvalidOperationException(browserName is null
+                ? $"no supported browser was found ({Supported})."
+                : $"{browserName} could not be found on this computer ({Supported} can open the sign-in window).");
+        var profile = Path.Combine(ProfileRoot(browser), "zai-signin-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(profile);
         trace?.Invoke("profile: " + profile);
-        int port = FreePort();
-        var args = new List<string>
-        {
-            $"--remote-debugging-port={port}",
-            $"--user-data-dir={profile}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--window-size=1100,820",
-        };
-        if (headless)
-        {
-            args.Add("--headless=new");
-            args.Add("--disable-gpu");
-        }
-        args.Add(ChatZai);
-        Process? proc = null;
+        ISignInChannel? channel = null;
         int evals = 0, unreadable = 0;   // self-test trail: reads of the page
         try
         {
-            proc = Launch(browser, args);
-            var openDeadline = DateTime.UtcNow.AddSeconds(30);
-            while (await GetJsonAsync($"http://127.0.0.1:{port}/json/version") is null)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (proc is { HasExited: true })
-                    throw new InvalidOperationException($"{browser.Name} did not open a sign-in window (it closed right away).");
-                if (DateTime.UtcNow > openDeadline)
-                    throw new InvalidOperationException($"{browser.Name} did not open a sign-in window.");
-                await Task.Delay(400, ct);
-            }
+            channel = browser.Engine == Engine.Firefox ? new FirefoxSignIn(browser) : new ChromiumSignIn(browser);
+            await channel.StartAsync(profile, ChatZai, headless, trace, ct);
             var openedAt = DateTime.UtcNow;
-            trace?.Invoke($"channel up on 127.0.0.1:{port}");
             progress($"Waiting for you to sign in to chat.z.ai in the {browser.Name} window…");
 
             var deadline = openedAt + (limit ?? TimeSpan.FromMinutes(15));
@@ -246,8 +402,8 @@ internal static class SignInBrowser
             while (DateTime.UtcNow < deadline)
             {
                 ct.ThrowIfCancellationRequested();
-                var targets = await GetJsonAsync($"http://127.0.0.1:{port}/json/list");
-                if (targets is not JsonElement list || list.ValueKind != JsonValueKind.Array)
+                var targets = await channel.PagesAsync(ct);
+                if (targets is null)
                 {
                     // the channel is gone: the browser quit (Windows, Linux)
                     if (++gone >= 3)
@@ -259,11 +415,11 @@ internal static class SignInBrowser
                     continue;
                 }
                 gone = 0;
-                var pages = list.EnumerateArray().Where(t => Str(t, "type") == "page").ToList();
+                var pages = targets;
                 // what the browser has open, when it changes (the self-test's trail)
                 string shape = string.Join(" | ", pages.Select(p =>
                 {
-                    string u = Str(p, "url") ?? "";
+                    string u = p.Url;
                     return u.Length > 60 ? u[..60] + "…" : u;
                 }));
                 if (shape != lastShape)
@@ -288,20 +444,18 @@ internal static class SignInBrowser
                 }
                 empty = 0;
                 bool sawPage = false;
-                foreach (var target in pages)
+                foreach (var page in pages)
                 {
-                    if (!IsChatZaiPage(Str(target, "url"))) continue;
-                    var ws = Str(target, "webSocketDebuggerUrl");
-                    if (ws is null) continue;
+                    if (!IsChatZaiPage(page.Url)) continue;
                     sawPage = true;
                     if (!fronted)
                     {
                         // once: put the sign-in page in front (a first-run
                         // welcome tab may have opened over it)
                         fronted = true;
-                        trace?.Invoke("bringing the chat.z.ai page to the front: " + (await CallAsync(ws, "Page.bringToFront", "{}", ct) is null ? "no reply" : "ok"));
+                        trace?.Invoke("bringing the chat.z.ai page to the front: " + (await channel.FrontAsync(page, ct) ? "ok" : "no reply"));
                     }
-                    var token = await EvaluateAsync(ws, "localStorage.token || ''", ct);
+                    var token = await channel.EvaluateAsync(page, "localStorage.token || ''", ct);
                     if (trace is not null)
                     {
                         evals++;
@@ -315,8 +469,8 @@ internal static class SignInBrowser
                         case TokenKind.Guest when !saidGuest:
                             saidGuest = true;
                             everSawPage = true;
-                            progress($"Waiting for you to sign in…  (the window starts as a guest - sign in there to continue)");
-                            if (onGuestSeen is not null) await onGuestSeen(ws);
+                            progress("Waiting for you to sign in…  (the window starts as a guest - sign in there to continue)");
+                            if (onGuestSeen is not null) await onGuestSeen(channel, page);
                             break;
                     }
                 }
@@ -329,7 +483,7 @@ internal static class SignInBrowser
                     else
                     {
                         openedPage = true;
-                        try { using var _ = await Http.PutAsync($"http://127.0.0.1:{port}/json/new?{ChatZai}", new StringContent("")); } catch { }
+                        try { await channel.OpenAsync(ChatZai, ct); } catch { }
                     }
                 }
                 else everSawPage = true;
@@ -340,83 +494,14 @@ internal static class SignInBrowser
         finally
         {
             trace?.Invoke($"page read {evals} time(s), {unreadable} unreadable");
-            await CloseAsync(port, proc);
+            if (channel is not null)
+            {
+                try { await channel.CloseAsync(); } catch { }
+                channel.Dispose();
+            }
             bool removed = DeleteProfile(profile);
             trace?.Invoke(removed ? "profile removed" : "profile could NOT be removed");
         }
-    }
-
-    private static int FreePort()
-    {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-        listener.Stop();
-        return port;
-    }
-
-    /// <summary>Starts the temporary browser instance. On macOS it goes through
-    /// LaunchServices (`open`) so the window comes to the front as its own app;
-    /// elsewhere the browser is started directly and can be stopped by handle.</summary>
-    private static Process? Launch(Browser browser, List<string> args)
-    {
-        bool viaOpen = OperatingSystem.IsMacOS() && browser.AppBundle is not null;
-        var psi = new ProcessStartInfo
-        {
-            // absolute: an app launched from Finder has a minimal PATH
-            FileName = viaOpen ? "/usr/bin/open" : browser.ExePath,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-        };
-        if (viaOpen)
-        {
-            psi.ArgumentList.Add("-n");   // a new instance, never the user's own
-            psi.ArgumentList.Add("-a");
-            psi.ArgumentList.Add(browser.AppBundle!);
-            psi.ArgumentList.Add("--args");
-        }
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        var p = Process.Start(psi);
-        if (p is null) return null;
-        p.BeginOutputReadLine();   // drain: a full pipe would stall the browser
-        p.BeginErrorReadLine();
-        if (viaOpen)
-        {
-            // `open` returns as soon as the app is launched; a non-zero exit
-            // here means the browser could not be started at all
-            bool exited = p.WaitForExit(5000);
-            int code = exited ? p.ExitCode : 0;
-            p.Dispose();
-            if (exited && code != 0)
-                throw new InvalidOperationException($"{browser.Name} could not be opened.");
-            return null;
-        }
-        return p;
-    }
-
-    /// <summary>Close the temporary instance through its own channel (never
-    /// the user's everyday browser, which has no channel), then make sure the
-    /// profile files are released before they are deleted.</summary>
-    private static async Task CloseAsync(int port, Process? proc)
-    {
-        var versionUrl = $"http://127.0.0.1:{port}/json/version";
-        try
-        {
-            if (await GetJsonAsync(versionUrl) is { } v
-                && v.TryGetProperty("webSocketDebuggerUrl", out var ws) && ws.ValueKind == JsonValueKind.String)
-                await SendAsync(ws.GetString()!, "{\"id\":1,\"method\":\"Browser.close\"}");
-        }
-        catch { }
-        if (proc is not null)
-        {
-            try { if (!proc.WaitForExit(6000)) proc.Kill(entireProcessTree: true); }
-            catch { }
-            proc.Dispose();
-        }
-        for (int i = 0; i < 20 && await GetJsonAsync(versionUrl) is not null; i++)
-            await Task.Delay(250);
     }
 
     private static bool DeleteProfile(string dir)
@@ -433,96 +518,6 @@ internal static class SignInBrowser
         }
     }
 
-    // ---- browser automation channel (what the developer console uses) ------
-
-    private static async Task<JsonElement?> GetJsonAsync(string url)
-    {
-        try
-        {
-            using var resp = await Http.GetAsync(url);
-            if (!resp.IsSuccessStatusCode) return null;
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-            return doc.RootElement.Clone();
-        }
-        catch { return null; }
-    }
-
-    /// <summary>One call to one page over the browser's automation channel
-    /// (no Origin header: the browser only accepts console-style clients).
-    /// Null whenever the page cannot be reached just now (mid-navigation,
-    /// socket reset, error reply) - the caller simply tries again on its next
-    /// pass.</summary>
-    private static async Task<JsonElement?> CallAsync(string wsUrl, string method, string @params, CancellationToken ct)
-    {
-        try
-        {
-            using var ws = new ClientWebSocket();
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(8));
-            await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
-            var message = JsonSerializer.Serialize(new
-            {
-                id = 1,
-                method,
-                @params = JsonDocument.Parse(@params).RootElement.Clone(),
-            });
-            await ws.SendAsync(Encoding.UTF8.GetBytes(message), WebSocketMessageType.Text, true, cts.Token);
-            var buffer = new byte[16 * 1024];
-            while (true)
-            {
-                using var received = new MemoryStream();
-                WebSocketReceiveResult chunk;
-                do
-                {
-                    chunk = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), cts.Token);
-                    if (chunk.MessageType == WebSocketMessageType.Close) return null;
-                    received.Write(buffer, 0, chunk.Count);
-                } while (!chunk.EndOfMessage);
-                using var doc = JsonDocument.Parse(received.ToArray());
-                var root = doc.RootElement;
-                if (root.ValueKind == JsonValueKind.Object
-                    && root.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number && id.GetInt32() == 1)
-                    return root.Clone();   // the reply to this call (not an event)
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch { return null; }
-    }
-
-    /// <summary>Evaluate one expression in the chat.z.ai page and return its
-    /// string value - the same thing the developer console does with
-    /// localStorage.token. The reply is {result:{result:{type,value}}} (a
-    /// "remote object"); anything that is not a string - an exception while
-    /// the document is still initializing, a non-string value - reads as
-    /// "not available just now", and the caller tries again next pass.</summary>
-    internal static async Task<string?> EvaluateAsync(string wsUrl, string expression, CancellationToken ct)
-    {
-        var reply = await CallAsync(wsUrl, "Runtime.evaluate",
-            JsonSerializer.Serialize(new { expression, returnByValue = true }), ct);
-        return reply is { ValueKind: JsonValueKind.Object } r
-            && r.TryGetProperty("result", out var outer) && outer.ValueKind == JsonValueKind.Object
-            && outer.TryGetProperty("result", out var remote) && remote.ValueKind == JsonValueKind.Object
-            && remote.TryGetProperty("value", out var value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString() : null;
-    }
-
-    private static async Task SendAsync(string wsUrl, string json)
-    {
-        try
-        {
-            using var ws = new ClientWebSocket();
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await ws.ConnectAsync(new Uri(wsUrl), cts.Token);
-            await ws.SendAsync(Encoding.UTF8.GetBytes(json), WebSocketMessageType.Text, true, cts.Token);
-            await Task.Delay(300);   // the browser closes the socket on its way out
-        }
-        catch { }
-    }
-
-    private static string? Str(JsonElement e, string name) =>
-        e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
-            ? v.GetString() : null;
-
     // ---- self-test ----------------------------------------------------------
 
     /// <summary>A syntactically valid sign-in for an address that does not
@@ -535,12 +530,13 @@ internal static class SignInBrowser
     }
 
     private static int ProfileCount() =>
-        Directory.Exists(Path.GetTempPath())
-            ? Directory.GetDirectories(Path.GetTempPath(), "zai-signin-*").Length : 0;
+        new[] { Path.GetTempPath(), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "snap", "firefox", "common") }
+            .Where(Directory.Exists).Sum(root => Directory.GetDirectories(root, "zai-signin-*").Length);
 
     /// <summary>Offline half (runs first, on every machine): the boundaries
-    /// that keep the sign-in window honest - which pages may be read, and
-    /// what counts as a sign-in.</summary>
+    /// that keep the sign-in window honest - which pages may be read, what
+    /// counts as a sign-in, how the browser is chosen, and that the paste
+    /// steps name the right keys for the browser someone actually has.</summary>
     private static List<string> BoundaryProblems()
     {
         var problems = new List<string>();
@@ -563,6 +559,36 @@ internal static class SignInBrowser
             problems.Add("an account sign-in was not recognized");
         if (Classify(FakeToken("guest-1234@guest.com"), out _) != TokenKind.Guest)
             problems.Add("a guest session was not recognized");
+
+        // which browser, with pretend ones: Safari is the system's default
+        // here without being one of ours (a Mac's usual state)
+        var brave = new Browser("Brave", "/b", null, Engine.Chromium);
+        var chrome = new Browser("Chrome", "/c", null, Engine.Chromium);
+        var firefox = new Browser("Firefox", "/f", null, Engine.Firefox);
+        var two = new List<Browser> { firefox, brave };
+        if (Choose(two, null, null)?.Name != "Brave") problems.Add("with nothing to go on, the fixed order did not apply");
+        if (Choose(two, "Firefox", brave)?.Name != "Firefox") problems.Add("a picked browser lost to the default");
+        if (Choose(two, "Opera", firefox)?.Name != "Firefox") problems.Add("a pick that is no longer installed did not fall back");
+        if (Choose(two, null, firefox)?.Name != "Firefox") problems.Add("the system's default browser was not followed");
+        if (Choose(new List<Browser> { brave, chrome }, null, chrome)?.Name != "Chrome") problems.Add("Chrome lost to Brave although it is the default");
+        if (Choose(new List<Browser> { firefox }, null, null)?.Name != "Firefox") problems.Add("a machine with only Firefox got no browser");
+        if (Choose(new List<Browser>(), null, null) is not null) problems.Add("nothing installed still produced a browser");
+        if (!IsDesktopIdFor("firefox_firefox.desktop", "Firefox") || IsDesktopIdFor("firefox_firefox.desktop", "Brave")
+            || !IsDesktopIdFor("google-chrome.desktop", "Chrome") || IsDesktopIdFor("google-chrome.desktop", "Chromium")
+            || !IsDesktopIdFor("chromium_chromium.desktop", "Chromium") || IsDesktopIdFor("org.gnome.Epiphany.desktop", "Firefox"))
+            problems.Add("a Linux desktop id named the wrong browser");
+        foreach (var (browser, mac, keys, wrong) in new (string?, bool, string[], string[])[]
+                 {
+                     ("Safari", true, new[] { "Show features for web developers", "Option-Command-C" }, new[] { "F12" }),
+                     ("Firefox", true, new[] { "Option-Command-K" }, new[] { "F12", "Option-Command-I" }),
+                     ("Firefox", false, new[] { "F12" }, new[] { "Option-Command" }),
+                     (null, true, new[] { "Option-Command-I" }, new[] { "Safari" }),
+                 })
+        {
+            string steps = PasteSignInDialog.Steps(browser, mac);
+            if (keys.Any(k => !steps.Contains(k, StringComparison.Ordinal)) || wrong.Any(w => steps.Contains(w, StringComparison.Ordinal)))
+                problems.Add($"paste steps for {(browser ?? "an unknown browser")} on {(mac ? "mac" : "windows")} do not fit it");
+        }
         return problems;
     }
 
@@ -575,18 +601,31 @@ internal static class SignInBrowser
     /// `closeWindow` stands in for the user closing the browser window before
     /// signing in: that must be noticed at once, not when the time runs out
     /// (headless and visible both, because on macOS a closed window leaves the
-    /// browser running - see the capture loop).</summary>
-    internal static async Task<string> SelfTestAsync(bool visible, bool closeWindow = false)
+    /// browser running - see the capture loop).
+    /// `browserName`: one named browser (the self-test runs once per browser:
+    /// `--signin-selftest --browser Firefox`); else the app's choice.
+    /// For Firefox, "closed the window" is stood in for by the browser
+    /// quitting: Firefox does nothing at all when asked through its channel
+    /// to close its last tab.</summary>
+    internal static async Task<string> SelfTestAsync(bool visible, bool closeWindow = false, string? browserName = null)
     {
         var sb = new StringBuilder();
         var problems = BoundaryProblems();
-        sb.AppendLine("page and sign-in checks: " + (problems.Count == 0 ? "OK" : string.Join("; ", problems)));
+        sb.AppendLine("page, sign-in and browser-choice checks: " + (problems.Count == 0 ? "OK" : string.Join("; ", problems)));
         if (problems.Count > 0) return sb.AppendLine("result: FAILED").ToString();
 
-        var browser = FindBrowser();
+        var browser = FindBrowser(browserName);
         if (browser is null)
-            return sb.AppendLine("result: NO BROWSER - install Brave, Chrome, Edge or Chromium to run this test").ToString();
-        sb.AppendLine($"browser: {browser.Name}" + (closeWindow ? $", window will be closed on purpose ({(visible ? "visible" : "headless")})" : ""));
+            return sb.AppendLine(browserName is null
+                ? $"result: NO BROWSER - install one of these to run this test: {Supported}"
+                : $"result: NO BROWSER - {browserName} is not installed on this computer").ToString();
+        sb.AppendLine($"browser: {browser.Name} ({browser.Engine})"
+            + (closeWindow ? $", window will be closed on purpose ({(visible ? "visible" : "headless")})" : ""));
+        // what the system says opens web links - the first rule of the choice
+        // above, and on a Mac usually Safari: not one of ours
+        var dflt = SystemDefault(Installed());
+        sb.AppendLine($"default browser: {dflt.Name ?? "not named by the system"}"
+            + (dflt.Ours is null ? " (cannot host the sign-in window)" : " (one of ours)"));
         string fake = FakeToken();
         int guests = 0, injected = 0, closed = 0, profilesBefore = ProfileCount();
         string? profileDir = null, portText = null;
@@ -604,18 +643,19 @@ internal static class SignInBrowser
             CancellationToken.None,
             headless: !visible,
             limit,
-            onGuestSeen: async ws =>
+            onGuestSeen: async (channel, page) =>
             {
                 guests++;
                 if (closeWindow)
                 {
                     // stand in for the user closing the browser window
-                    await CallAsync(ws, "Page.close", "{}", CancellationToken.None);
+                    if (channel is FirefoxSignIn fx) await fx.QuitAsync();
+                    else await channel.ClosePageAsync(page, CancellationToken.None);
                     closed++;
                     return;
                 }
                 if (visible) return;
-                await EvaluateAsync(ws, $"localStorage.token = {JsonSerializer.Serialize(fake)}; 'set'", CancellationToken.None);
+                await channel.EvaluateAsync(page, $"localStorage.token = {JsonSerializer.Serialize(fake)}; 'set'", CancellationToken.None);
                 injected++;
             },
             trace: s =>
@@ -623,7 +663,8 @@ internal static class SignInBrowser
                 sb.AppendLine("  " + s);
                 if (s.StartsWith("profile: ", StringComparison.Ordinal)) profileDir = s["profile: ".Length..];
                 if (s.StartsWith("channel up on ", StringComparison.Ordinal)) portText = s["channel up on ".Length..];
-            });
+            },
+            browserName: browser.Name);
         sb.AppendLine(r.Token is null ? $"  captured: nothing ({r.Message}) after {watch.Elapsed.TotalSeconds:0.#}s"
             : $"  captured: {Classify(r.Token, out var who)} {who} after {watch.Elapsed.TotalSeconds:0.#}s");
         if (!r.WindowOpened) problems.Add("the browser never opened its channel");
@@ -641,10 +682,18 @@ internal static class SignInBrowser
             if (!visible && injected < 1) problems.Add("the test value was never placed");
             if (visible && r.Token is not null) problems.Add("the visible run should not have captured anything");
         }
-        if (portText is not null && await GetJsonAsync($"http://{portText}/json/version") is not null)
+        if (portText is not null && int.TryParse(portText[(portText.LastIndexOf(':') + 1)..], out var port)
+            && await ChannelSocket.IsListeningAsync(port))
             problems.Add("the browser's channel is still open");
         if (profileDir is not null && Directory.Exists(profileDir)) problems.Add("the temporary profile was left behind");
         if (ProfileCount() != profilesBefore) problems.Add("a temporary profile was left behind");
+        // nothing of the browser may outlive the test - Firefox included,
+        // which the app ends when browser.close does not do it
+        if (browser.Engine == Engine.Firefox && profileDir is not null
+            && SignInLaunch.ProcessesCarrying(SignInLaunch.KeyOf(profileDir)).Count > 0)
+            problems.Add("the browser process was left behind");
+        if (problems.Count > 0 && browser.Engine == Engine.Firefox)
+            sb.AppendLine("  last replies from Firefox: " + FirefoxSignIn.RecentReplies);
         foreach (var p in problems) sb.AppendLine("  PROBLEM: " + p);
         sb.AppendLine(problems.Count == 0 ? "result: OK" : "result: FAILED");
         return sb.ToString();

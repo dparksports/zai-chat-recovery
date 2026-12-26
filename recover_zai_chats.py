@@ -45,8 +45,10 @@ Usage:
 
 If auto-discovery finds nothing (or only "guest-..." identities): log in to
 chat.z.ai in your browser once, close the tab, and rerun. Or extract the token
-manually: chat.z.ai -> F12 -> Application -> Local Storage -> https://chat.z.ai
--> key "token" -> copy its value -> pass it with --token.
+manually: open chat.z.ai, open the developer console (F12 in Chrome, Edge, Brave
+and Firefox; in Safari: Settings > Advanced > "Show features for web
+developers", then Option-Command-C), type  copy(localStorage.token)  and pass
+the value with --token.
 """
 
 import argparse
@@ -1012,12 +1014,16 @@ def resolve_token(tok_arg):
         else:
             print("\nOnly guest tokens found. Log in to chat.z.ai in your"
                   " browser (fresh login), then rerun this script.")
-        print("Or extract the token manually: chat.z.ai -> F12 -> Application"
-              " -> Local Storage -> https://chat.z.ai -> key \"token\".")
+        print("Or copy the token by hand: open chat.z.ai and open the developer"
+              " console (F12 in Chrome, Edge, Brave and Firefox; in Safari:"
+              " Settings > Advanced > \"Show features for web developers\","
+              " then Option-Command-C), then type  copy(localStorage.token).")
         return None, "invalid"
-    print("\nFallback: open chat.z.ai in your browser, press F12 ->"
-          " Application -> Local Storage -> https://chat.z.ai -> key"
-          " \"token\", copy the value, and rerun with --token <value>.")
+    print("\nFallback: open chat.z.ai in your browser and open the developer"
+          " console (F12 in Chrome, Edge, Brave and Firefox; in Safari:"
+          " Settings > Advanced > \"Show features for web developers\", then"
+          " Option-Command-C), type  copy(localStorage.token), and rerun"
+          " with --token <value>.")
     return None, "none"
 
 
