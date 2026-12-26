@@ -1,0 +1,1970 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Z.ai Chat Recovery contributors
+//
+// Local Vault Engine backed by macOS system SQLite3 (FTS5) + Accelerate (vDSP) +
+// NaturalLanguage (NLEmbedding) + PDFKit + Vision OCR.
+// Never mutates dated backup snapshots on disk; stores full message-tree DAGs,
+// per-session revision logs ("what changed & when"), online/offline attachment
+// states, and hybrid keyword + semantic embeddings in library.sqlite.
+
+import Accelerate
+import CryptoKit
+import Foundation
+import NaturalLanguage
+import PDFKit
+import SQLite3
+import Vision
+
+private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+// MARK: - Attachment Text & OCR Extractor (PDFKit + Vision + Plain Text)
+
+enum AttachmentTextExtractor {
+    static func extractText(from url: URL, category: AttachmentCategory, maxChars: Int = 16_000) -> String? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let ext = url.pathExtension.lowercased()
+
+        if ext == "pdf" {
+            guard let doc = PDFDocument(url: url) else { return nil }
+            var out = ""
+            let limit = min(doc.pageCount, 40)
+            for idx in 0..<limit {
+                if let pageText = doc.page(at: idx)?.string, !pageText.isEmpty {
+                    out += pageText + "\n"
+                    if out.count >= maxChars { break }
+                }
+            }
+            let trimmed = String(out.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        if category == .image {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .fast
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(url: url, options: [:])
+            do {
+                try handler.perform([request])
+                let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                let joined = String(lines.joined(separator: "\n").prefix(maxChars))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return joined.isEmpty ? nil : joined
+            } catch {
+                return nil
+            }
+        }
+
+        let readableExts: Set<String> = [
+            "txt", "md", "csv", "tsv", "json", "yaml", "yml", "xml", "html",
+            "py", "swift", "js", "ts", "cs", "rs", "go", "java", "c", "cpp", "h", "sql", "sh", "log"
+        ]
+        if readableExts.contains(ext) {
+            if let attr = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attr[.size] as? Int64, size <= 2_000_000,
+               let data = try? Data(contentsOf: url),
+               let text = String(data: data, encoding: .utf8) {
+                let trimmed = String(text.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Semantic Embedder (Apple NaturalLanguage + Accelerate vDSP)
+
+enum LocalSemanticEmbedder {
+    /// Generates a L2-normalized Float32 sentence/passage vector on-device using Apple's NaturalLanguage framework.
+    static func embed(_ text: String) -> [Float]? {
+        let cleaned = text
+            .replacingOccurrences(of: "```", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count >= 8 else { return nil }
+        let sample = String(cleaned.prefix(1_500))
+
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(sample)
+        let lang = recognizer.dominantLanguage ?? .english
+        guard let emb = NLEmbedding.sentenceEmbedding(for: lang) ?? NLEmbedding.sentenceEmbedding(for: .english),
+              let raw = emb.vector(for: sample), !raw.isEmpty else {
+            return nil
+        }
+        var floats = raw.map { Float($0) }
+        var sumSq: Float = 0
+        vDSP_svesq(floats, 1, &sumSq, vDSP_Length(floats.count))
+        let norm = sqrt(sumSq)
+        guard norm > 1e-6 else { return nil }
+        var inv = 1.0 / norm
+        vDSP_vsmul(floats, 1, &inv, &floats, 1, vDSP_Length(floats.count))
+        return floats
+    }
+
+    /// Dot product of two L2-normalized vectors via Apple Accelerate SIMD.
+    static func cosineSimilarity(_ a: [Float], _ b: UnsafeBufferPointer<Float>) -> Float {
+        guard a.count == b.count, !a.isEmpty, let bBase = b.baseAddress else { return 0 }
+        var dot: Float = 0
+        vDSP_dotpr(a, 1, bBase, 1, &dot, vDSP_Length(a.count))
+        return dot
+    }
+}
+
+// MARK: - VaultStore
+
+final class VaultStore: @unchecked Sendable {
+    let dbURL: URL
+    let backupRootURL: URL
+    private let queue = DispatchQueue(label: "org.dpark.zai-chat-recovery.vault", qos: .userInitiated)
+    private var db: OpaquePointer?
+
+    static var defaultBackupRootURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent("Z.ai Backups", isDirectory: true)
+    }
+
+    static var defaultDatabaseURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return appSupport
+            .appendingPathComponent("ZaiChatRecovery", isDirectory: true)
+            .appendingPathComponent("library.sqlite")
+    }
+
+    init(dbURL: URL = VaultStore.defaultDatabaseURL, backupRootURL: URL = VaultStore.defaultBackupRootURL) throws {
+        self.dbURL = dbURL
+        self.backupRootURL = backupRootURL
+        try FileManager.default.createDirectory(at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        if sqlite3_open_v2(dbURL.path, &handle, flags, nil) != SQLITE_OK {
+            let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unable to open sqlite"
+            if let handle { sqlite3_close(handle) }
+            throw NSError(domain: "VaultStore", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        self.db = handle
+        try migrate()
+    }
+
+    deinit {
+        if let db { sqlite3_close(db) }
+    }
+
+    // MARK: - Schema & Migrations
+
+    private func migrate() throws {
+        try queue.sync {
+            try exec("""
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS accounts (
+                email TEXT PRIMARY KEY,
+                user_id TEXT,
+                last_checked_ms INTEGER NOT NULL DEFAULT 0,
+                chat_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS folders (
+                name TEXT PRIMARY KEY,
+                created_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS imported_snapshots (
+                folder_name TEXT PRIMARY KEY,
+                imported_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                account_email TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                last_synced_at_ms INTEGER NOT NULL DEFAULT 0,
+                active_leaf_id TEXT,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                reply_count INTEGER NOT NULL DEFAULT 0,
+                branch_count INTEGER NOT NULL DEFAULT 1,
+                revision_count INTEGER NOT NULL DEFAULT 0,
+                saved_att_count INTEGER NOT NULL DEFAULT 0,
+                missing_att_count INTEGER NOT NULL DEFAULT 0,
+                total_att_bytes INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                folder_name TEXT,
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                user_notes TEXT NOT NULL DEFAULT '',
+                online_state TEXT NOT NULL DEFAULT 'synced',
+                latest_snapshot_folder TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS message_nodes (
+                chat_id TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                parent_id TEXT,
+                children_json TEXT NOT NULL DEFAULT '[]',
+                seq_order INTEGER NOT NULL DEFAULT 0,
+                role TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                text TEXT NOT NULL DEFAULT '',
+                thinking TEXT NOT NULL DEFAULT '',
+                tools_summary TEXT NOT NULL DEFAULT '',
+                tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                model_or_provider TEXT NOT NULL DEFAULT '',
+                origin TEXT NOT NULL DEFAULT 'zai_sync',
+                content_hash TEXT NOT NULL DEFAULT '',
+                provenance_json TEXT,
+                PRIMARY KEY (chat_id, node_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_nodes_chat ON message_nodes(chat_id, seq_order);
+            CREATE INDEX IF NOT EXISTS idx_nodes_timestamp ON message_nodes(timestamp_ms);
+
+            CREATE TABLE IF NOT EXISTS chat_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT NOT NULL,
+                captured_at_ms INTEGER NOT NULL,
+                snapshot_folder TEXT,
+                title TEXT NOT NULL,
+                active_leaf_id TEXT,
+                active_nodes_json TEXT NOT NULL,
+                message_count INTEGER NOT NULL,
+                saved_atts INTEGER NOT NULL,
+                missing_atts INTEGER NOT NULL,
+                tree_hash TEXT NOT NULL,
+                summary_line TEXT NOT NULL,
+                events_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_revisions_chat ON chat_revisions(chat_id, captured_at_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_revisions_time ON chat_revisions(captured_at_ms);
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                chat_title TEXT NOT NULL DEFAULT '',
+                message_node_id TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'USER',
+                timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                z_file_id TEXT,
+                source_url TEXT,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'file',
+                mime_type TEXT,
+                declared_size INTEGER NOT NULL DEFAULT 0,
+                actual_size INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT,
+                local_rel_path TEXT,
+                abs_override_path TEXT,
+                online_state TEXT NOT NULL DEFAULT 'unknown',
+                offline_state TEXT NOT NULL DEFAULT 'not_downloaded',
+                extracted_text TEXT,
+                last_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_att_chat ON attachments(chat_id);
+            CREATE INDEX IF NOT EXISTS idx_att_sha ON attachments(sha256);
+            CREATE INDEX IF NOT EXISTS idx_att_file_id ON attachments(z_file_id);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                chat_id UNINDEXED,
+                node_id UNINDEXED,
+                source_kind UNINDEXED,
+                title,
+                body,
+                tokenize = 'unicode61 remove_diacritics 2'
+            );
+
+            CREATE TABLE IF NOT EXISTS message_embeddings (
+                chunk_id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                node_id TEXT,
+                timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                snippet TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                vector BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_emb_chat ON message_embeddings(chat_id);
+            """)
+            // Safe non-destructive migration for existing databases created before provenance_json
+            try? exec("ALTER TABLE message_nodes ADD COLUMN provenance_json TEXT;")
+        }
+    }
+
+    // MARK: -SHA256 Helpers
+
+    static func sha256Hex(_ string: String) -> String {
+        let digest = SHA256.hash(data: Data(string.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sha256File(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - Linearization of Message Tree (DAG)
+
+    static func linearizeActiveBranch(nodes: [String: MessageNode], activeLeafId: String?) -> [MessageNode] {
+        if let leaf = activeLeafId, !leaf.isEmpty, nodes[leaf] != nil {
+            var chain: [MessageNode] = []
+            var visited: Set<String> = []
+            var cursor: String? = leaf
+            while let currentId = cursor, let node = nodes[currentId], visited.insert(currentId).inserted {
+                chain.append(node)
+                if let pid = node.parentId, !pid.isEmpty {
+                    cursor = pid
+                } else {
+                    cursor = nil
+                }
+            }
+            return chain.reversed()
+        }
+
+        // Fallback iterative root -> last-child walk (handles trees without currentId)
+        var byParent: [String: [String]] = [:]
+        for (id, node) in nodes {
+            let parent = node.parentId ?? ""
+            byParent[parent, default: []].append(id)
+        }
+        for key in byParent.keys {
+            byParent[key]?.sort { (a, b) in
+                let ta = nodes[a]?.timestampMs ?? 0
+                let tb = nodes[b]?.timestampMs ?? 0
+                return ta == tb ? a < b : ta < tb
+            }
+        }
+        var ordered: [MessageNode] = []
+        var visited: Set<String> = []
+        let roots = byParent[""] ?? []
+        if !roots.isEmpty {
+            for r in roots {
+                var cur: String? = r
+                while let cid = cur, let node = nodes[cid], visited.insert(cid).inserted {
+                    ordered.append(node)
+                    cur = byParent[cid]?.last
+                    if ordered.count > nodes.count { break }
+                }
+            }
+            return ordered
+        }
+        return nodes.values.sorted { $0.timestampMs < $1.timestampMs }
+    }
+
+    // MARK: - Upsert Session + Compute Revision Diffs + Index Search
+
+    @discardableResult
+    func upsertSessionGraph(
+        chatId: String,
+        accountEmail: String,
+        title: String,
+        createdAtMs: Int64,
+        updatedAtMs: Int64,
+        capturedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        activeLeafId: String?,
+        nodes: [MessageNode],
+        snapshotFolder: String?,
+        onlineState: SessionOnlineState = .synced,
+        customChangeKind: RevisionChangeKind? = nil,
+        customSummary: String? = nil
+    ) throws -> ChatRevision? {
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                if !accountEmail.isEmpty {
+                    try run("INSERT INTO accounts(email, last_checked_ms) VALUES(?, ?) ON CONFLICT(email) DO UPDATE SET last_checked_ms=excluded.last_checked_ms;",
+                            binds: [accountEmail, capturedAtMs])
+                }
+
+                // Load existing nodes & attachments for diffing and non-destructive merge
+                let previousNodes = try fetchNodeMapLocked(chatId: chatId)
+                let previousLatestRev = try fetchRevisionsLocked(chatId: chatId).first
+
+                // Merge nodes (preserve any local follow-ups or alternate branches already in the DAG!)
+                var mergedMap = previousNodes
+                for (idx, incoming) in nodes.enumerated() {
+                    var updated = incoming
+                    if let prev = mergedMap[incoming.nodeId] {
+                        // Union childrenIds so earlier regeneration branches are never forgotten
+                        var combinedChildren = prev.childrenIds
+                        for ch in incoming.childrenIds where !combinedChildren.contains(ch) {
+                            combinedChildren.append(ch)
+                        }
+                        updated.childrenIds = combinedChildren
+                    }
+                    mergedMap[incoming.nodeId] = updated
+                    try saveNodeLocked(updated, seqOrder: idx)
+                    for var att in incoming.attachments {
+                        att.chatTitle = title
+                        try saveAttachmentLocked(att)
+                    }
+                }
+
+                // Ensure parent -> children links are consistent in the DAG
+                for (_, node) in mergedMap {
+                    if let pid = node.parentId, var parent = mergedMap[pid], !parent.childrenIds.contains(node.nodeId) {
+                        parent.childrenIds.append(node.nodeId)
+                        mergedMap[pid] = parent
+                        try updateChildrenJSONLocked(chatId: chatId, nodeId: pid, children: parent.childrenIds)
+                    }
+                }
+
+                let resolvedLeaf: String? = {
+                    // If session had local follow-ups extending beyond z.ai's leaf, keep activeLeafId unless incoming explicitly advances
+                    if let activeLeafId, mergedMap[activeLeafId] != nil { return activeLeafId }
+                    return mergedMap.values.max(by: { $0.timestampMs < $1.timestampMs })?.nodeId
+                }()
+
+                let activeChain = Self.linearizeActiveBranch(nodes: mergedMap, activeLeafId: resolvedLeaf)
+                let activeIds = activeChain.map(\.nodeId)
+                let allChatAttachments = try fetchAttachmentsLocked(chatId: chatId)
+                let activeIdSet = Set(activeIds)
+                let activeAtts = allChatAttachments.filter { activeIdSet.contains($0.messageNodeId) }
+
+                let savedAtts = activeAtts.filter(\.isAvailableOffline).count
+                let missingAtts = activeAtts.count - savedAtts
+                let totalBytes = activeAtts.reduce(Int64(0)) { $0 + max($1.actualSize, $1.declaredSize) }
+                let replyCount = activeChain.filter { !$0.isUser }.count
+                let branchForks = max(1, mergedMap.values.filter { $0.childrenIds.count > 1 }.count + 1)
+
+                let treeSignature = ([title, resolvedLeaf ?? ""]
+                    + activeChain.map { "\($0.nodeId):\($0.contentHash)" }
+                    + activeAtts.map { "\($0.id):\($0.offlineState.rawValue):\($0.onlineState.rawValue)" })
+                    .joined(separator: "|")
+                let treeHash = Self.sha256Hex(treeSignature)
+
+                var createdRevision: ChatRevision? = nil
+                if previousLatestRev?.treeHash != treeHash {
+                    let (events, summaryLine) = buildRevisionDiff(
+                        previousRev: previousLatestRev,
+                        previousNodes: previousNodes,
+                        newTitle: title,
+                        newActiveChain: activeChain,
+                        attachments: activeAtts,
+                        customKind: customChangeKind,
+                        customSummary: customSummary
+                    )
+                    let activeJSON = (try? String(data: JSONEncoder().encode(activeIds), encoding: .utf8)) ?? "[]"
+                    let eventsJSON = (try? String(data: JSONEncoder().encode(events), encoding: .utf8)) ?? "[]"
+                    try run("""
+                        INSERT INTO chat_revisions(
+                            chat_id, captured_at_ms, snapshot_folder, title, active_leaf_id,
+                            active_nodes_json, message_count, saved_atts, missing_atts,
+                            tree_hash, summary_line, events_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """, binds: [
+                            chatId, capturedAtMs, snapshotFolder, title, resolvedLeaf,
+                            activeJSON, activeChain.count, savedAtts, missingAtts,
+                            treeHash, summaryLine, eventsJSON
+                        ])
+                    let revId = sqlite3_last_insert_rowid(db)
+                    createdRevision = ChatRevision(
+                        id: revId, chatId: chatId, capturedAtMs: capturedAtMs,
+                        snapshotFolder: snapshotFolder, title: title,
+                        activeLeafId: resolvedLeaf, activeNodeIds: activeIds,
+                        messageCount: activeChain.count, savedAttachments: savedAtts,
+                        missingAttachments: missingAtts, treeHash: treeHash,
+                        summaryLine: summaryLine, events: events
+                    )
+                }
+
+                let revCount = try scalarIntLocked("SELECT COUNT(*) FROM chat_revisions WHERE chat_id = ?;", binds: [chatId])
+                let hasLocal = mergedMap.values.contains { $0.origin != .zaiSync }
+                let effectiveState: SessionOnlineState = hasLocal && onlineState == .synced ? .localExtended : onlineState
+                let effectiveCreated = createdAtMs > 0 ? createdAtMs : (activeChain.first?.timestampMs ?? updatedAtMs)
+                let effectiveUpdated = max(updatedAtMs, activeChain.last?.timestampMs ?? 0)
+
+                try run("""
+                    INSERT INTO sessions(
+                        id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
+                        active_leaf_id, message_count, reply_count, branch_count, revision_count,
+                        saved_att_count, missing_att_count, total_att_bytes, online_state, latest_snapshot_folder
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        account_email = CASE WHEN excluded.account_email != '' THEN excluded.account_email ELSE sessions.account_email END,
+                        title = excluded.title,
+                        created_at_ms = CASE WHEN sessions.created_at_ms = 0 THEN excluded.created_at_ms ELSE MIN(sessions.created_at_ms, excluded.created_at_ms) END,
+                        updated_at_ms = MAX(sessions.updated_at_ms, excluded.updated_at_ms),
+                        last_synced_at_ms = MAX(sessions.last_synced_at_ms, excluded.last_synced_at_ms),
+                        active_leaf_id = excluded.active_leaf_id,
+                        message_count = excluded.message_count,
+                        reply_count = excluded.reply_count,
+                        branch_count = excluded.branch_count,
+                        revision_count = excluded.revision_count,
+                        saved_att_count = excluded.saved_att_count,
+                        missing_att_count = excluded.missing_att_count,
+                        total_att_bytes = excluded.total_att_bytes,
+                        online_state = excluded.online_state,
+                        latest_snapshot_folder = COALESCE(excluded.latest_snapshot_folder, sessions.latest_snapshot_folder);
+                    """, binds: [
+                        chatId, accountEmail, title, effectiveCreated, effectiveUpdated, capturedAtMs,
+                        resolvedLeaf, activeChain.count, replyCount, branchForks, revCount,
+                        savedAtts, missingAtts, totalBytes, effectiveState.rawValue, snapshotFolder
+                    ])
+
+                try rebuildSearchIndexForChatLocked(
+                    chatId: chatId,
+                    title: title,
+                    nodes: Array(mergedMap.values),
+                    attachments: allChatAttachments
+                )
+
+                try exec("COMMIT TRANSACTION;")
+                return createdRevision
+            } catch {
+                try? exec("ROLLBACK TRANSACTION;")
+                throw error
+            }
+        }
+    }
+
+    private func buildRevisionDiff(
+        previousRev: ChatRevision?,
+        previousNodes: [String: MessageNode],
+        newTitle: String,
+        newActiveChain: [MessageNode],
+        attachments: [AttachmentRecord],
+        customKind: RevisionChangeKind?,
+        customSummary: String?
+    ) -> ([RevisionChangeEvent], String) {
+        if let customKind, let customSummary {
+            return ([RevisionChangeEvent(kind: customKind, nodeId: newActiveChain.last?.nodeId, previousText: nil, summary: customSummary)], customSummary)
+        }
+        guard let prev = previousRev else {
+            let fileNote = attachments.isEmpty ? "" : " · \(attachments.filter(\.isAvailableOffline).count) file\(attachments.count == 1 ? "" : "s")"
+            let line = "First saved (\(newActiveChain.count) message\(newActiveChain.count == 1 ? "" : "s")\(fileNote))"
+            return ([RevisionChangeEvent(kind: .initialImport, nodeId: nil, previousText: nil, summary: line)], line)
+        }
+
+        var events: [RevisionChangeEvent] = []
+        var fragments: [String] = []
+
+        if prev.title != newTitle {
+            let msg = "Renamed from \"\(prev.title)\" to \"\(newTitle)\""
+            events.append(RevisionChangeEvent(kind: .titleRenamed, nodeId: nil, previousText: prev.title, summary: msg))
+            fragments.append("title renamed")
+        }
+
+        let prevSet = Set(prev.activeNodeIds)
+        let addedNodes = newActiveChain.filter { !prevSet.contains($0.nodeId) }
+        var editedCount = 0
+        for node in newActiveChain where prevSet.contains(node.nodeId) {
+            if let old = previousNodes[node.nodeId], old.contentHash != node.contentHash {
+                editedCount += 1
+                events.append(RevisionChangeEvent(
+                    kind: .messageEdited,
+                    nodeId: node.nodeId,
+                    previousText: old.text,
+                    summary: "Edited \(node.isUser ? "question" : "reply")"
+                ))
+            }
+        }
+
+        // Detect branch regeneration vs linear addition
+        let newIdSet = Set(newActiveChain.map(\.nodeId))
+        let droppedFromActive = prev.activeNodeIds.filter { !newIdSet.contains($0) }
+        if !droppedFromActive.isEmpty && !addedNodes.isEmpty {
+            let msg = "Switched/regenerated branch (+\(addedNodes.count) turn\(addedNodes.count == 1 ? "" : "s"), \(droppedFromActive.count) earlier kept in history)"
+            events.append(RevisionChangeEvent(kind: .replyRegenerated, nodeId: addedNodes.first?.nodeId, previousText: nil, summary: msg))
+            fragments.append("regenerated reply")
+        } else if !addedNodes.isEmpty {
+            let msg = "+\(addedNodes.count) new message\(addedNodes.count == 1 ? "" : "s")"
+            events.append(RevisionChangeEvent(kind: .messagesAdded, nodeId: addedNodes.first?.nodeId, previousText: nil, summary: msg))
+            fragments.append(msg)
+        }
+
+        if editedCount > 0 {
+            fragments.append("\(editedCount) edited")
+        }
+
+        let savedNow = attachments.filter(\.isAvailableOffline).count
+        let healedNow = attachments.filter { $0.offlineState == .healedFromSnapshot }.count
+        let missingNow = attachments.count - savedNow
+        if healedNow > 0 {
+            let msg = "\(healedNow) file\(healedNow == 1 ? "" : "s") auto-healed from earlier backup"
+            events.append(RevisionChangeEvent(kind: .attachmentHealed, nodeId: nil, previousText: nil, summary: msg))
+            fragments.append(msg)
+        } else if savedNow > prev.savedAttachments {
+            let delta = savedNow - prev.savedAttachments
+            let msg = "+\(delta) file\(delta == 1 ? "" : "s") saved offline"
+            events.append(RevisionChangeEvent(kind: .attachmentSaved, nodeId: nil, previousText: nil, summary: msg))
+            fragments.append(msg)
+        }
+        if missingNow > prev.missingAttachments {
+            let delta = missingNow - prev.missingAttachments
+            let msg = "\(delta) file link\(delta == 1 ? "" : "s") expired online"
+            events.append(RevisionChangeEvent(kind: .attachmentExpired, nodeId: nil, previousText: nil, summary: msg))
+            fragments.append(msg)
+        }
+
+        if fragments.isEmpty {
+            let fallback = "Updated metadata (\(newActiveChain.count) messages)"
+            events.append(RevisionChangeEvent(kind: .messagesAdded, nodeId: nil, previousText: nil, summary: fallback))
+            return (events, fallback)
+        }
+        return (events, fragments.joined(separator: " · "))
+    }
+
+    // MARK: - Append Local / Cloud / Voice Follow-Up Turn (Non-Destructive Branching)
+
+    @discardableResult
+    func appendFollowUpExchange(
+        chatId: String,
+        fromParentNodeId: String?,
+        userPrompt: String,
+        assistantReply: String,
+        thinking: String = "",
+        providerBadge: String,
+        origin: MessageOriginKind = .localFollowUp,
+        extraAttachments: [AttachmentRecord] = [],
+        provenance: ResponseProvenance? = nil
+    ) throws -> (userNode: MessageNode, assistantNode: MessageNode, revision: ChatRevision?) {
+        guard let session = fetchSession(id: chatId) else {
+            throw NSError(domain: "VaultStore", code: 404, userInfo: [NSLocalizedDescriptionKey: "Conversation not found"])
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let parentId = fromParentNodeId ?? session.activeLeafId
+        let uId = "local-u-" + UUID().uuidString.lowercased()
+        let aId = "local-a-" + UUID().uuidString.lowercased()
+
+        let uAtts = extraAttachments.map { a in
+            AttachmentRecord(
+                id: "\(chatId)|\(uId)|\(a.name)",
+                chatId: chatId, chatTitle: session.title, messageNodeId: uId,
+                role: "USER", timestampMs: nowMs, zFileId: nil, sourceURL: nil,
+                name: a.name, kind: a.kind, mimeType: a.mimeType,
+                declaredSize: a.declaredSize, actualSize: a.actualSize, sha256: a.sha256,
+                localRelativePath: a.localRelativePath, absoluteOverridePath: a.absoluteOverridePath,
+                onlineState: .localOnly, offlineState: .userLinked,
+                extractedText: a.extractedText, lastError: nil
+            )
+        }
+
+        let uNode = MessageNode(
+            chatId: chatId, nodeId: uId, parentId: parentId, childrenIds: [aId],
+            role: "USER", timestampMs: nowMs, text: userPrompt, thinking: "",
+            toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+            origin: origin, contentHash: Self.sha256Hex("USER|\(userPrompt)"),
+            attachments: uAtts
+        )
+        let aNode = MessageNode(
+            chatId: chatId, nodeId: aId, parentId: uId, childrenIds: [],
+            role: "ASSISTANT", timestampMs: nowMs + 1, text: assistantReply, thinking: thinking,
+            toolsSummary: "", toolCalls: [], modelOrProvider: providerBadge,
+            origin: origin, contentHash: Self.sha256Hex("ASSISTANT|\(assistantReply)|\(thinking)"),
+            attachments: [], provenance: provenance
+        )
+
+        let kind: RevisionChangeKind = {
+            switch origin {
+            case .voiceTurn, .phoneCall: return .voiceConversationAdded
+            case .peerReview: return .peerReviewAdded
+            default: return .localFollowUpAdded
+            }
+        }()
+        let summary: String = {
+            switch origin {
+            case .voiceTurn, .phoneCall: return "Voice conversation turn (\(providerBadge))"
+            case .peerReview: return "Second-opinion review by \(providerBadge)"
+            case .cherryPickSynthesis: return "Cherry-picked synthesis by \(providerBadge)"
+            default: return "Follow-up answered by \(providerBadge)"
+            }
+        }()
+
+        let rev = try upsertSessionGraph(
+            chatId: chatId,
+            accountEmail: session.accountEmail,
+            title: session.title,
+            createdAtMs: session.createdAtMs,
+            updatedAtMs: nowMs + 1,
+            capturedAtMs: nowMs + 1,
+            activeLeafId: aId,
+            nodes: [uNode, aNode],
+            snapshotFolder: session.latestSnapshotFolder,
+            onlineState: .localExtended,
+            customChangeKind: kind,
+            customSummary: summary
+        )
+        return (uNode, aNode, rev)
+    }
+
+    /// Creates a brand-new local Vault conversation from cherry-picked excerpts, photos, PDFs, and an AI response.
+    @discardableResult
+    func createCherryPickedSession(
+        title: String,
+        assembledContextMarkdown: String,
+        userQuestion: String,
+        assistantReply: String,
+        providerBadge: String,
+        attachments: [AttachmentRecord],
+        provenance: ResponseProvenance? = nil
+    ) throws -> String {
+        let chatId = "cherry-" + UUID().uuidString.lowercased()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let uId = "u-" + UUID().uuidString.lowercased()
+        let aId = "a-" + UUID().uuidString.lowercased()
+
+        let promptBody = """
+        \(userQuestion)
+
+        ---
+        \(assembledContextMarkdown)
+        """
+
+        let boundAtts = attachments.enumerated().map { (idx, a) in
+            AttachmentRecord(
+                id: "\(chatId)|\(uId)|\(a.name)|\(idx)",
+                chatId: chatId, chatTitle: title, messageNodeId: uId,
+                role: "USER", timestampMs: nowMs, zFileId: a.zFileId, sourceURL: a.sourceURL,
+                name: a.name, kind: a.kind, mimeType: a.mimeType,
+                declaredSize: a.declaredSize, actualSize: a.actualSize, sha256: a.sha256,
+                localRelativePath: a.localRelativePath, absoluteOverridePath: a.absoluteOverridePath,
+                onlineState: a.onlineState, offlineState: a.offlineState,
+                extractedText: a.extractedText, lastError: nil
+            )
+        }
+
+        let uNode = MessageNode(
+            chatId: chatId, nodeId: uId, parentId: nil, childrenIds: [aId],
+            role: "USER", timestampMs: nowMs, text: promptBody, thinking: "",
+            toolsSummary: "", toolCalls: [], modelOrProvider: "You (Cherry-Picked)",
+            origin: .cherryPickSynthesis, contentHash: Self.sha256Hex("USER|\(promptBody)"),
+            attachments: boundAtts
+        )
+        let aNode = MessageNode(
+            chatId: chatId, nodeId: aId, parentId: uId, childrenIds: [],
+            role: "ASSISTANT", timestampMs: nowMs + 1, text: assistantReply, thinking: "",
+            toolsSummary: "", toolCalls: [], modelOrProvider: providerBadge,
+            origin: .cherryPickSynthesis, contentHash: Self.sha256Hex("ASSISTANT|\(assistantReply)"),
+            attachments: [], provenance: provenance
+        )
+
+        _ = try upsertSessionGraph(
+            chatId: chatId,
+            accountEmail: "",
+            title: title,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs + 1,
+            capturedAtMs: nowMs + 1,
+            activeLeafId: aId,
+            nodes: [uNode, aNode],
+            snapshotFolder: nil,
+            onlineState: .localExtended,
+            customChangeKind: .localFollowUpAdded,
+            customSummary: "Created from cherry-picked excerpts (\(providerBadge))"
+        )
+        return chatId
+    }
+
+    /// Switches which branch leaf is active (for `< 2 of 3 >` regeneration/fork switcher).
+    func switchActiveBranch(chatId: String, targetNodeId: String) throws {
+        try queue.sync {
+            let map = try fetchNodeMapLocked(chatId: chatId)
+            guard map[targetNodeId] != nil else { return }
+            // Walk down to the newest leaf below targetNodeId
+            var leaf = targetNodeId
+            var seen: Set<String> = [leaf]
+            while let cur = map[leaf], let lastChild = cur.childrenIds.last, map[lastChild] != nil, seen.insert(lastChild).inserted {
+                leaf = lastChild
+            }
+            let chain = Self.linearizeActiveBranch(nodes: map, activeLeafId: leaf)
+            let replies = chain.filter { !$0.isUser }.count
+            try run("UPDATE sessions SET active_leaf_id = ?, message_count = ?, reply_count = ? WHERE id = ?;",
+                    binds: [leaf, chain.count, replies, chatId])
+        }
+    }
+
+    // MARK: - Queries: Sessions, Messages, Revisions, Diffs, Time Travel
+
+    func fetchAllSessions(account: String? = nil, folder: String? = nil) -> [ChatSessionSummary] {
+        queue.sync {
+            var sql = """
+                SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
+                       active_leaf_id, message_count, reply_count, branch_count, revision_count,
+                       saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
+                       tags_json, user_notes, online_state, latest_snapshot_folder
+                FROM sessions WHERE 1=1
+                """
+            var binds: [Any?] = []
+            if let account, !account.isEmpty {
+                sql += " AND account_email = ?"
+                binds.append(account)
+            }
+            if let folder, !folder.isEmpty {
+                sql += " AND folder_name = ?"
+                binds.append(folder)
+            }
+            sql += " ORDER BY is_pinned DESC, updated_at_ms DESC, title ASC;"
+            return (try? querySessionsLocked(sql, binds: binds)) ?? []
+        }
+    }
+
+    func fetchSession(id: String) -> ChatSessionSummary? {
+        queue.sync {
+            let sql = """
+                SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
+                       active_leaf_id, message_count, reply_count, branch_count, revision_count,
+                       saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
+                       tags_json, user_notes, online_state, latest_snapshot_folder
+                FROM sessions WHERE id = ? LIMIT 1;
+                """
+            return (try? querySessionsLocked(sql, binds: [id]))?.first
+        }
+    }
+
+    func fetchAccounts() -> [String] {
+        queue.sync {
+            var out: [String] = []
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT DISTINCT account_email FROM sessions WHERE account_email != '' ORDER BY account_email;", -1, &stmt, nil) == SQLITE_OK {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let c = sqlite3_column_text(stmt, 0) { out.append(String(cString: c)) }
+                }
+            }
+            sqlite3_finalize(stmt)
+            return out
+        }
+    }
+
+    func fetchFolders() -> [String] {
+        queue.sync {
+            var set = Set<String>()
+            for query in [
+                "SELECT name FROM folders;",
+                "SELECT DISTINCT folder_name FROM sessions WHERE folder_name IS NOT NULL AND folder_name != '';"
+            ] {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK {
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        if let c = sqlite3_column_text(stmt, 0) { set.insert(String(cString: c)) }
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+            return set.sorted()
+        }
+    }
+
+    func createFolder(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        queue.sync {
+            try? run("INSERT OR IGNORE INTO folders(name, created_at_ms) VALUES(?, ?);",
+                     binds: [trimmed, Int64(Date().timeIntervalSince1970 * 1000)])
+        }
+    }
+
+    func updateSessionOrganization(chatId: String, isPinned: Bool? = nil, folderName: String?? = nil, tags: [String]? = nil, notes: String? = nil) {
+        queue.sync {
+            if let isPinned {
+                try? run("UPDATE sessions SET is_pinned = ? WHERE id = ?;", binds: [isPinned ? 1 : 0, chatId])
+            }
+            if let folderName {
+                try? run("UPDATE sessions SET folder_name = ? WHERE id = ?;", binds: [folderName, chatId])
+            }
+            if let tags, let data = try? JSONEncoder().encode(tags), let json = String(data: data, encoding: .utf8) {
+                try? run("UPDATE sessions SET tags_json = ? WHERE id = ?;", binds: [json, chatId])
+            }
+            if let notes {
+                try? run("UPDATE sessions SET user_notes = ? WHERE id = ?;", binds: [notes, chatId])
+            }
+        }
+    }
+
+    func markSessionsDeletedUpstream(accountEmail: String, liveChatIds: Set<String>) {
+        queue.sync {
+            let current = (try? querySessionsLocked("""
+                SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
+                       active_leaf_id, message_count, reply_count, branch_count, revision_count,
+                       saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
+                       tags_json, user_notes, online_state, latest_snapshot_folder
+                FROM sessions WHERE account_email = ?;
+                """, binds: [accountEmail])) ?? []
+            for s in current where !liveChatIds.contains(s.id) && s.onlineState == .synced {
+                try? run("UPDATE sessions SET online_state = ? WHERE id = ?;",
+                         binds: [SessionOnlineState.offlineOnly.rawValue, s.id])
+            }
+        }
+    }
+
+    /// Returns active branch messages + full DAG node map (for `< 2 of 3 >` sibling navigation & diffs).
+    func fetchConversationThread(chatId: String, revision: ChatRevision? = nil) -> (messages: [MessageNode], allNodes: [String: MessageNode]) {
+        queue.sync {
+            let map = (try? fetchNodeMapLocked(chatId: chatId)) ?? [:]
+            let atts = (try? fetchAttachmentsLocked(chatId: chatId)) ?? []
+            let attByNode = Dictionary(grouping: atts, by: \.messageNodeId)
+            var hydrated: [String: MessageNode] = [:]
+            for (k, var v) in map {
+                v.attachments = attByNode[k] ?? []
+                hydrated[k] = v
+            }
+            if let revision, !revision.activeNodeIds.isEmpty {
+                let revMsgs = revision.activeNodeIds.compactMap { hydrated[$0] }
+                if !revMsgs.isEmpty { return (revMsgs, hydrated) }
+            }
+            let sessionLeaf = fetchSessionLeafLocked(chatId: chatId)
+            let active = Self.linearizeActiveBranch(nodes: hydrated, activeLeafId: sessionLeaf)
+            return (active, hydrated)
+        }
+    }
+
+    func fetchRevisions(chatId: String) -> [ChatRevision] {
+        queue.sync {
+            (try? fetchRevisionsLocked(chatId: chatId)) ?? []
+        }
+    }
+
+    /// Computes visual diff badges comparing `revision` against the immediately older revision.
+    func diffBadges(for chatId: String, revision: ChatRevision, allNodes: [String: MessageNode]) -> [String: TurnDiffBadge] {
+        let revs = fetchRevisions(chatId: chatId)
+        guard let idx = revs.firstIndex(where: { $0.id == revision.id }) else { return [:] }
+        var out: [String: TurnDiffBadge] = [:]
+
+        // Populate sibling `< 2 of 3 >` indicators from the DAG
+        for nodeId in revision.activeNodeIds {
+            if let node = allNodes[nodeId], let pid = node.parentId, let parent = allNodes[pid], parent.childrenIds.count > 1,
+               let pos = parent.childrenIds.firstIndex(of: nodeId) {
+                out[nodeId] = .alternateBranch(siblingIndex: pos + 1, siblingTotal: parent.childrenIds.count, siblingIds: parent.childrenIds)
+            }
+        }
+
+        // Overlay revision-to-revision additions & edits
+        if idx + 1 < revs.count {
+            let older = revs[idx + 1]
+            let olderSet = Set(older.activeNodeIds)
+            let editedMap = Dictionary(
+                revision.events.compactMap { e -> (String, String)? in
+                    guard e.kind == .messageEdited, let nid = e.nodeId, let prev = e.previousText else { return nil }
+                    return (nid, prev)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for nodeId in revision.activeNodeIds {
+                if let prevText = editedMap[nodeId] {
+                    out[nodeId] = .edited(previousText: prevText)
+                } else if !olderSet.contains(nodeId) {
+                    out[nodeId] = .addedInRevision
+                }
+            }
+        }
+        return out
+    }
+
+    // MARK: - Calendar Time Travel ("On This Day" + "Vault State As Of Day")
+
+    func timeTravelSessions(on date: Date, mode: TimeTravelMode, calendar: Calendar = .current) -> [(session: ChatSessionSummary, jumpToNodeId: String?, revisionAtDay: ChatRevision?)] {
+        let start = calendar.startOfDay(for: date)
+        let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
+        let startMs = Int64(start.timeIntervalSince1970 * 1000)
+        let endMs = Int64(end.timeIntervalSince1970 * 1000)
+
+        return queue.sync {
+            let allSessions = (try? querySessionsLocked("""
+                SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
+                       active_leaf_id, message_count, reply_count, branch_count, revision_count,
+                       saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
+                       tags_json, user_notes, online_state, latest_snapshot_folder
+                FROM sessions;
+                """, binds: [])) ?? []
+            let byId = Dictionary(uniqueKeysWithValues: allSessions.map { ($0.id, $0) })
+
+            switch mode {
+            case .onThisDay:
+                // Find every chat with messages sent on [startMs, endMs), or created/updated that day
+                var matchedNodeByChat: [String: (String, Int64)] = [:]
+                var stmt: OpaquePointer?
+                let sql = """
+                    SELECT chat_id, node_id, timestamp_ms FROM message_nodes
+                    WHERE timestamp_ms >= ? AND timestamp_ms < ?
+                    ORDER BY timestamp_ms ASC;
+                    """
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_int64(stmt, 1, startMs)
+                    sqlite3_bind_int64(stmt, 2, endMs)
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        guard let cChat = sqlite3_column_text(stmt, 0),
+                              let cNode = sqlite3_column_text(stmt, 1) else { continue }
+                        let cid = String(cString: cChat)
+                        let nid = String(cString: cNode)
+                        let ts = sqlite3_column_int64(stmt, 2)
+                        if matchedNodeByChat[cid] == nil {
+                            matchedNodeByChat[cid] = (nid, ts)
+                        }
+                    }
+                }
+                sqlite3_finalize(stmt)
+
+                var results: [(ChatSessionSummary, String?, ChatRevision?)] = []
+                for s in allSessions {
+                    if let hit = matchedNodeByChat[s.id] {
+                        results.append((s, hit.0, nil))
+                    } else if (s.createdAtMs >= startMs && s.createdAtMs < endMs) || (s.updatedAtMs >= startMs && s.updatedAtMs < endMs) {
+                        results.append((s, nil, nil))
+                    }
+                }
+                return results.sorted { $0.0.updatedAtMs > $1.0.updatedAtMs }
+
+            case .libraryAsOfDay:
+                // Reconstruct each chat's latest revision captured on or before endMs
+                var results: [(ChatSessionSummary, String?, ChatRevision?)] = []
+                for (cid, var sess) in byId {
+                    let revs = (try? fetchRevisionsLocked(chatId: cid)) ?? []
+                    if let asOf = revs.first(where: { $0.capturedAtMs < endMs }) {
+                        sess.title = asOf.title
+                        sess.messageCount = asOf.messageCount
+                        sess.savedAttachmentCount = asOf.savedAttachments
+                        sess.missingAttachmentCount = asOf.missingAttachments
+                        sess.latestSnapshotFolder = asOf.snapshotFolder ?? sess.latestSnapshotFolder
+                        results.append((sess, asOf.activeNodeIds.last, asOf))
+                    } else if sess.createdAtMs > 0 && sess.createdAtMs < endMs {
+                        results.append((sess, nil, nil))
+                    }
+                }
+                return results.sorted { $0.0.updatedAtMs > $1.0.updatedAtMs }
+            }
+        }
+    }
+
+    /// Returns the set of start-of-day timestamps that have conversation activity (for Calendar indicators).
+    func activeDays(calendar: Calendar = .current) -> Set<DateComponents> {
+        queue.sync {
+            var days = Set<DateComponents>()
+            for sql in [
+                "SELECT timestamp_ms FROM message_nodes WHERE timestamp_ms > 0;",
+                "SELECT captured_at_ms FROM chat_revisions WHERE captured_at_ms > 0;"
+            ] {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let ms = sqlite3_column_int64(stmt, 0)
+                        let dt = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+                        days.insert(calendar.dateComponents([.year, .month, .day], from: dt))
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+            return days
+        }
+    }
+
+    // MARK: - Attachments Registry & Local File Repair
+
+    func fetchAttachments(chatId: String? = nil) -> [AttachmentRecord] {
+        queue.sync {
+            (try? fetchAttachmentsLocked(chatId: chatId)) ?? []
+        }
+    }
+
+    /// Finds an already-verified offline copy across ANY snapshot or chat (for cross-snapshot self-healing!).
+    func findExistingVerifiedAttachment(zFileId: String?, name: String, declaredSize: Int64) -> AttachmentRecord? {
+        queue.sync {
+            var stmt: OpaquePointer?
+            if let zFileId, !zFileId.isEmpty {
+                let sql = "SELECT id FROM attachments WHERE z_file_id = ? AND offline_state IN ('verified', 'healed', 'user_linked') LIMIT 1;"
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_text(stmt, 1, zFileId, -1, SQLITE_TRANSIENT)
+                    if sqlite3_step(stmt) == SQLITE_ROW, let cid = sqlite3_column_text(stmt, 0) {
+                        let attId = String(cString: cid)
+                        sqlite3_finalize(stmt)
+                        return try? fetchAttachmentByIdLocked(attId)
+                    }
+                }
+                sqlite3_finalize(stmt)
+                stmt = nil
+            }
+            if declaredSize > 0 {
+                let sql = "SELECT id FROM attachments WHERE name = ? AND actual_size = ? AND offline_state IN ('verified', 'healed', 'user_linked') LIMIT 1;"
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_int64(stmt, 2, declaredSize)
+                    if sqlite3_step(stmt) == SQLITE_ROW, let cid = sqlite3_column_text(stmt, 0) {
+                        let attId = String(cString: cid)
+                        sqlite3_finalize(stmt)
+                        return try? fetchAttachmentByIdLocked(attId)
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+            return nil
+        }
+    }
+
+    func updateAttachmentState(
+        attachmentId: String,
+        localRelPath: String? = nil,
+        absOverridePath: String? = nil,
+        actualSize: Int64? = nil,
+        sha256: String? = nil,
+        onlineState: AttachmentOnlineState? = nil,
+        offlineState: AttachmentOfflineState? = nil,
+        extractedText: String? = nil,
+        lastError: String?? = nil
+    ) {
+        queue.sync {
+            guard var current = try? fetchAttachmentByIdLocked(attachmentId) else { return }
+            if let localRelPath { current.localRelativePath = localRelPath }
+            if let absOverridePath { current.absoluteOverridePath = absOverridePath }
+            if let actualSize { current.actualSize = actualSize }
+            if let sha256 { current.sha256 = sha256 }
+            if let onlineState { current.onlineState = onlineState }
+            if let offlineState { current.offlineState = offlineState }
+            if let extractedText { current.extractedText = extractedText }
+            if let lastError { current.lastError = lastError }
+            try? saveAttachmentLocked(current)
+            try? refreshAttachmentCountsLocked(chatId: current.chatId)
+            if let extractedText, !extractedText.isEmpty {
+                try? run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, ?, 'attachment', ?, ?);",
+                         binds: [current.chatId, current.messageNodeId, current.name, extractedText])
+            }
+        }
+    }
+
+    // MARK: - Unified Hybrid Search (SQLite FTS5 Keyword + NLEmbedding/Accelerate Semantic RRF)
+
+    func search(query: String, account: String? = nil, onlyWithFiles: Bool = false) -> [SearchResultItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        return queue.sync {
+            // 1. Keyword FTS5 Search (BM25)
+            var keywordHits: [(chatId: String, nodeId: String?, snippet: String, kind: String)] = []
+            if let ftsQuery = Self.makeSafeFTSQuery(trimmed) {
+                var stmt: OpaquePointer?
+                let sql = """
+                    SELECT chat_id, node_id, source_kind, snippet(messages_fts, 4, '', '', ' … ', 18), bm25(messages_fts, 5.0, 1.0) AS rank
+                    FROM messages_fts
+                    WHERE messages_fts MATCH ?
+                    ORDER BY rank ASC
+                    LIMIT 80;
+                    """
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_text(stmt, 1, ftsQuery, -1, SQLITE_TRANSIENT)
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let cid = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+                        let nid = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
+                        let kind = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "message"
+                        let snip = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+                        if !cid.isEmpty {
+                            keywordHits.append((cid, nid, snip, kind))
+                        }
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+
+            // 2. Semantic Search via Apple NaturalLanguage + Accelerate vDSP SIMD
+            var semanticHits: [(chatId: String, nodeId: String?, snippet: String, similarity: Float, ts: Int64)] = []
+            if let qVec = LocalSemanticEmbedder.embed(trimmed) {
+                var stmt: OpaquePointer?
+                let sql = "SELECT chat_id, node_id, timestamp_ms, snippet, dim, vector FROM message_embeddings WHERE dim = ?;"
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_int(stmt, 1, Int32(qVec.count))
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let byteCount = Int(sqlite3_column_bytes(stmt, 5))
+                        guard byteCount == qVec.count * MemoryLayout<Float>.size,
+                              let rawPtr = sqlite3_column_blob(stmt, 5) else { continue }
+                        let floatPtr = rawPtr.assumingMemoryBound(to: Float.self)
+                        let buf = UnsafeBufferPointer(start: floatPtr, count: qVec.count)
+                        let sim = LocalSemanticEmbedder.cosineSimilarity(qVec, buf)
+                        if sim >= 0.34 {
+                            let cid = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+                            let nid = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
+                            let ts = sqlite3_column_int64(stmt, 2)
+                            let snip = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+                            semanticHits.append((cid, nid, snip, sim, ts))
+                        }
+                    }
+                }
+                sqlite3_finalize(stmt)
+                semanticHits.sort { $0.similarity > $1.similarity }
+                if semanticHits.count > 60 { semanticHits = Array(semanticHits.prefix(60)) }
+            }
+
+            // 3. Reciprocal Rank Fusion (RRF) per chat_id
+            struct Agg {
+                var rrfScore: Double = 0
+                var nodeId: String?
+                var snippet: String = ""
+                var hasKeyword = false
+                var keywordKind: String = "message"
+                var hasSemantic = false
+                var matchedDateMs: Int64?
+            }
+            var fused: [String: Agg] = [:]
+
+            var kwRank = 0
+            var seenKwChats = Set<String>()
+            for hit in keywordHits {
+                guard seenKwChats.insert(hit.chatId).inserted else { continue }
+                kwRank += 1
+                var entry = fused[hit.chatId] ?? Agg()
+                entry.rrfScore += 1.0 / Double(50 + kwRank)
+                entry.hasKeyword = true
+                entry.keywordKind = hit.kind
+                entry.nodeId = hit.nodeId
+                entry.snippet = hit.snippet.replacingOccurrences(of: "\n", with: " ")
+                fused[hit.chatId] = entry
+            }
+
+            var semRank = 0
+            var seenSemChats = Set<String>()
+            for hit in semanticHits {
+                guard seenSemChats.insert(hit.chatId).inserted else { continue }
+                semRank += 1
+                var entry = fused[hit.chatId] ?? Agg()
+                entry.rrfScore += (1.0 / Double(55 + semRank)) * Double(max(0.5, hit.similarity))
+                entry.hasSemantic = true
+                if entry.snippet.isEmpty { entry.snippet = hit.snippet }
+                if entry.nodeId == nil { entry.nodeId = hit.nodeId }
+                if entry.matchedDateMs == nil && hit.ts > 0 { entry.matchedDateMs = hit.ts }
+                fused[hit.chatId] = entry
+            }
+
+            // Optional account / attachment filtering
+            if account != nil || onlyWithFiles {
+                let allowed = Set(fetchAllSessionsUnlocked(account: account)
+                    .filter { !onlyWithFiles || ($0.savedAttachmentCount + $0.missingAttachmentCount) > 0 }
+                    .map(\.id))
+                fused = fused.filter { allowed.contains($0.key) }
+            }
+
+            return fused.map { (chatId, agg) in
+                let source: SearchMatchSource = {
+                    if agg.hasKeyword && agg.hasSemantic { return .hybridBoth }
+                    if agg.hasKeyword {
+                        if agg.keywordKind == "title" { return .keywordTitle }
+                        if agg.keywordKind == "attachment" { return .attachmentText }
+                        return .keywordMessage
+                    }
+                    return .semanticMeaning
+                }()
+                return SearchResultItem(
+                    chatId: chatId,
+                    matchedNodeId: agg.nodeId,
+                    snippet: agg.snippet,
+                    matchSource: source,
+                    score: agg.rrfScore,
+                    matchedDateMs: agg.matchedDateMs
+                )
+            }
+            .sorted { $0.score > $1.score }
+        }
+    }
+
+    private static func makeSafeFTSQuery(_ input: String) -> String? {
+        let tokens = input
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return nil }
+        return tokens.prefix(8).map { "\"\($0)\"*" }.joined(separator: " AND ")
+    }
+
+    // MARK: - Import Existing Dated Snapshots (Chronological -> Builds Revision History!)
+
+    @discardableResult
+    func importExistingBackupsIfNeeded(progress: (@Sendable (String) -> Void)? = nil) -> Int {
+        guard FileManager.default.fileExists(atPath: backupRootURL.path) else { return 0 }
+        let snapshotPattern = try? NSRegularExpression(pattern: #"^\d{4}-\d{2}-\d{2} \d{4}$"#)
+        guard let dirs = try? FileManager.default.contentsOfDirectory(
+            at: backupRootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        // Oldest snapshot first so revisions & diffs assemble chronologically!
+        let snapshotDirs = dirs.filter { url in
+            let name = url.lastPathComponent
+            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
+            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+            return snapshotPattern?.firstMatch(in: name, range: range) != nil
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        var importedChats = 0
+        for snapDir in snapshotDirs {
+            let folderName = snapDir.lastPathComponent
+            if isSnapshotImported(folderName) { continue }
+            progress?("Indexing backup snapshot \(folderName)…")
+            importedChats += importSingleSnapshotDirectory(snapDir, snapshotFolderName: folderName)
+            markSnapshotImported(folderName)
+        }
+        return importedChats
+    }
+
+    func importSingleSnapshotDirectory(_ dir: URL, snapshotFolderName: String?) -> Int {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else {
+            return 0
+        }
+        let capturedMs = Self.parseSnapshotDateMs(snapshotFolderName) ?? Int64(Date().timeIntervalSince1970 * 1000)
+        var count = 0
+        for file in files where file.pathExtension.lowercased() == "json" {
+            let base = file.deletingPathExtension().lastPathComponent
+            if base == "manifest" || base.hasPrefix("_") || base.lowercased() == "index" || base.lowercased() == "chat-urls" {
+                continue
+            }
+            if importChatJSONFile(file, inSnapshotDir: dir, snapshotFolderName: snapshotFolderName, capturedAtMs: capturedMs) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    private func importChatJSONFile(_ file: URL, inSnapshotDir dir: URL, snapshotFolderName: String?, capturedAtMs: Int64) -> Bool {
+        guard let data = try? Data(contentsOf: file),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let id = root["id"] as? String, !id.isEmpty else {
+            return false
+        }
+        let title = (root["title"] as? String) ?? "(untitled)"
+        let accountEmail = (root["account_email"] as? String) ?? ""
+        let rawUpdated = (root["updated_at"] as? NSNumber)?.int64Value ?? 0
+        let updatedMs = rawUpdated > 0 && rawUpdated < 1_000_000_000_000 ? rawUpdated * 1000 : rawUpdated
+        let rawCreated = (root["created_at"] as? NSNumber)?.int64Value ?? 0
+        let createdMs = rawCreated > 0 && rawCreated < 1_000_000_000_000 ? rawCreated * 1000 : rawCreated
+
+        var nodes: [MessageNode] = []
+        var activeLeafId: String? = root["active_leaf_id"] as? String
+
+        // Case A: Full message-tree DAG present (Python schema OR zai-recovery/4 `tree` object)
+        if let chatObj = (root["chat"] as? [String: Any]) ?? (root["tree_chat"] as? [String: Any]),
+           let hist = chatObj["history"] as? [String: Any],
+           let messagesDict = hist["messages"] as? [String: Any] {
+            if activeLeafId == nil { activeLeafId = hist["currentId"] as? String }
+            for (nodeId, val) in messagesDict {
+                guard let m = val as? [String: Any] else { continue }
+                let parsed = Self.parseRawTreeMessageNode(chatId: id, chatTitle: title, nodeId: nodeId, dict: m, snapshotDir: dir)
+                nodes.append(parsed)
+            }
+        }
+        // Case B: Linear `messages` array (`zai-recovery/2`, `zai-recovery/3`, `zai-recovery/4`)
+        else if let msgArray = root["messages"] as? [[String: Any]], !msgArray.isEmpty {
+            var prevNodeId: String? = nil
+            for (idx, m) in msgArray.enumerated() {
+                let nid = (m["id"] as? String) ?? "\(id)-seq-\(idx)"
+                let role = ((m["role"] as? String) ?? "USER").uppercased()
+                let text = (m["text"] as? String) ?? ""
+                let think = (m["thinking"] as? String) ?? ""
+                let tools = (m["tools"] as? String) ?? ""
+                let stamp = (m["stamp"] as? String) ?? ""
+                let tsMs = (m["timestamp_ms"] as? NSNumber)?.int64Value ?? Self.parseStampMs(stamp) ?? (updatedMs > 0 ? updatedMs + Int64(idx) : capturedAtMs)
+                var toolRecords: [ToolCallRecord] = []
+                if let tcArr = m["tool_calls"] as? [[String: Any]] {
+                    for tc in tcArr {
+                        if let fnName = tc["name"] as? String {
+                            let argsStr = tc["arguments"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+                            let resStr = tc["results"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+                            toolRecords.append(ToolCallRecord(name: fnName, argumentsJSON: argsStr, resultsJSON: resStr))
+                        }
+                    }
+                }
+                var atts: [AttachmentRecord] = []
+                if let attArr = m["attachments"] as? [[String: Any]] {
+                    for (aIdx, a) in attArr.enumerated() {
+                        let name = (a["name"] as? String) ?? "attachment-\(aIdx)"
+                        let kind = (a["kind"] as? String) ?? "file"
+                        let relPath = a["path"] as? String
+                        let size = (a["size"] as? NSNumber)?.int64Value ?? 0
+                        let missing = (a["missing"] as? Bool) ?? (relPath == nil)
+                        let zFileId = a["file_id"] as? String
+                        let sourceURL = a["source_url"] as? String
+                        let mime = a["mime_type"] as? String
+                        let attId = "\(id)|\(nid)|\(zFileId ?? name)|\(aIdx)"
+
+                        var actualBytes: Int64 = 0
+                        var sha: String? = a["sha256"] as? String
+                        var extracted: String? = nil
+                        var offline: AttachmentOfflineState = missing ? .missingOrCorrupt : .notDownloaded
+                        if let relPath, !relPath.isEmpty {
+                            let full = dir.appendingPathComponent(relPath).standardizedFileURL
+                            if full.path.hasPrefix(dir.standardizedFileURL.path + "/"),
+                               FileManager.default.fileExists(atPath: full.path) {
+                                actualBytes = (try? FileManager.default.attributesOfItem(atPath: full.path)[.size] as? Int64) ?? size
+                                if sha == nil { sha = Self.sha256File(at: full) }
+                                offline = .verifiedOnMac
+                                let cat = AttachmentCategory.classify(name: name, kind: kind, mimeType: mime)
+                                extracted = AttachmentTextExtractor.extractText(from: full, category: cat)
+                            } else {
+                                offline = .missingOrCorrupt
+                            }
+                        }
+
+                        atts.append(AttachmentRecord(
+                            id: attId, chatId: id, chatTitle: title, messageNodeId: nid,
+                            role: role, timestampMs: tsMs, zFileId: zFileId, sourceURL: sourceURL,
+                            name: name, kind: kind, mimeType: mime,
+                            declaredSize: size, actualSize: actualBytes, sha256: sha,
+                            localRelativePath: relPath, absoluteOverridePath: nil,
+                            onlineState: offline == .verifiedOnMac ? .available : (missing ? .expired : .unknown),
+                            offlineState: offline, extractedText: extracted, lastError: nil
+                        ))
+                    }
+                }
+                let node = MessageNode(
+                    chatId: id, nodeId: nid, parentId: prevNodeId, childrenIds: [],
+                    role: role, timestampMs: tsMs, text: text, thinking: think,
+                    toolsSummary: tools, toolCalls: toolRecords,
+                    modelOrProvider: (m["model"] as? String) ?? (role == "USER" ? "You" : "Z.ai GLM"),
+                    origin: .zaiSync,
+                    contentHash: Self.sha256Hex("\(role)|\(text)|\(think)|\(tools)"),
+                    attachments: atts
+                )
+                if !nodes.isEmpty {
+                    nodes[nodes.count - 1].childrenIds = [nid]
+                }
+                nodes.append(node)
+                prevNodeId = nid
+            }
+            activeLeafId = nodes.last?.nodeId
+        }
+
+        guard !nodes.isEmpty else { return false }
+        _ = try? upsertSessionGraph(
+            chatId: id, accountEmail: accountEmail, title: title,
+            createdAtMs: createdMs, updatedAtMs: updatedMs, capturedAtMs: capturedAtMs,
+            activeLeafId: activeLeafId, nodes: nodes, snapshotFolder: snapshotFolderName,
+            onlineState: .synced
+        )
+        return true
+    }
+
+    static func parseRawTreeMessageNode(chatId: String, chatTitle: String, nodeId: String, dict m: [String: Any], snapshotDir: URL?) -> MessageNode {
+        let role = ((m["role"] as? String) ?? "user").uppercased()
+        let parentId = m["parentId"] as? String
+        let children = (m["childrenIds"] as? [String]) ?? []
+        let rawTs = (m["timestamp"] as? NSNumber)?.int64Value ?? 0
+        let tsMs = rawTs > 0 && rawTs < 1_000_000_000_000 ? rawTs * 1000 : rawTs
+
+        let detail = (m["content_detail"] as? [String: Any]) ?? (m["content_detail_v"] as? [String: Any])
+        let blocks: [[String: Any]]? = {
+            if let d = detail {
+                if let b1 = d["content_blocks"] as? [[String: Any]] { return b1 }
+                if let b2 = d["content_detail_v"] as? [[String: Any]] { return b2 }
+            }
+            if let b3 = m["content_blocks"] as? [[String: Any]] { return b3 }
+            if let b4 = m["content_detail_v"] as? [[String: Any]] { return b4 }
+            return nil
+        }()
+
+        var visParts: [String] = []
+        var thinkParts: [String] = []
+        var toolNames: [String] = []
+        var toolRecords: [ToolCallRecord] = []
+        var rawAtts: [(kind: String, url: String?, name: String?, size: Int64, fileId: String?, mime: String?)] = []
+
+        if let blocks {
+            for b in blocks {
+                let bType = (b["type"] as? String) ?? ""
+                let body = (b["text"] as? String) ?? (b["content"] as? String) ?? ""
+                switch bType {
+                case "text":
+                    if !body.isEmpty { visParts.append(body) }
+                case "reasoning", "thinking":
+                    if !body.isEmpty { thinkParts.append(body) }
+                case "tool_calls":
+                    if let calls = b["content"] as? [[String: Any]] {
+                        let resStr = b["results"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+                        for c in calls {
+                            if let fn = c["function"] as? [String: Any], let name = fn["name"] as? String, !name.isEmpty {
+                                if !toolNames.contains(name) { toolNames.append(name) }
+                                let argStr = (fn["arguments"] as? String) ?? fn["arguments"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }.flatMap { String(data: $0, encoding: .utf8) }
+                                toolRecords.append(ToolCallRecord(name: name, argumentsJSON: argStr, resultsJSON: resStr))
+                            }
+                        }
+                    }
+                case "image_url", "image":
+                    let u = (b["url"] as? String) ?? ((b["image_url"] as? [String: Any])?["url"] as? String) ?? (b["image_url"] as? String)
+                    rawAtts.append(("image", u, b["name"] as? String, 0, b["id"] as? String, nil))
+                case "audio":
+                    let u = (b["url"] as? String) ?? ((b["audio"] as? [String: Any])?["url"] as? String) ?? (b["audio"] as? String)
+                    rawAtts.append(("audio", u, b["name"] as? String, 0, b["id"] as? String, nil))
+                case "file", "document":
+                    let u = (b["url"] as? String) ?? ((b["file"] as? [String: Any])?["url"] as? String) ?? (b["file"] as? String)
+                    rawAtts.append(("file", u, (b["name"] as? String) ?? (b["filename"] as? String), 0, b["id"] as? String, nil))
+                default:
+                    if !body.isEmpty { visParts.append(body) }
+                }
+            }
+        }
+
+        var text = visParts.joined(separator: "\n\n")
+        if text.isEmpty {
+            text = (m["content"] as? String) ?? (detail?["content"] as? String) ?? ""
+        }
+
+        let filesSource = (detail?["files"] as? [[String: Any]]) ?? (m["files"] as? [[String: Any]]) ?? []
+        for f in filesSource {
+            let fileObj = f["file"] as? [String: Any]
+            let metaObj = fileObj?["meta"] as? [String: Any]
+            let fid = (f["id"] as? String) ?? (fileObj?["id"] as? String)
+            var url = (f["url"] as? String) ?? (metaObj?["cdn_url"] as? String)
+            if (url == nil || url?.isEmpty == true), let fid, !fid.isEmpty {
+                let escaped = fid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fid
+                url = "/api/v1/files/\(escaped)/content"
+            }
+            if let u = url, !u.isEmpty {
+                var normalized = u
+                if !normalized.lowercased().hasPrefix("http://") && !normalized.lowercased().hasPrefix("https://") {
+                    normalized = "https://chat.z.ai/" + normalized.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                }
+                if normalized.contains("/api/v1/files/") && !normalized.hasSuffix("/content") {
+                    normalized += "/content"
+                }
+                url = normalized
+            }
+            let rawKind = ((f["type"] as? String) ?? (f["media"] as? String) ?? "file").lowercased()
+            let kind = rawKind == "image" ? "image" : (rawKind == "audio" ? "audio" : "file")
+            let size = (f["size"] as? NSNumber)?.int64Value ?? (metaObj?["size"] as? NSNumber)?.int64Value ?? 0
+            let name = (f["name"] as? String) ?? (f["filename"] as? String) ?? (fileObj?["filename"] as? String)
+            let mime = metaObj?["content_type"] as? String
+            rawAtts.append((kind, url, name, size, fid, mime))
+        }
+
+        let atts: [AttachmentRecord] = rawAtts.enumerated().map { (idx, item) in
+            let safeName = item.name ?? "attachment-\(idx + 1)"
+            let attId = "\(chatId)|\(nodeId)|\(item.fileId ?? safeName)|\(idx)"
+            return AttachmentRecord(
+                id: attId, chatId: chatId, chatTitle: chatTitle, messageNodeId: nodeId,
+                role: role, timestampMs: tsMs, zFileId: item.fileId, sourceURL: item.url,
+                name: safeName, kind: item.kind, mimeType: item.mime,
+                declaredSize: item.size, actualSize: 0, sha256: nil,
+                localRelativePath: nil, absoluteOverridePath: nil,
+                onlineState: item.url != nil ? .available : .unknown,
+                offlineState: .notDownloaded, extractedText: nil, lastError: nil
+            )
+        }
+
+        let think = thinkParts.joined(separator: "\n\n")
+        let tools = toolNames.joined(separator: "; ")
+        let model = (detail?["model"] as? String) ?? (m["model"] as? String) ?? (role == "USER" ? "You" : "Z.ai GLM")
+        return MessageNode(
+            chatId: chatId, nodeId: nodeId, parentId: parentId, childrenIds: children,
+            role: role, timestampMs: tsMs, text: text, thinking: think,
+            toolsSummary: tools, toolCalls: toolRecords, modelOrProvider: model,
+            origin: .zaiSync,
+            contentHash: Self.sha256Hex("\(role)|\(text)|\(think)|\(tools)"),
+            attachments: atts
+        )
+    }
+
+    // MARK: - Private SQLite Helpers
+
+    private func isSnapshotImported(_ folderName: String) -> Bool {
+        queue.sync {
+            ((try? scalarIntLocked("SELECT COUNT(*) FROM imported_snapshots WHERE folder_name = ?;", binds: [folderName])) ?? 0) > 0
+        }
+    }
+
+    private func markSnapshotImported(_ folderName: String) {
+        queue.sync {
+            try? run("INSERT OR REPLACE INTO imported_snapshots(folder_name, imported_at_ms) VALUES(?, ?);",
+                     binds: [folderName, Int64(Date().timeIntervalSince1970 * 1000)])
+        }
+    }
+
+    private static func parseSnapshotDateMs(_ folderName: String?) -> Int64? {
+        guard let folderName else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HHmm"
+        return df.date(from: folderName).map { Int64($0.timeIntervalSince1970 * 1000) }
+    }
+
+    private static func parseStampMs(_ stamp: String) -> Int64? {
+        guard !stamp.isEmpty else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df.date(from: stamp).map { Int64($0.timeIntervalSince1970 * 1000) }
+    }
+
+    private func rebuildSearchIndexForChatLocked(chatId: String, title: String, nodes: [MessageNode], attachments: [AttachmentRecord]) throws {
+        try run("DELETE FROM messages_fts WHERE chat_id = ?;", binds: [chatId])
+        try run("DELETE FROM message_embeddings WHERE chat_id = ?;", binds: [chatId])
+
+        try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, '', 'title', ?, ?);",
+                binds: [chatId, title, title])
+
+        if let titleVec = LocalSemanticEmbedder.embed(title) {
+            try saveEmbeddingLocked(chunkId: "\(chatId)|title", chatId: chatId, nodeId: nil, timestampMs: 0, snippet: title, vector: titleVec)
+        }
+
+        for node in nodes where !node.text.isEmpty {
+            try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, ?, 'message', ?, ?);",
+                    binds: [chatId, node.nodeId, title, node.text])
+            let combined = "\(title): \(node.text)"
+            if let vec = LocalSemanticEmbedder.embed(combined) {
+                let snip = String(node.text.replacingOccurrences(of: "\n", with: " ").prefix(180))
+                try saveEmbeddingLocked(chunkId: "\(chatId)|\(node.nodeId)", chatId: chatId, nodeId: node.nodeId, timestampMs: node.timestampMs, snippet: snip, vector: vec)
+            }
+        }
+
+        for att in attachments {
+            let searchable = [att.name, att.extractedText ?? ""].joined(separator: "\n")
+            try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, ?, 'attachment', ?, ?);",
+                    binds: [chatId, att.messageNodeId, att.name, searchable])
+            if let ext = att.extractedText, !ext.isEmpty, let vec = LocalSemanticEmbedder.embed("\(att.name): \(ext)") {
+                let snip = "\(att.name): " + String(ext.replacingOccurrences(of: "\n", with: " ").prefix(140))
+                try saveEmbeddingLocked(chunkId: "\(chatId)|att|\(att.id)", chatId: chatId, nodeId: att.messageNodeId, timestampMs: att.timestampMs, snippet: snip, vector: vec)
+            }
+        }
+    }
+
+    private func saveEmbeddingLocked(chunkId: String, chatId: String, nodeId: String?, timestampMs: Int64, snippet: String, vector: [Float]) throws {
+        let data = vector.withUnsafeBufferPointer { Data(buffer: $0) }
+        try run("""
+            INSERT OR REPLACE INTO message_embeddings(chunk_id, chat_id, node_id, timestamp_ms, snippet, dim, vector)
+            VALUES(?, ?, ?, ?, ?, ?, ?);
+            """, binds: [chunkId, chatId, nodeId, timestampMs, snippet, vector.count, data])
+    }
+
+    private func saveNodeLocked(_ node: MessageNode, seqOrder: Int) throws {
+        let childrenJSON = (try? String(data: JSONEncoder().encode(node.childrenIds), encoding: .utf8)) ?? "[]"
+        let toolsJSON = (try? String(data: JSONEncoder().encode(node.toolCalls), encoding: .utf8)) ?? "[]"
+        let provJSON: String? = node.provenance.flatMap { try? JSONEncoder().encode($0) }.flatMap { String(data: $0, encoding: .utf8) }
+        try run("""
+            INSERT INTO message_nodes(
+                chat_id, node_id, parent_id, children_json, seq_order, role, timestamp_ms,
+                text, thinking, tools_summary, tool_calls_json, model_or_provider, origin, content_hash, provenance_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, node_id) DO UPDATE SET
+                parent_id = COALESCE(excluded.parent_id, message_nodes.parent_id),
+                children_json = excluded.children_json,
+                role = excluded.role,
+                timestamp_ms = CASE WHEN excluded.timestamp_ms > 0 THEN excluded.timestamp_ms ELSE message_nodes.timestamp_ms END,
+                text = excluded.text,
+                thinking = excluded.thinking,
+                tools_summary = excluded.tools_summary,
+                tool_calls_json = excluded.tool_calls_json,
+                model_or_provider = excluded.model_or_provider,
+                content_hash = excluded.content_hash,
+                provenance_json = COALESCE(excluded.provenance_json, message_nodes.provenance_json);
+            """, binds: [
+                node.chatId, node.nodeId, node.parentId, childrenJSON, seqOrder, node.role, node.timestampMs,
+                node.text, node.thinking, node.toolsSummary, toolsJSON, node.modelOrProvider, node.origin.rawValue, node.contentHash, provJSON
+            ])
+    }
+
+    private func updateChildrenJSONLocked(chatId: String, nodeId: String, children: [String]) throws {
+        let json = (try? String(data: JSONEncoder().encode(children), encoding: .utf8)) ?? "[]"
+        try run("UPDATE message_nodes SET children_json = ? WHERE chat_id = ? AND node_id = ?;",
+                binds: [json, chatId, nodeId])
+    }
+
+    private func saveAttachmentLocked(_ a: AttachmentRecord) throws {
+        try run("""
+            INSERT INTO attachments(
+                id, chat_id, chat_title, message_node_id, role, timestamp_ms, z_file_id, source_url,
+                name, kind, mime_type, declared_size, actual_size, sha256, local_rel_path,
+                abs_override_path, online_state, offline_state, extracted_text, last_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                chat_title = excluded.chat_title,
+                z_file_id = COALESCE(excluded.z_file_id, attachments.z_file_id),
+                source_url = COALESCE(excluded.source_url, attachments.source_url),
+                mime_type = COALESCE(excluded.mime_type, attachments.mime_type),
+                declared_size = CASE WHEN excluded.declared_size > 0 THEN excluded.declared_size ELSE attachments.declared_size END,
+                actual_size = CASE WHEN excluded.actual_size > 0 THEN excluded.actual_size ELSE attachments.actual_size END,
+                sha256 = COALESCE(excluded.sha256, attachments.sha256),
+                local_rel_path = COALESCE(excluded.local_rel_path, attachments.local_rel_path),
+                abs_override_path = COALESCE(excluded.abs_override_path, attachments.abs_override_path),
+                online_state = excluded.online_state,
+                offline_state = CASE
+                    WHEN attachments.offline_state IN ('verified', 'healed', 'user_linked') AND excluded.offline_state = 'not_downloaded'
+                    THEN attachments.offline_state
+                    ELSE excluded.offline_state
+                END,
+                extracted_text = COALESCE(excluded.extracted_text, attachments.extracted_text),
+                last_error = excluded.last_error;
+            """, binds: [
+                a.id, a.chatId, a.chatTitle, a.messageNodeId, a.role, a.timestampMs, a.zFileId, a.sourceURL,
+                a.name, a.kind, a.mimeType, a.declaredSize, a.actualSize, a.sha256, a.localRelativePath,
+                a.absoluteOverridePath, a.onlineState.rawValue, a.offlineState.rawValue, a.extractedText, a.lastError
+            ])
+    }
+
+    private func refreshAttachmentCountsLocked(chatId: String) throws {
+        let all = try fetchAttachmentsLocked(chatId: chatId)
+        let saved = all.filter(\.isAvailableOffline).count
+        let missing = all.count - saved
+        let bytes = all.reduce(Int64(0)) { $0 + max($1.actualSize, $1.declaredSize) }
+        try run("UPDATE sessions SET saved_att_count = ?, missing_att_count = ?, total_att_bytes = ? WHERE id = ?;",
+                binds: [saved, missing, bytes, chatId])
+    }
+
+    private func fetchSessionLeafLocked(chatId: String) -> String? {
+        var stmt: OpaquePointer?
+        var out: String? = nil
+        if sqlite3_prepare_v2(db, "SELECT active_leaf_id FROM sessions WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, chatId, -1, SQLITE_TRANSIENT)
+            if sqlite3_step(stmt) == SQLITE_ROW, let c = sqlite3_column_text(stmt, 0) {
+                out = String(cString: c)
+            }
+        }
+        sqlite3_finalize(stmt)
+        return out
+    }
+
+    private func fetchAllSessionsUnlocked(account: String?) -> [ChatSessionSummary] {
+        var sql = """
+            SELECT id, account_email, title, created_at_ms, updated_at_ms, last_synced_at_ms,
+                   active_leaf_id, message_count, reply_count, branch_count, revision_count,
+                   saved_att_count, missing_att_count, total_att_bytes, is_pinned, folder_name,
+                   tags_json, user_notes, online_state, latest_snapshot_folder
+            FROM sessions
+            """
+        var binds: [Any?] = []
+        if let account, !account.isEmpty {
+            sql += " WHERE account_email = ?"
+            binds.append(account)
+        }
+        return (try? querySessionsLocked(sql, binds: binds)) ?? []
+    }
+
+    private func querySessionsLocked(_ sql: String, binds: [Any?]) throws -> [ChatSessionSummary] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        bindAll(stmt: stmt, binds: binds)
+        var list: [ChatSessionSummary] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let id = colString(stmt, 0)
+            let email = colString(stmt, 1)
+            let title = colString(stmt, 2)
+            let created = sqlite3_column_int64(stmt, 3)
+            let updated = sqlite3_column_int64(stmt, 4)
+            let synced = sqlite3_column_int64(stmt, 5)
+            let leaf = colOptString(stmt, 6)
+            let msgCount = Int(sqlite3_column_int(stmt, 7))
+            let replyCount = Int(sqlite3_column_int(stmt, 8))
+            let branches = Int(sqlite3_column_int(stmt, 9))
+            let revCount = Int(sqlite3_column_int(stmt, 10))
+            let savedAtt = Int(sqlite3_column_int(stmt, 11))
+            let missAtt = Int(sqlite3_column_int(stmt, 12))
+            let bytes = sqlite3_column_int64(stmt, 13)
+            let pinned = sqlite3_column_int(stmt, 14) != 0
+            let folder = colOptString(stmt, 15)
+            let tagsJSON = colString(stmt, 16)
+            let notes = colString(stmt, 17)
+            let stateRaw = colString(stmt, 18)
+            let snap = colOptString(stmt, 19)
+            let tags = (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
+            list.append(ChatSessionSummary(
+                id: id, accountEmail: email, title: title,
+                createdAtMs: created, updatedAtMs: updated, lastSyncedAtMs: synced,
+                activeLeafId: leaf, messageCount: msgCount, replyCount: replyCount,
+                branchCount: branches, revisionCount: revCount,
+                savedAttachmentCount: savedAtt, missingAttachmentCount: missAtt,
+                totalAttachmentBytes: bytes, isPinned: pinned, folderName: folder,
+                tags: tags, userNotes: notes,
+                onlineState: SessionOnlineState(rawValue: stateRaw) ?? .synced,
+                latestSnapshotFolder: snap
+            ))
+        }
+        return list
+    }
+
+    private func fetchNodeMapLocked(chatId: String) throws -> [String: MessageNode] {
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT node_id, parent_id, children_json, role, timestamp_ms, text, thinking,
+                   tools_summary, tool_calls_json, model_or_provider, origin, content_hash, provenance_json
+            FROM message_nodes WHERE chat_id = ? ORDER BY seq_order ASC;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [:] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, chatId, -1, SQLITE_TRANSIENT)
+        var map: [String: MessageNode] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let nid = colString(stmt, 0)
+            let pid = colOptString(stmt, 1)
+            let chJSON = colString(stmt, 2)
+            let role = colString(stmt, 3)
+            let ts = sqlite3_column_int64(stmt, 4)
+            let text = colString(stmt, 5)
+            let think = colString(stmt, 6)
+            let tools = colString(stmt, 7)
+            let tcJSON = colString(stmt, 8)
+            let model = colString(stmt, 9)
+            let originRaw = colString(stmt, 10)
+            let hash = colString(stmt, 11)
+            let provJSON = colOptString(stmt, 12)
+            let children = (try? JSONDecoder().decode([String].self, from: Data(chJSON.utf8))) ?? []
+            let calls = (try? JSONDecoder().decode([ToolCallRecord].self, from: Data(tcJSON.utf8))) ?? []
+            let prov = provJSON.flatMap { try? JSONDecoder().decode(ResponseProvenance.self, from: Data($0.utf8)) }
+            map[nid] = MessageNode(
+                chatId: chatId, nodeId: nid, parentId: pid, childrenIds: children,
+                role: role, timestampMs: ts, text: text, thinking: think,
+                toolsSummary: tools, toolCalls: calls, modelOrProvider: model,
+                origin: MessageOriginKind(rawValue: originRaw) ?? .zaiSync,
+                contentHash: hash, attachments: [], provenance: prov
+            )
+        }
+        return map
+    }
+
+    private func fetchRevisionsLocked(chatId: String) throws -> [ChatRevision] {
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT id, captured_at_ms, snapshot_folder, title, active_leaf_id,
+                   active_nodes_json, message_count, saved_atts, missing_atts,
+                   tree_hash, summary_line, events_json
+            FROM chat_revisions WHERE chat_id = ? ORDER BY captured_at_ms DESC, id DESC;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, chatId, -1, SQLITE_TRANSIENT)
+        var list: [ChatRevision] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let id = sqlite3_column_int64(stmt, 0)
+            let cap = sqlite3_column_int64(stmt, 1)
+            let snap = colOptString(stmt, 2)
+            let title = colString(stmt, 3)
+            let leaf = colOptString(stmt, 4)
+            let nodesJSON = colString(stmt, 5)
+            let count = Int(sqlite3_column_int(stmt, 6))
+            let saved = Int(sqlite3_column_int(stmt, 7))
+            let miss = Int(sqlite3_column_int(stmt, 8))
+            let hash = colString(stmt, 9)
+            let summary = colString(stmt, 10)
+            let evJSON = colString(stmt, 11)
+            let activeIds = (try? JSONDecoder().decode([String].self, from: Data(nodesJSON.utf8))) ?? []
+            let events = (try? JSONDecoder().decode([RevisionChangeEvent].self, from: Data(evJSON.utf8))) ?? []
+            list.append(ChatRevision(
+                id: id, chatId: chatId, capturedAtMs: cap, snapshotFolder: snap,
+                title: title, activeLeafId: leaf, activeNodeIds: activeIds,
+                messageCount: count, savedAttachments: saved, missingAttachments: miss,
+                treeHash: hash, summaryLine: summary, events: events
+            ))
+        }
+        return list
+    }
+
+    private func fetchAttachmentsLocked(chatId: String?) throws -> [AttachmentRecord] {
+        var sql = """
+            SELECT id, chat_id, chat_title, message_node_id, role, timestamp_ms, z_file_id, source_url,
+                   name, kind, mime_type, declared_size, actual_size, sha256, local_rel_path,
+                   abs_override_path, online_state, offline_state, extracted_text, last_error
+            FROM attachments
+            """
+        var binds: [Any?] = []
+        if let chatId {
+            sql += " WHERE chat_id = ?"
+            binds.append(chatId)
+        }
+        sql += " ORDER BY timestamp_ms DESC, name ASC;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        bindAll(stmt: stmt, binds: binds)
+        var out: [AttachmentRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append(readAttachmentRow(stmt))
+        }
+        return out
+    }
+
+    private func fetchAttachmentByIdLocked(_ id: String) throws -> AttachmentRecord? {
+        let sql = """
+            SELECT id, chat_id, chat_title, message_node_id, role, timestamp_ms, z_file_id, source_url,
+                   name, kind, mime_type, declared_size, actual_size, sha256, local_rel_path,
+                   abs_override_path, online_state, offline_state, extracted_text, last_error
+            FROM attachments WHERE id = ? LIMIT 1;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+        return sqlite3_step(stmt) == SQLITE_ROW ? readAttachmentRow(stmt) : nil
+    }
+
+    private func readAttachmentRow(_ stmt: OpaquePointer?) -> AttachmentRecord {
+        AttachmentRecord(
+            id: colString(stmt, 0),
+            chatId: colString(stmt, 1),
+            chatTitle: colString(stmt, 2),
+            messageNodeId: colString(stmt, 3),
+            role: colString(stmt, 4),
+            timestampMs: sqlite3_column_int64(stmt, 5),
+            zFileId: colOptString(stmt, 6),
+            sourceURL: colOptString(stmt, 7),
+            name: colString(stmt, 8),
+            kind: colString(stmt, 9),
+            mimeType: colOptString(stmt, 10),
+            declaredSize: sqlite3_column_int64(stmt, 11),
+            actualSize: sqlite3_column_int64(stmt, 12),
+            sha256: colOptString(stmt, 13),
+            localRelativePath: colOptString(stmt, 14),
+            absoluteOverridePath: colOptString(stmt, 15),
+            onlineState: AttachmentOnlineState(rawValue: colString(stmt, 16)) ?? .unknown,
+            offlineState: AttachmentOfflineState(rawValue: colString(stmt, 17)) ?? .notDownloaded,
+            extractedText: colOptString(stmt, 18),
+            lastError: colOptString(stmt, 19)
+        )
+    }
+
+    private func exec(_ sql: String) throws {
+        var errMsg: UnsafeMutablePointer<CChar>?
+        if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
+            let text = errMsg.map { String(cString: $0) } ?? "SQLite error"
+            sqlite3_free(errMsg)
+            throw NSError(domain: "VaultStore", code: 2, userInfo: [NSLocalizedDescriptionKey: text])
+        }
+    }
+
+    private func run(_ sql: String, binds: [Any?]) throws {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "prepare failed"
+            throw NSError(domain: "VaultStore", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindAll(stmt: stmt, binds: binds)
+        let rc = sqlite3_step(stmt)
+        if rc != SQLITE_DONE && rc != SQLITE_ROW {
+            let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "step failed (\(rc))"
+            throw NSError(domain: "VaultStore", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+    }
+
+    private func scalarIntLocked(_ sql: String, binds: [Any?]) throws -> Int {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        bindAll(stmt: stmt, binds: binds)
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
+    }
+
+    private func bindAll(stmt: OpaquePointer?, binds: [Any?]) {
+        for (idx, item) in binds.enumerated() {
+            let pos = Int32(idx + 1)
+            guard let item else {
+                sqlite3_bind_null(stmt, pos)
+                continue
+            }
+            switch item {
+            case let s as String:
+                sqlite3_bind_text(stmt, pos, s, -1, SQLITE_TRANSIENT)
+            case let i as Int:
+                sqlite3_bind_int64(stmt, pos, Int64(i))
+            case let i64 as Int64:
+                sqlite3_bind_int64(stmt, pos, i64)
+            case let d as Double:
+                sqlite3_bind_double(stmt, pos, d)
+            case let data as Data:
+                _ = data.withUnsafeBytes { raw in
+                    sqlite3_bind_blob(stmt, pos, raw.baseAddress, Int32(data.count), SQLITE_TRANSIENT)
+                }
+            default:
+                sqlite3_bind_text(stmt, pos, String(describing: item), -1, SQLITE_TRANSIENT)
+            }
+        }
+    }
+
+    private func colString(_ stmt: OpaquePointer?, _ idx: Int32) -> String {
+        sqlite3_column_text(stmt, idx).map { String(cString: $0) } ?? ""
+    }
+
+    private func colOptString(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
+        guard sqlite3_column_type(stmt, idx) != SQLITE_NULL,
+              let ptr = sqlite3_column_text(stmt, idx) else { return nil }
+        return String(cString: ptr)
+    }
+}

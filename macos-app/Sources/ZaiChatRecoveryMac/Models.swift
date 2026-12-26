@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Z.ai Chat Recovery contributors
+//
+// Core domain models for the native macOS conversation vault, revision history,
+// online/offline attachment tracking, hybrid search, smart compression, and
+// multi-provider / local / voice follow-ups.
+
+import Foundation
+
+// MARK: - Accounts & Browser Sign-In
+
+enum BrowserEngineKind: String, Codable, Sendable {
+    case safari = "Safari"
+    case chromium = "Chromium"
+    case firefox = "Firefox"
+    case webkitSheet = "WebKit"
+}
+
+struct InstalledBrowser: Identifiable, Hashable, Sendable {
+    var id: String { bundleURL.path }
+    let name: String
+    let executableURL: URL
+    let bundleURL: URL
+    let engine: BrowserEngineKind
+    let isSystemDefault: Bool
+}
+
+enum TokenClassification: Equatable, Sendable {
+    case invalid
+    case guest(email: String)
+    case account(email: String, userId: String?)
+}
+
+struct DiscoveredToken: Hashable, Sendable {
+    let token: String
+    let email: String
+    let userId: String?
+    let sourceLabel: String
+    let modifiedAt: Date
+    let byteOffset: Int
+}
+
+// MARK: - Sessions, Message Tree (DAG) & Versioning
+
+enum SessionOnlineState: String, Codable, Sendable {
+    case synced = "synced"
+    case updatedOnline = "updated_online"
+    case offlineOnly = "offline_only"       // Deleted/missing on z.ai, preserved on Mac
+    case localExtended = "local_extended"   // Has local AI / voice follow-up turns
+}
+
+struct ChatSessionSummary: Identifiable, Hashable, Sendable {
+    let id: String
+    var accountEmail: String
+    var title: String
+    var createdAtMs: Int64
+    var updatedAtMs: Int64
+    var lastSyncedAtMs: Int64
+    var activeLeafId: String?
+    var messageCount: Int
+    var replyCount: Int
+    var branchCount: Int
+    var revisionCount: Int
+    var savedAttachmentCount: Int
+    var missingAttachmentCount: Int
+    var totalAttachmentBytes: Int64
+    var isPinned: Bool
+    var folderName: String?
+    var tags: [String]
+    var userNotes: String
+    var onlineState: SessionOnlineState
+    var latestSnapshotFolder: String?
+
+    var isReplyless: Bool { messageCount > 0 && replyCount == 0 }
+    var updatedDate: Date {
+        updatedAtMs > 0 ? Date(timeIntervalSince1970: Double(updatedAtMs) / 1000.0) : .distantPast
+    }
+}
+
+enum MessageOriginKind: String, Codable, Sendable {
+    case zaiSync = "zai_sync"
+    case localFollowUp = "local_followup"
+    case voiceTurn = "voice_turn"
+    case phoneCall = "phone_call"
+    case peerReview = "peer_review"
+    case cherryPickSynthesis = "cherry_pick"
+}
+
+struct ToolCallRecord: Codable, Hashable, Sendable {
+    let name: String
+    let argumentsJSON: String?
+    let resultsJSON: String?
+}
+
+struct MessageNode: Identifiable, Hashable, Sendable {
+    var id: String { nodeId }
+    let chatId: String
+    let nodeId: String
+    let parentId: String?
+    var childrenIds: [String]
+    let role: String               // "USER" | "ASSISTANT" | "SYSTEM"
+    let timestampMs: Int64
+    let text: String
+    let thinking: String
+    let toolsSummary: String
+    let toolCalls: [ToolCallRecord]
+    let modelOrProvider: String    // e.g. "glm-5", "Apple On-Device", "Claude Sonnet"
+    let origin: MessageOriginKind
+    let contentHash: String
+    var attachments: [AttachmentRecord]
+    var provenance: ResponseProvenance? = nil
+
+    var isUser: Bool { role.uppercased().contains("USER") }
+    var date: Date? {
+        timestampMs > 0 ? Date(timeIntervalSince1970: Double(timestampMs) / 1000.0) : nil
+    }
+}
+
+// MARK: - Revision History ("What Changed & When")
+
+enum RevisionChangeKind: String, Codable, Sendable {
+    case initialImport = "initial_import"
+    case messagesAdded = "messages_added"
+    case messageEdited = "message_edited"
+    case replyRegenerated = "reply_regenerated"
+    case titleRenamed = "title_renamed"
+    case attachmentSaved = "attachment_saved"
+    case attachmentHealed = "attachment_healed"
+    case attachmentExpired = "attachment_expired"
+    case localFollowUpAdded = "local_followup"
+    case voiceConversationAdded = "voice_followup"
+    case peerReviewAdded = "peer_review"
+    case removedUpstream = "removed_upstream"
+}
+
+struct RevisionChangeEvent: Identifiable, Codable, Hashable, Sendable {
+    var id: String { "\(kind.rawValue)-\(nodeId ?? "")-\(summary)" }
+    let kind: RevisionChangeKind
+    let nodeId: String?
+    let previousText: String?
+    let summary: String
+}
+
+struct ChatRevision: Identifiable, Hashable, Sendable {
+    let id: Int64
+    let chatId: String
+    let capturedAtMs: Int64
+    let snapshotFolder: String?
+    let title: String
+    let activeLeafId: String?
+    let activeNodeIds: [String]
+    let messageCount: Int
+    let savedAttachments: Int
+    let missingAttachments: Int
+    let treeHash: String
+    let summaryLine: String
+    let events: [RevisionChangeEvent]
+
+    var capturedDate: Date {
+        Date(timeIntervalSince1970: Double(capturedAtMs) / 1000.0)
+    }
+}
+
+/// Annotated diff status when comparing two revisions or viewing "Show Changes".
+enum TurnDiffBadge: Equatable, Sendable {
+    case unchanged
+    case addedInRevision
+    case edited(previousText: String)
+    case alternateBranch(siblingIndex: Int, siblingTotal: Int, siblingIds: [String])
+}
+
+// MARK: - Attachments (Online & Offline State Machine)
+
+enum AttachmentOnlineState: String, Codable, Sendable {
+    case available = "available"
+    case expired = "expired"
+    case unknown = "unknown"
+    case localOnly = "local_only"
+}
+
+enum AttachmentOfflineState: String, Codable, Sendable {
+    case verifiedOnMac = "verified"
+    case notDownloaded = "not_downloaded"
+    case missingOrCorrupt = "missing"
+    case healedFromSnapshot = "healed"
+    case userLinked = "user_linked"
+}
+
+enum AttachmentCategory: String, CaseIterable, Codable, Sendable {
+    case all = "All"
+    case image = "Images"
+    case document = "Docs"
+    case spreadsheet = "Sheets"
+    case archive = "Archives"
+    case audio = "Audio"
+    case code = "Code"
+    case other = "Other"
+
+    static func classify(name: String, kind: String, mimeType: String?) -> AttachmentCategory {
+        let lower = name.lowercased()
+        let mime = (mimeType ?? "").lowercased()
+        if kind == "image" || mime.hasPrefix("image/") || [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".svg"].contains(where: lower.hasSuffix) {
+            return .image
+        }
+        if kind == "audio" || mime.hasPrefix("audio/") || [".mp3", ".m4a", ".wav", ".ogg", ".flac", ".aac"].contains(where: lower.hasSuffix) {
+            return .audio
+        }
+        if [".xlsx", ".xls", ".csv", ".tsv", ".numbers", ".ods"].contains(where: lower.hasSuffix) || mime.contains("spreadsheet") || mime.contains("csv") {
+            return .spreadsheet
+        }
+        if [".pdf", ".doc", ".docx", ".ppt", ".pptx", ".pages", ".key", ".rtf", ".txt", ".md"].contains(where: lower.hasSuffix) || mime.contains("pdf") || mime.contains("word") {
+            return .document
+        }
+        if [".zip", ".tar", ".gz", ".7z", ".rar", ".dmg"].contains(where: lower.hasSuffix) || mime.contains("zip") {
+            return .archive
+        }
+        if [".py", ".swift", ".js", ".ts", ".cs", ".rs", ".go", ".java", ".c", ".cpp", ".json", ".yaml", ".yml", ".sql", ".sh", ".html", ".css"].contains(where: lower.hasSuffix) {
+            return .code
+        }
+        return .other
+    }
+}
+
+struct AttachmentRecord: Identifiable, Hashable, Sendable {
+    let id: String                     // Stable key: chatId + messageNodeId + zFileId/name
+    let chatId: String
+    var chatTitle: String
+    let messageNodeId: String
+    let role: String
+    let timestampMs: Int64
+    let zFileId: String?
+    let sourceURL: String?
+    let name: String
+    let kind: String                   // "image" | "audio" | "file"
+    let mimeType: String?
+    let declaredSize: Int64
+    var actualSize: Int64
+    var sha256: String?
+    var localRelativePath: String?
+    var absoluteOverridePath: String?  // Set when user links an existing local file on Mac
+    var onlineState: AttachmentOnlineState
+    var offlineState: AttachmentOfflineState
+    var extractedText: String?         // Populated via PDFKit / Vision OCR / UTF-8
+    var lastError: String?
+
+    var category: AttachmentCategory {
+        AttachmentCategory.classify(name: name, kind: kind, mimeType: mimeType)
+    }
+
+    var isAvailableOffline: Bool {
+        switch offlineState {
+        case .verifiedOnMac, .healedFromSnapshot, .userLinked:
+            return true
+        case .notDownloaded, .missingOrCorrupt:
+            return false
+        }
+    }
+
+    func resolvedFileURL(backupRoot: URL, snapshotFolder: String?) -> URL? {
+        if let override = absoluteOverridePath, !override.isEmpty {
+            let url = URL(fileURLWithPath: override)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        guard let rel = localRelativePath, !rel.isEmpty else { return nil }
+        if let snap = snapshotFolder {
+            let candidate = backupRoot.appendingPathComponent(snap, isDirectory: true)
+                .appendingPathComponent(rel)
+                .standardizedFileURL
+            let snapRoot = backupRoot.appendingPathComponent(snap, isDirectory: true).standardizedFileURL
+            if candidate.path.hasPrefix(snapRoot.path + "/"),
+               FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        let vaultCandidate = backupRoot.appendingPathComponent("_vault_files", isDirectory: true)
+            .appendingPathComponent(rel)
+            .standardizedFileURL
+        let vaultRoot = backupRoot.appendingPathComponent("_vault_files", isDirectory: true).standardizedFileURL
+        if vaultCandidate.path.hasPrefix(vaultRoot.path + "/"),
+           FileManager.default.fileExists(atPath: vaultCandidate.path) {
+            return vaultCandidate
+        }
+        return nil
+    }
+}
+
+// MARK: - Hybrid Search & Time Travel
+
+enum SearchMatchSource: String, Sendable {
+    case keywordTitle = "Title match"
+    case keywordMessage = "Exact match"
+    case attachmentText = "Inside file"
+    case semanticMeaning = "Related meaning"
+    case hybridBoth = "Exact + meaning"
+}
+
+struct SearchResultItem: Identifiable, Hashable, Sendable {
+    var id: String { chatId }
+    let chatId: String
+    let matchedNodeId: String?
+    let snippet: String
+    let matchSource: SearchMatchSource
+    let score: Double
+    let matchedDateMs: Int64?
+}
+
+enum TimeTravelMode: String, CaseIterable, Identifiable, Sendable {
+    case onThisDay = "Conversations on This Day"
+    case libraryAsOfDay = "Vault State As of Day"
+
+    var id: String { rawValue }
+}
+
+// MARK: - Plain-Language Compression & Multi-Provider Follow-Ups
+
+enum CompactLevel: String, CaseIterable, Identifiable, Sendable {
+    case keyTakeaways = "Key Takeaways"
+    case smartBalance = "Smart Balance"
+    case cleanFullCopy = "Clean Full Copy"
+
+    var id: String { rawValue }
+
+    var plainDescription: String {
+        switch self {
+        case .keyTakeaways:
+            return "Fastest — keeps your questions, the final answer, and latest working code."
+        case .smartBalance:
+            return "Recommended — keeps decisions, recent back-and-forth, and collapses older drafts."
+        case .cleanFullCopy:
+            return "Keeps every message while stripping hidden AI thinking and raw tool payloads."
+        }
+    }
+}
+
+struct CompactOptions: Equatable, Sendable {
+    var level: CompactLevel = .smartBalance
+    var keepAllUserQuestions: Bool = true
+    var collapseOlderDrafts: Bool = true
+    var includeAttachmentNotes: Bool = true
+    var includeUnansweredQuestions: Bool = true
+    var selectedAttachmentIds: Set<String> = []
+}
+
+struct CompactResult: Equatable, Sendable {
+    let markdown: String
+    let originalCharacters: Int
+    let compactedCharacters: Int
+    let originalPagesEstimate: Int
+    let compactedPagesEstimate: Int
+    let estimatedTokens: Int
+    let collapsedDraftCount: Int
+    let omittedReplyCount: Int
+
+    var percentSaved: Int {
+        guard originalCharacters > 0, compactedCharacters < originalCharacters else { return 0 }
+        return max(1, Int(round((1.0 - Double(compactedCharacters) / Double(originalCharacters)) * 100.0)))
+    }
+}
+
+enum FollowUpProviderKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    case appleLocal = "On This Mac (Private)"
+    case zaiWeb = "Continue on chat.z.ai"
+    case ollamaLocal = "Local Ollama / LM Studio"
+    case zaiAPI = "Z.ai API (GLM)"
+    case anthropic = "Claude (Anthropic)"
+    case openAI = "ChatGPT (OpenAI)"
+    case gemini = "Google Gemini"
+    case openAICompatible = "Custom Compatible API"
+
+    var id: String { rawValue }
+
+    var requiresAPIKey: Bool {
+        switch self {
+        case .zaiAPI, .anthropic, .openAI, .gemini:
+            return true
+        case .appleLocal, .zaiWeb, .ollamaLocal, .openAICompatible:
+            return false
+        }
+    }
+
+    var badgeName: String {
+        switch self {
+        case .appleLocal: return "On-Device Mac AI"
+        case .zaiWeb: return "chat.z.ai Web"
+        case .ollamaLocal: return "Local Model"
+        case .zaiAPI: return "Z.ai GLM"
+        case .anthropic: return "Claude"
+        case .openAI: return "OpenAI"
+        case .gemini: return "Gemini"
+        case .openAICompatible: return "Custom AI"
+        }
+    }
+}
+
+struct ProviderSettings: Codable, Equatable, Sendable {
+    var preferredProvider: FollowUpProviderKind = .appleLocal
+    var ollamaBaseURL: String = "http://127.0.0.1:11434"
+    var ollamaModel: String = "llama3.2"
+    var zaiModel: String = "glm-4-plus"
+    var anthropicModel: String = "claude-sonnet-4-5"
+    var openAIModel: String = "gpt-4o"
+    var geminiModel: String = "gemini-2.5-flash"
+    var customBaseURL: String = "https://openrouter.ai/api/v1"
+    var customModel: String = "meta-llama/llama-3.3-70b-instruct"
+}
+
+// MARK: - Cherry-Pick Context Basket & Cross-Provider Peer Review
+
+struct CherryPickItem: Identifiable, Hashable, Sendable {
+    enum Kind: Hashable, Sendable {
+        case messageExcerpt(chatId: String, chatTitle: String, nodeId: String, role: String, author: String, timestampMs: Int64)
+        case codeSnippet(chatId: String, chatTitle: String, nodeId: String, language: String)
+        case vaultAttachment(AttachmentRecord, resolvedURL: URL?)
+        case localMacFile(URL)
+    }
+
+    let id: String
+    let kind: Kind
+    var editableText: String
+    var isIncluded: Bool = true
+
+    var title: String {
+        switch kind {
+        case .messageExcerpt(_, let chatTitle, _, let role, let author, _):
+            return "\(role.uppercased().contains("USER") ? "Question" : author) · \(chatTitle)"
+        case .codeSnippet(_, let chatTitle, _, let lang):
+            return "\(lang.isEmpty ? "Code" : lang.uppercased()) snippet · \(chatTitle)"
+        case .vaultAttachment(let att, _):
+            return att.name
+        case .localMacFile(let url):
+            return url.lastPathComponent
+        }
+    }
+
+    var subtitle: String {
+        switch kind {
+        case .messageExcerpt(_, _, _, _, _, let ts):
+            if ts > 0 {
+                return Date(timeIntervalSince1970: Double(ts) / 1000.0).formatted(date: .abbreviated, time: .shortened)
+            }
+            return "Conversation excerpt"
+        case .codeSnippet(_, let chatTitle, _, _):
+            return "From \(chatTitle)"
+        case .vaultAttachment(let att, let url):
+            let status = url != nil ? "Ready on Mac" : "Missing offline"
+            return "\(att.category.rawValue) from \"\(att.chatTitle)\" · \(status)"
+        case .localMacFile(let url):
+            let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+            return "Mac file · \(ByteCountFormatter.string(fromByteCount: sz, countStyle: .file))"
+        }
+    }
+
+    var fileURL: URL? {
+        switch kind {
+        case .vaultAttachment(_, let url): return url
+        case .localMacFile(let url): return url
+        case .messageExcerpt, .codeSnippet: return nil
+        }
+    }
+
+    var isAttachment: Bool {
+        switch kind {
+        case .vaultAttachment, .localMacFile: return true
+        case .messageExcerpt, .codeSnippet: return false
+        }
+    }
+}
+
+struct PreparedMultimodalAttachment: Sendable {
+    let fileName: String
+    let fileURL: URL
+    let mimeType: String
+    let category: AttachmentCategory
+    let fileSize: Int64
+    let jpegBase64: String?
+    let pdfBase64: String?
+    let renderedPDFPageJPEGsBase64: [String]
+    let extractedText: String?
+}
+
+enum PeerReviewFocus: String, CaseIterable, Identifiable, Sendable {
+    case accuracyAndBlindSpots = "Check Accuracy & Blind Spots"
+    case improveAndRewrite = "Improve & Rewrite"
+    case prosConsTradeoffs = "Alternative Angle & Trade-Offs"
+    case verifyAgainstFiles = "Verify Against Attached Photos & PDFs"
+    case customPrompt = "Custom Review Question"
+
+    var id: String { rawValue }
+
+    var plainSubtitle: String {
+        switch self {
+        case .accuracyAndBlindSpots:
+            return "Fact-check claims, math, code, and call out anything missed or questionable."
+        case .improveAndRewrite:
+            return "Critique briefly, then produce a stronger, clearer version."
+        case .prosConsTradeoffs:
+            return "Challenge assumptions and surface alternative approaches with trade-offs."
+        case .verifyAgainstFiles:
+            return "Cross-check every statement directly against the attached photos, PDFs, and files."
+        case .customPrompt:
+            return "Ask the reviewer AI your own specific question about this response."
+        }
+    }
+
+    var promptInstruction: String {
+        switch self {
+        case .accuracyAndBlindSpots:
+            return "Carefully review the response below for factual accuracy, logical soundness, edge cases, and blind spots. Clearly list (1) What holds up well, (2) Corrections or risks, and (3) Anything important that was missed."
+        case .improveAndRewrite:
+            return "Review the response below, note the top 2–3 improvements needed, and then provide an improved, ready-to-use version."
+        case .prosConsTradeoffs:
+            return "Provide an independent second opinion on the response below: challenge its key assumptions, present alternative options, and compare concrete pros and cons."
+        case .verifyAgainstFiles:
+            return "Cross-check every claim, figure, and conclusion in the response below against the attached photos, PDFs, and documents. Flag any discrepancy or unsupported claim."
+        case .customPrompt:
+            return "Review the response below and address the user's specific review request."
+        }
+    }
+}
+
+struct PeerReviewTarget: Identifiable, Hashable, Sendable {
+    var id: String { assistantNode.nodeId }
+    let chatId: String
+    let chatTitle: String
+    let questionNode: MessageNode?
+    let assistantNode: MessageNode
+    let relatedAttachments: [AttachmentRecord]
+}
+
+// MARK: - Provider & Context Provenance Annotations ("Who Said What & Based on Which Piece")
+
+enum ContextSourceKind: String, Codable, Hashable, Sendable {
+    case conversationSection = "Conversation Excerpt"
+    case codeSnippet = "Code Block"
+    case photo = "Photo"
+    case pdf = "PDF Document"
+    case file = "Attached File"
+    case reviewedResponse = "Reviewed AI Response"
+}
+
+struct ContextSourceRef: Identifiable, Codable, Hashable, Sendable {
+    var id: String { tag }
+    let tag: String                // e.g. "S1", "S2", "F1", "R1"
+    let kind: ContextSourceKind
+    let label: String              // e.g. "Home Roof & Discount Model" or "sample_invoice.pdf"
+    let originSpeaker: String      // e.g. "You", "glm-5", "Claude", "Local File"
+    let sourceChatId: String?
+    let sourceChatTitle: String?
+    let sourceNodeId: String?
+    let excerptPreview: String
+    let localFilePath: String?
+}
+
+struct ClaimAttribution: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    let statementPreview: String
+    let citedTags: [String]
+}
+
+struct ResponseProvenance: Codable, Hashable, Sendable {
+    let providerName: String
+    let reviewedProvider: String?
+    let reviewFocus: String?
+    let sources: [ContextSourceRef]
+    let attributions: [ClaimAttribution]
+}

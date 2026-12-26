@@ -37,9 +37,10 @@ Calm advice for the bad day lives behind the **"? Dos and don'ts"** button at th
 
 | File | For |
 |---|---|
-| `ZaiChatRecovery-windows-x64.zip` | Windows 10/11 — unzip, open the folder, run `ZaiChatRecovery.exe` |
-| `ZaiChatRecovery-mac-arm64.zip` | Mac with Apple chip (M1/M2/M3…) — see "Mac: how to open it the first time" below |
+| `ZaiChatRecovery-macos26-arm64.zip` | **Native macOS 26+ app (Pure Swift, ~1.3 MB)** — Apple HIG 3-pane offline vault, Safari WebKit & Guided Full Disk Access login, per-chat version history & Calendar time travel, hybrid keyword + semantic search, cherry-picking across chats with photos & PDFs, multi-AI follow-ups & peer review, and native Mac voice conversations |
+| `ZaiChatRecovery-mac-arm64.zip` | Mac with Apple chip on older macOS (11–15) — see "Mac: how to open it the first time" below |
 | `ZaiChatRecovery-mac-x64.zip` | Intel Mac — same one-time open step below |
+| `ZaiChatRecovery-windows-x64.zip` | Windows 10/11 — unzip, open the folder, run `ZaiChatRecovery.exe` |
 | `ZaiChatRecovery-linux-x64.tar.gz` | Linux |
 | `recover_zai_chats.py` (in this repository) | For people who like terminals: one Python file, no installs |
 

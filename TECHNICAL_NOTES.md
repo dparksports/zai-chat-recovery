@@ -1148,3 +1148,61 @@ real launch context, not skipped. The Python scan on the same Mac reports
   moot until a store with two different records is seen on disk.
 - Whether a given Safari has a chat.z.ai store at all.
 
+## 22. Pure-Swift native macOS 26+ Vault (`macos-app/`, 2026-12-25)
+
+**Scope.** Alongside `desktop-app/` (Avalonia, Win/macOS 11+/Linux) and
+`recover_zai_chats.py`, `macos-app/` adds a **zero-dependency, pure-Swift 6
+native macOS 26+ app** (`ZaiChatRecovery-macos26-arm64.zip`, ~1.3 MB zipped,
+built directly with Command Line Tools via `macos-app/build-app.sh`):
+
+- **Apple HIG 3-pane workspace + Inspector (`⌥⌘I`):** `NavigationSplitView`
+  with source-list sidebar, multi-select session list, selectable transcript
+  with monospace code cards, Spacebar Quick Look, `< 1/2 >` regeneration branch
+  switcher, and right-hand **Files · History · Info** inspector.
+- **Safari & default-browser login (ad-hoc signed, zero Apple certificate):**
+  (1) in-app macOS 26 SwiftUI `WebView`/`WebPage` on
+  `WKWebsiteDataStore.nonPersistent()`, (2) streamlined Guided Full Disk Access
+  sheet (`/Applications` + `AppTranslocation` guard, direct
+  `?Privacy_AllFiles` deep-link, draggable `.app` bundle pill, 1 s live
+  readability polling, 1-click Relaunch), (3) isolated Chromium CDP / Firefox
+  WebDriver BiDi channels via `URLSessionWebSocketTask` (including Arc &
+  Vivaldi), and (4) Guided Paste with live JWT classification.
+- **SQLite DAG, versioning & Calendar Time Travel (`VaultStore.swift`):**
+  Imports existing `Documents/Z.ai Backups/<yyyy-MM-dd HHmm>/` chronologically
+  into `library.sqlite` (WAL mode), keeping the full message-tree DAG,
+  computing per-sync `chat_revisions` diffs (*title renamed, messages added/edited,
+  branch regenerated, attachments saved/healed/expired, peer reviews*), and
+  supporting both *Conversations on This Day* (message timestamps) and *Vault
+  State As of Day* (point-in-time revision reconstruction).
+- **Hybrid Search & Online/Offline Attachments:** SQLite `FTS5` (`BM25` across
+  titles, turns, code, `PDFKit` text, and `Vision` image OCR) fused via RRF
+  with on-device `NLEmbedding` + `Accelerate` (`vDSP`) cosine similarity;
+  cross-snapshot attachment self-healing via POSIX hardlinks (`link()`).
+- **Cherry-Pick Workbench, Multimodal Photos/PDFs, Peer Review & Provenance:**
+  One-click `+ Pick` across messages, code blocks, photos (`.heic`/`.png`/`.jpg`
+  normalized to `≤1568px` JPEG + OCR), and PDFs (native PDF documents for
+  Claude & Gemini, rendered page snapshots + `PDFKit` text for OpenAI/GLM-4V/Ollama,
+  and extracted text for macOS 26 `FoundationModels` on-device AI). Every
+  synthesized or peer-reviewed reply records a `ResponseProvenance` manifest
+  (`provenance_json`) mapping `[S#]` / `[F#]` / `[R1]` tags to clickable source
+  popovers and color-coded provider badges (`CryptoKit` AES-GCM stores optional
+  API keys locally to avoid ad-hoc Keychain `-34018` entitlement errors).
+- **Native macOS Voice & Phone Pairing (`VoiceEngine.swift`):** `AVAudioEngine`
+  voice-processing echo cancellation + RMS barge-in + on-device
+  `SFSpeechRecognizer` + `AVSpeechSynthesizer`, plus `CoreImage` X25519 QR
+  pairing & PSTN bridge configuration.
+
+**Gotcha met while building it (Command Line Tools on `MacOSX27.3.sdk`).**
+In `MacOSX27.3.sdk`, `SwiftUI.@State` was re-declared as
+`#externalMacro(module: "SwiftUIMacros", type: "StateMacro")`, while Command
+Line Tools ships `libObservationMacros.dylib` and `libSwiftMacros.dylib` under
+`/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/` — **not**
+`libSwiftUIMacros.dylib`. Solved with a 15-line `@propertyWrapper struct
+ViewState<Value>: DynamicProperty` backed by `@StateObject`, so `swift build`
+succeeds cleanly on Command Line Tools without full `Xcode.app`.
+
+**Verified** (`./macos-app/build-app.sh 2026.12.25.2`, macOS 27.3.1 / Swift
+6.4.4, zero warnings): all 10 `--selftest` checks, `ditto` zip roundtrip
+`codesign --verify --deep --strict`, and LaunchServices bundle execution.
+
+

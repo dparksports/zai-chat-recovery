@@ -1,0 +1,2258 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Z.ai Chat Recovery contributors
+//
+// Native macOS 26+ SwiftUI workspace following Apple Human Interface Guidelines:
+// 3-pane NavigationSplitView, unified toolbar, Calendar Time Travel ("On This Day"
+// & "Vault State As Of Day"), Hybrid Search, selectable transcripts with
+// monospace code blocks, Quick Look, < 2 of 3 > branch switcher, visual revision
+// diffs, and unified Multi-AI Follow-Up + Live Voice composer.
+
+import AppKit
+import AVFoundation
+import ImageIO
+import Observation
+import QuickLook
+import QuickLookUI
+import SwiftUI
+
+// MARK: - Sidebar Navigation Item
+
+enum SidebarDestination: Hashable {
+    case allChats
+    case pinned
+    case withFiles
+    case needsRepair
+    case offlineOnly
+    case allAttachmentsLibrary
+    case account(String)
+    case folder(String)
+}
+
+enum InspectorPaneTab: String, CaseIterable, Identifiable {
+    case files = "Files"
+    case history = "History"
+    case info = "Info"
+    var id: String { rawValue }
+}
+
+enum ActiveModalSheet: Identifiable {
+    case signIn
+    case compact([ChatSessionSummary])
+    case cherryPickWorkbench
+    case peerReview(PeerReviewTarget)
+    case phoneCompanion
+    case backupVerification
+    case tipsHelp
+    case newFolder
+
+    var id: String {
+        switch self {
+        case .signIn: return "signIn"
+        case .compact(let s): return "compact-\(s.map(\.id).joined())"
+        case .cherryPickWorkbench: return "cherryPickWorkbench"
+        case .peerReview(let t): return "peerReview-\(t.id)"
+        case .phoneCompanion: return "phone"
+        case .backupVerification: return "verify"
+        case .tipsHelp: return "tips"
+        case .newFolder: return "newFolder"
+        }
+    }
+}
+
+// MARK: - Async Off-Thread Thumbnail Cache (Prevents UI Stalls on Media-Heavy Chats)
+
+actor AsyncThumbnailCache {
+    static let shared = AsyncThumbnailCache()
+    private var memory: [String: NSImage] = [:]
+
+    func thumbnail(for url: URL, maxPixelSize: Int = 720) -> NSImage? {
+        let key = "\(url.path)|\(maxPixelSize)"
+        if let cached = memory[key] { return cached }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        if memory.count > 250 { memory.removeAll(keepingCapacity: true) }
+        memory[key] = img
+        return img
+    }
+}
+
+// MARK: - Observable App State
+
+@MainActor
+@Observable
+final class WorkspaceAppState {
+    let vault: VaultStore
+    let syncEngine: ZaiSyncEngine
+    let voice = MacVoiceSessionController()
+
+    // Navigation & Filtering
+    var sidebarSelection: SidebarDestination? = .allChats
+    var selectedSessionIds: Set<String> = []
+    var activeSessionId: String? = nil
+    var searchQuery: String = ""
+    var searchResults: [SearchResultItem] = []
+
+    // Calendar Time Travel
+    var timeTravelDate: Date? = nil
+    var timeTravelMode: TimeTravelMode = .onThisDay
+    var showCalendarPopover: Bool = false
+
+    // Active Conversation & Versioning State
+    var allSessions: [ChatSessionSummary] = []
+    var accounts: [String] = []
+    var folders: [String] = []
+    var currentMessages: [MessageNode] = []
+    var currentNodeDAG: [String: MessageNode] = [:]
+    var currentRevisions: [ChatRevision] = []
+    var inspectedRevision: ChatRevision? = nil
+    var showChangeDiffs: Bool = true
+    var scrollToNodeId: String? = nil
+    var branchFromNode: MessageNode? = nil
+
+    // Inspector & Sheets
+    var showInspector: Bool = true
+    var inspectorTab: InspectorPaneTab = .files
+    var activeSheet: ActiveModalSheet? = nil
+    var quickLookURL: URL? = nil
+
+    // Sync & Auth State
+    var sessionToken: String? = nil
+    var activeAccountEmail: String? = nil
+    var blockedBrowsers: [String] = []
+    var discoveredEmails: [String] = []
+    var isSyncing: Bool = false
+    var syncStatusText: String = ""
+    var syncProgressFraction: Double = 0
+    private var syncTask: Task<Void, Never>? = nil
+    private var pendingPostSignInAction: (() async -> Void)? = nil
+
+    // Follow-Up Composer & Cherry-Pick Basket
+    var cherryPickBasket: [CherryPickItem] = []
+    var followUpDraft: String = ""
+    var isAskingFollowUp: Bool = false
+    var followUpError: String? = nil
+    var attachedFollowUpFiles: [URL] = []
+    var providerSettings: ProviderSettings = LocalSecretVault.loadProviderSettings()
+    var textScaleMultiplier: Double = UserDefaults.standard.double(forKey: "uiTextScale") == 0
+        ? 1.0 : UserDefaults.standard.double(forKey: "uiTextScale")
+
+    init(vault: VaultStore) {
+        self.vault = vault
+        self.syncEngine = ZaiSyncEngine(vault: vault)
+        reloadVaultMetadata()
+    }
+
+    func startupImportAndCheck(resumeSafariScan: Bool) {
+        Task.detached(priority: .userInitiated) { [vault] in
+            let imported = vault.importExistingBackupsIfNeeded()
+            await MainActor.run {
+                if imported > 0 || self.allSessions.isEmpty {
+                    self.reloadVaultMetadata()
+                }
+                if resumeSafariScan {
+                    self.startCheckAndSync()
+                }
+            }
+        }
+    }
+
+    func reloadVaultMetadata() {
+        allSessions = vault.fetchAllSessions()
+        accounts = vault.fetchAccounts()
+        folders = vault.fetchFolders()
+        if activeSessionId == nil, let first = displayedSessions.first {
+            selectSession(first.id)
+        } else if let active = activeSessionId {
+            reloadActiveConversation(chatId: active)
+        }
+    }
+
+    func selectSession(_ chatId: String?, jumpToNode: String? = nil, revision: ChatRevision? = nil) {
+        activeSessionId = chatId
+        if let chatId {
+            selectedSessionIds = [chatId]
+            inspectedRevision = revision
+            branchFromNode = nil
+            reloadActiveConversation(chatId: chatId, overrideRevision: revision)
+            if let jumpToNode {
+                scrollToNodeId = jumpToNode
+            }
+        } else {
+            currentMessages = []
+            currentNodeDAG = [:]
+            currentRevisions = []
+            inspectedRevision = nil
+        }
+    }
+
+    func reloadActiveConversation(chatId: String, overrideRevision: ChatRevision? = nil) {
+        currentRevisions = vault.fetchRevisions(chatId: chatId)
+        let revToLoad = overrideRevision ?? inspectedRevision
+        let thread = vault.fetchConversationThread(chatId: chatId, revision: revToLoad)
+        currentMessages = thread.messages
+        currentNodeDAG = thread.allNodes
+    }
+
+    // MARK: Filtered & Time-Traveled Session List
+
+    var displayedSessions: [ChatSessionSummary] {
+        var base: [ChatSessionSummary]
+        var timeJumpMap: [String: (String?, ChatRevision?)] = [:]
+
+        if let day = timeTravelDate {
+            let hits = vault.timeTravelSessions(on: day, mode: timeTravelMode)
+            base = hits.map(\.session)
+            for h in hits {
+                timeJumpMap[h.session.id] = (h.jumpToNodeId, h.revisionAtDay)
+            }
+        } else {
+            base = allSessions
+        }
+
+        // Apply sidebar destination filter
+        switch sidebarSelection ?? .allChats {
+        case .allChats, .allAttachmentsLibrary:
+            break
+        case .pinned:
+            base = base.filter(\.isPinned)
+        case .withFiles:
+            base = base.filter { ($0.savedAttachmentCount + $0.missingAttachmentCount) > 0 }
+        case .needsRepair:
+            base = base.filter { $0.missingAttachmentCount > 0 || $0.isReplyless }
+        case .offlineOnly:
+            base = base.filter { $0.onlineState == .offlineOnly }
+        case .account(let email):
+            base = base.filter { $0.accountEmail == email }
+        case .folder(let folder):
+            base = base.filter { $0.folderName == folder }
+        }
+
+        // Apply hybrid search ranking if query is non-empty
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let byId = Dictionary(uniqueKeysWithValues: base.map { ($0.id, $0) })
+            return searchResults.compactMap { byId[$0.chatId] }
+        }
+
+        return base
+    }
+
+    func performHybridSearch() {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            searchResults = []
+            return
+        }
+        let vaultRef = vault
+        Task.detached(priority: .userInitiated) {
+            let results = vaultRef.search(query: q)
+            await MainActor.run {
+                if self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q {
+                    self.searchResults = results
+                }
+            }
+        }
+    }
+
+    // MARK: Sync, Sign-In & Targeted Attachment Repair
+
+    func startCheckAndSync(forceFull: Bool = false) {
+        guard !isSyncing else { return }
+        if let token = sessionToken, let email = activeAccountEmail {
+            runSyncWithToken(token: token, email: email, forceFull: forceFull)
+            return
+        }
+
+        isSyncing = true
+        syncStatusText = "Checking saved browser sign-ins…"
+        syncProgressFraction = 0
+
+        syncTask = Task { [self] in
+            let scan = await Task.detached { LocalTokenScanner.scanAllBrowsers() }.value
+            self.blockedBrowsers = scan.blockedBrowsers
+            self.discoveredEmails = Array(Set(scan.candidates.map(\.email).filter { !$0.hasPrefix("guest-") })).sorted()
+
+            let client = ZaiAPIClient()
+            var validToken: String? = nil
+            var validEmail: String? = nil
+
+            for candidate in scan.candidates.prefix(8) where !candidate.email.hasPrefix("guest-") {
+                if Task.isCancelled { break }
+                self.syncStatusText = "Checking \(candidate.email)…"
+                let check = await client.validateToken(candidate.token)
+                if check.valid {
+                    validToken = candidate.token
+                    validEmail = check.email ?? candidate.email
+                    break
+                }
+            }
+
+            if let tok = validToken, let email = validEmail {
+                self.sessionToken = tok
+                self.activeAccountEmail = email
+                self.isSyncing = false
+                self.runSyncWithToken(token: tok, email: email, forceFull: forceFull)
+            } else {
+                self.isSyncing = false
+                self.syncStatusText = scan.blockedBrowsers.isEmpty
+                    ? "Sign in once to sync your conversations."
+                    : "macOS kept \(scan.blockedBrowsers.joined(separator: ", ")) private — sign in or allow access."
+                self.pendingPostSignInAction = { [weak weakSelf = self] in
+                    guard let weakSelf, let tok = weakSelf.sessionToken, let email = weakSelf.activeAccountEmail else { return }
+                    weakSelf.runSyncWithToken(token: tok, email: email, forceFull: forceFull)
+                }
+                self.activeSheet = .signIn
+            }
+        }
+    }
+
+    func acceptManualToken(_ rawToken: String) async -> (ok: Bool, errorMessage: String?) {
+        let clean = BrowserAuth.cleanedToken(rawToken)
+        let check = await ZaiAPIClient().validateToken(clean)
+        guard check.valid, let email = check.email else {
+            return (false, check.error ?? "chat.z.ai did not accept that sign-in.")
+        }
+        sessionToken = clean
+        activeAccountEmail = email
+        activeSheet = nil
+        if let pending = pendingPostSignInAction {
+            pendingPostSignInAction = nil
+            await pending()
+        } else {
+            runSyncWithToken(token: clean, email: email, forceFull: false)
+        }
+        return (true, nil)
+    }
+
+    private func runSyncWithToken(token: String, email: String, forceFull: Bool) {
+        guard !isSyncing else { return }
+        isSyncing = true
+        syncProgressFraction = 0.02
+        syncStatusText = "Connecting to chat.z.ai as \(email)…"
+
+        let engine = syncEngine
+        syncTask = Task {
+            do {
+                let outcome = try await engine.syncAccount(
+                    token: token,
+                    accountEmail: email,
+                    forceFullRefresh: forceFull
+                ) { current, total, line in
+                    Task { @MainActor in
+                        self.syncProgressFraction = total > 0 ? Double(current) / Double(total) : 0
+                        self.syncStatusText = line
+                    }
+                }
+                self.reloadVaultMetadata()
+                let healedNote = outcome.autoHealedAttachments > 0 ? " · \(outcome.autoHealedAttachments) healed" : ""
+                self.syncStatusText = "Synced \(outcome.totalRemoteChats) chats (\(outcome.syncedUpdatedChats) updated, \(outcome.skippedUnchangedChats) unchanged\(healedNote))"
+            } catch is CancellationError {
+                self.syncStatusText = "Sync cancelled — saved conversations remain intact."
+            } catch {
+                self.syncStatusText = "Sync paused: \(error.localizedDescription)"
+            }
+            self.isSyncing = false
+        }
+    }
+
+    func cancelSync() {
+        syncTask?.cancel()
+        syncTask = nil
+        isSyncing = false
+    }
+
+    func retryAttachment(_ att: AttachmentRecord) {
+        guard let token = sessionToken else {
+            pendingPostSignInAction = { [weak self] in
+                self?.retryAttachment(att)
+            }
+            activeSheet = .signIn
+            return
+        }
+        syncStatusText = "Retrying \(att.name)…"
+        let engine = syncEngine
+        Task {
+            do {
+                _ = try await engine.retrySingleAttachment(att, token: token)
+                self.reloadVaultMetadata()
+                self.syncStatusText = "Saved \(att.name) on this Mac."
+            } catch {
+                self.reloadVaultMetadata()
+                self.syncStatusText = error.localizedDescription
+            }
+        }
+    }
+
+    func linkLocalFileForAttachment(_ att: AttachmentRecord) {
+        let panel = NSOpenPanel()
+        panel.title = "Locate \"\(att.name)\" on This Mac"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let picked = panel.url else { return }
+        let size = (try? FileManager.default.attributesOfItem(atPath: picked.path)[.size] as? Int64) ?? att.declaredSize
+        let sha = VaultStore.sha256File(at: picked)
+        let extracted = AttachmentTextExtractor.extractText(from: picked, category: att.category)
+        vault.updateAttachmentState(
+            attachmentId: att.id,
+            absOverridePath: picked.path,
+            actualSize: size,
+            sha256: sha,
+            offlineState: .userLinked,
+            extractedText: extracted,
+            lastError: .some(nil)
+        )
+        reloadVaultMetadata()
+        syncStatusText = "Linked local copy for \(att.name)."
+    }
+
+    // MARK: Follow-Up & Voice Submission
+
+    func sendFollowUpQuestion(_ questionOverride: String? = nil, origin: MessageOriginKind = .localFollowUp) async -> String? {
+        guard let chatId = activeSessionId, let session = vault.fetchSession(id: chatId) else { return nil }
+        let prompt = (questionOverride ?? followUpDraft).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return nil }
+        if questionOverride == nil { followUpDraft = "" }
+
+        isAskingFollowUp = true
+        followUpError = nil
+        defer { isAskingFollowUp = false }
+
+        // Trim history up to branchFromNode if the user clicked "Continue from here"
+        let contextMessages: [MessageNode] = {
+            if let branchNode = branchFromNode,
+               let cutIdx = currentMessages.firstIndex(where: { $0.nodeId == branchNode.nodeId }) {
+                return Array(currentMessages.prefix(through: cutIdx))
+            }
+            return currentMessages
+        }()
+
+        // Prepare any newly attached local files (including multimodal photos & PDFs!)
+        var extraAtts: [AttachmentRecord] = []
+        var preparedMultimodal: [PreparedMultimodalAttachment] = []
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        for url in attachedFollowUpFiles {
+            let name = url.lastPathComponent
+            let cat = AttachmentCategory.classify(name: name, kind: "file", mimeType: nil)
+            let sz = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+            let prep = MultimodalAttachmentPreparer.prepareFile(at: url)
+            if let prep { preparedMultimodal.append(prep) }
+            let ext = prep?.extractedText ?? AttachmentTextExtractor.extractText(from: url, category: cat)
+            extraAtts.append(AttachmentRecord(
+                id: UUID().uuidString, chatId: chatId, chatTitle: session.title,
+                messageNodeId: "", role: "USER", timestampMs: nowMs,
+                zFileId: nil, sourceURL: nil, name: name,
+                kind: cat == .image ? "image" : (cat == .audio ? "audio" : "file"),
+                mimeType: prep?.mimeType, declaredSize: sz, actualSize: sz,
+                sha256: VaultStore.sha256File(at: url), localRelativePath: nil,
+                absoluteOverridePath: url.path, onlineState: .localOnly,
+                offlineState: .userLinked, extractedText: ext, lastError: nil
+            ))
+        }
+        attachedFollowUpFiles.removeAll()
+
+        // Also prepare up to 4 recent saved photos/PDFs already in this conversation so vision/PDF follow-ups see them directly
+        let existingChatAtts = contextMessages.flatMap(\.attachments)
+        for att in existingChatAtts.suffix(4) where preparedMultimodal.count < 6 {
+            if let resolved = att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: session.latestSnapshotFolder),
+               (att.category == .image || resolved.pathExtension.lowercased() == "pdf"),
+               let prep = MultimodalAttachmentPreparer.prepareFile(at: resolved, mimeHint: att.mimeType, existingExtractedText: att.extractedText) {
+                preparedMultimodal.append(prep)
+            }
+        }
+
+        var enrichedMessages = contextMessages
+        if !extraAtts.isEmpty {
+            let synthetic = MessageNode(
+                chatId: chatId, nodeId: "temp-att", parentId: nil, childrenIds: [],
+                role: "USER", timestampMs: nowMs, text: "", thinking: "",
+                toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                origin: .localFollowUp, contentHash: "", attachments: extraAtts
+            )
+            enrichedMessages.append(synthetic)
+        }
+
+        // In voice mode, ensure we use a direct answering model rather than opening a web tab
+        let effectiveProvider: FollowUpProviderKind = {
+            if origin == .voiceTurn && providerSettings.preferredProvider == .zaiWeb {
+                return FollowUpService.isAppleOnDeviceAIAvailable ? .appleLocal : .ollamaLocal
+            }
+            return providerSettings.preferredProvider
+        }()
+
+        do {
+            let outcome = try await FollowUpService.askFollowUp(
+                chatId: chatId,
+                chatTitle: session.title,
+                historyMessages: enrichedMessages,
+                userQuestion: prompt,
+                provider: effectiveProvider,
+                settings: providerSettings,
+                multimodalFiles: preparedMultimodal
+            )
+            let parentId = branchFromNode?.nodeId ?? session.activeLeafId
+            let saved = try vault.appendFollowUpExchange(
+                chatId: chatId,
+                fromParentNodeId: parentId,
+                userPrompt: prompt,
+                assistantReply: outcome.replyText,
+                providerBadge: outcome.providerBadge,
+                origin: origin,
+                extraAttachments: extraAtts,
+                provenance: outcome.provenance
+            )
+            inspectedRevision = nil
+            branchFromNode = nil
+            reloadVaultMetadata()
+            scrollToNodeId = saved.assistantNode.nodeId
+            return outcome.replyText
+        } catch {
+            followUpError = error.localizedDescription
+            return nil
+        }
+    }
+
+    // MARK: Cherry-Pick Basket & Peer Review Helpers
+
+    func isMessageInBasket(_ nodeId: String) -> Bool {
+        cherryPickBasket.contains { item in
+            if case .messageExcerpt(_, _, let nid, _, _, _) = item.kind { return nid == nodeId }
+            return false
+        }
+    }
+
+    func toggleMessageInBasket(_ message: MessageNode, chatTitle: String) {
+        if isMessageInBasket(message.nodeId) {
+            cherryPickBasket.removeAll { item in
+                if case .messageExcerpt(_, _, let nid, _, _, _) = item.kind { return nid == message.nodeId }
+                return false
+            }
+        } else {
+            let item = CherryPickItem(
+                id: "msg|\(message.chatId)|\(message.nodeId)",
+                kind: .messageExcerpt(
+                    chatId: message.chatId,
+                    chatTitle: chatTitle,
+                    nodeId: message.nodeId,
+                    role: message.role,
+                    author: message.modelOrProvider,
+                    timestampMs: message.timestampMs
+                ),
+                editableText: message.text
+            )
+            cherryPickBasket.append(item)
+            // Automatically include any offline attachments belonging to that turn as well
+            for att in message.attachments where !isAttachmentInBasket(att.id) {
+                toggleAttachmentInBasket(att)
+            }
+        }
+    }
+
+    func addCodeSnippetToBasket(chatId: String, chatTitle: String, nodeId: String, language: String, code: String) {
+        let id = "code|\(chatId)|\(nodeId)|\(VaultStore.sha256Hex(code).prefix(10))"
+        guard !cherryPickBasket.contains(where: { $0.id == id }) else { return }
+        cherryPickBasket.append(CherryPickItem(
+            id: id,
+            kind: .codeSnippet(chatId: chatId, chatTitle: chatTitle, nodeId: nodeId, language: language),
+            editableText: code
+        ))
+    }
+
+    func isAttachmentInBasket(_ attachmentId: String) -> Bool {
+        cherryPickBasket.contains { item in
+            if case .vaultAttachment(let att, _) = item.kind { return att.id == attachmentId }
+            return false
+        }
+    }
+
+    func toggleAttachmentInBasket(_ att: AttachmentRecord) {
+        if isAttachmentInBasket(att.id) {
+            cherryPickBasket.removeAll { item in
+                if case .vaultAttachment(let existing, _) = item.kind { return existing.id == att.id }
+                return false
+            }
+        } else {
+            let snap = vault.fetchSession(id: att.chatId)?.latestSnapshotFolder
+            let resolved = att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: snap)
+            cherryPickBasket.append(CherryPickItem(
+                id: "att|\(att.id)",
+                kind: .vaultAttachment(att, resolvedURL: resolved),
+                editableText: ""
+            ))
+        }
+    }
+
+    func addLocalFilesToBasket(_ urls: [URL]) {
+        for url in urls {
+            let id = "file|\(url.standardizedFileURL.path)"
+            guard !cherryPickBasket.contains(where: { $0.id == id }) else { continue }
+            cherryPickBasket.append(CherryPickItem(
+                id: id,
+                kind: .localMacFile(url),
+                editableText: ""
+            ))
+        }
+    }
+
+    func openPeerReview(for assistantMessage: MessageNode, in session: ChatSessionSummary) {
+        let qNode = assistantMessage.parentId.flatMap { currentNodeDAG[$0] }
+        var relatedAtts: [AttachmentRecord] = []
+        if let qNode { relatedAtts.append(contentsOf: qNode.attachments) }
+        relatedAtts.append(contentsOf: assistantMessage.attachments)
+        if relatedAtts.isEmpty {
+            relatedAtts = vault.fetchAttachments(chatId: session.id).filter(\.isAvailableOffline)
+        }
+        let target = PeerReviewTarget(
+            chatId: session.id,
+            chatTitle: session.title,
+            questionNode: qNode,
+            assistantNode: assistantMessage,
+            relatedAttachments: relatedAtts
+        )
+        activeSheet = .peerReview(target)
+    }
+}
+
+// MARK: - Root 3-Pane Workspace View
+
+struct RootWorkspaceView: View {
+    @Bindable var state: WorkspaceAppState
+    @ViewState private var columnVisibility: NavigationSplitViewVisibility = .all
+
+    private var needsrepairCount: Int {
+        state.allSessions.filter { $0.missingAttachmentCount > 0 || $0.isReplyless }.count
+    }
+    private var withFilesCount: Int {
+        state.allSessions.filter { ($0.savedAttachmentCount + $0.missingAttachmentCount) > 0 }.count
+    }
+    private var offlineOnlyCount: Int {
+        state.allSessions.filter { $0.onlineState == .offlineOnly }.count
+    }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebarColumn
+                .navigationSplitViewColumnWidth(min: 205, ideal: 230, max: 290)
+        } content: {
+            middleColumn
+                .navigationSplitViewColumnWidth(min: 280, ideal: 330, max: 440)
+        } detail: {
+            detailColumn
+        }
+        .inspector(isPresented: $state.showInspector) {
+            RightInspectorView(state: state)
+                .inspectorColumnWidth(min: 270, ideal: 315, max: 420)
+        }
+        .searchable(text: $state.searchQuery, placement: .sidebar, prompt: "Search keywords or meaning…")
+        .onChange(of: state.searchQuery) { _, _ in
+            state.performHybridSearch()
+        }
+        .quickLookPreview($state.quickLookURL)
+        .sheet(item: $state.activeSheet) { sheet in
+            switch sheet {
+            case .signIn:
+                SmartSignInSheet(state: state)
+            case .compact(let sessions):
+                CompactConversationSheet(state: state, sessions: sessions)
+            case .cherryPickWorkbench:
+                CherryPickWorkbenchSheet(state: state)
+            case .peerReview(let target):
+                PeerReviewSheet(state: state, target: target)
+            case .phoneCompanion:
+                PhoneCompanionSheet(state: state)
+            case .backupVerification:
+                BackupVerificationSheet(state: state)
+            case .tipsHelp:
+                CalmDosAndDontsSheet()
+            case .newFolder:
+                NewFolderSheet(state: state)
+            }
+        }
+    }
+
+    // MARK: Column 1 — Native Source-List Sidebar
+
+    private var sidebarColumn: some View {
+        VStack(spacing: 0) {
+            List(selection: $state.sidebarSelection) {
+                Section("Library") {
+                    Label("All Chats", systemImage: "bubble.left.and.bubble.right")
+                        .badge(state.allSessions.count)
+                        .tag(SidebarDestination.allChats)
+
+                    Label("Favorites", systemImage: "star")
+                        .badge(state.allSessions.filter(\.isPinned).count)
+                        .tag(SidebarDestination.pinned)
+
+                    Label("With Attachments", systemImage: "paperclip")
+                        .badge(withFilesCount)
+                        .tag(SidebarDestination.withFiles)
+
+                    if needsrepairCount > 0 {
+                        Label("Needs Repair", systemImage: "exclamationmark.triangle")
+                            .badge(needsrepairCount)
+                            .tag(SidebarDestination.needsRepair)
+                    }
+
+                    if offlineOnlyCount > 0 {
+                        Label("Offline Only", systemImage: "externaldrive.badge.checkmark")
+                            .badge(offlineOnlyCount)
+                            .tag(SidebarDestination.offlineOnly)
+                    }
+
+                    Label("All Files", systemImage: "doc.on.doc")
+                        .tag(SidebarDestination.allAttachmentsLibrary)
+                }
+
+                if state.accounts.count > 1 {
+                    Section("Accounts") {
+                        ForEach(state.accounts, id: \.self) { email in
+                            Label(email, systemImage: "person.crop.circle")
+                                .tag(SidebarDestination.account(email))
+                        }
+                    }
+                }
+
+                Section {
+                    ForEach(state.folders, id: \.self) { folder in
+                        Label(folder, systemImage: "folder")
+                            .tag(SidebarDestination.folder(folder))
+                    }
+                    Button {
+                        state.activeSheet = .newFolder
+                    } label: {
+                        Label("New Folder…", systemImage: "folder.badge.plus")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                } header: {
+                    Text("Folders")
+                }
+            }
+            .listStyle(.sidebar)
+
+            Divider()
+
+            // Calm Sync & Account Footer
+            VStack(alignment: .leading, spacing: 6) {
+                if state.isSyncing {
+                    ProgressView(value: state.syncProgressFraction)
+                        .progressViewStyle(.linear)
+                    HStack {
+                        Text(state.syncStatusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Cancel") { state.cancelSync() }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Button {
+                            state.startCheckAndSync()
+                        } label: {
+                            Label(state.allSessions.isEmpty ? "Sync Chats" : "Sync", systemImage: "arrow.triangle.2.circlepath")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.regular)
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            state.activeSheet = .signIn
+                        } label: {
+                            Image(systemName: "person.badge.key")
+                        }
+                        .help(state.activeAccountEmail.map { "Signed in as \($0) — switch or manage sign-in" } ?? "Sign in with \(BrowserAuth.systemDefaultBrowserName())")
+                    }
+                    if !state.syncStatusText.isEmpty {
+                        Text(state.syncStatusText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            .padding(10)
+        }
+    }
+
+    // MARK: Column 2 — Session List + Calendar Time Travel (or Global Files View)
+
+    @ViewBuilder
+    private var middleColumn: some View {
+        if state.sidebarSelection == .allAttachmentsLibrary {
+            GlobalAttachmentsListView(state: state)
+        } else {
+            VStack(spacing: 0) {
+                // Time-Travel & Count Header Bar
+                HStack(spacing: 8) {
+                    Button {
+                        state.showCalendarPopover.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: state.timeTravelDate == nil ? "calendar" : "clock.arrow.circlepath")
+                            Text(state.timeTravelDate.map { $0.formatted(date: .abbreviated, time: .omitted) } ?? "Any Day")
+                        }
+                        .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(state.timeTravelDate == nil ? nil : .accentColor)
+                    .popover(isPresented: $state.showCalendarPopover, arrowEdge: .bottom) {
+                        TimeTravelCalendarPopover(state: state)
+                    }
+
+                    if state.timeTravelDate != nil {
+                        Button {
+                            state.timeTravelDate = nil
+                            state.inspectedRevision = nil
+                            if let active = state.activeSessionId {
+                                state.reloadActiveConversation(chatId: active)
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Return to Today")
+                    }
+
+                    Spacer()
+
+                    Text("\(state.displayedSessions.count) chat\(state.displayedSessions.count == 1 ? "" : "s")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                Divider()
+
+                if state.displayedSessions.isEmpty {
+                    ContentUnavailableView {
+                        Label(state.searchQuery.isEmpty ? "No Conversations Here" : "No Matches",
+                              systemImage: state.searchQuery.isEmpty ? "tray" : "magnifyingglass")
+                    } description: {
+                        Text(state.searchQuery.isEmpty
+                             ? (state.timeTravelDate != nil ? "No conversations recorded on that date." : "Sync your Z.ai account to keep a complete offline archive on this Mac.")
+                             : "Try searching by topic, a phrase inside an attached PDF, or another date.")
+                    }
+                } else {
+                    let searchLookup = Dictionary(uniqueKeysWithValues: state.searchResults.map { ($0.chatId, $0) })
+                    List(selection: $state.selectedSessionIds) {
+                        ForEach(state.displayedSessions) { session in
+                            SessionRowView(
+                                session: session,
+                                searchHit: searchLookup[session.id],
+                                scale: state.textScaleMultiplier
+                            )
+                            .tag(session.id)
+                            .contextMenu {
+                                sessionContextMenu(for: session)
+                            }
+                        }
+                    }
+                    .listStyle(.inset)
+                    .onChange(of: state.selectedSessionIds) { _, newSelection in
+                        if newSelection.count == 1, let only = newSelection.first, only != state.activeSessionId {
+                            if let day = state.timeTravelDate {
+                                let match = state.vault.timeTravelSessions(on: day, mode: state.timeTravelMode)
+                                    .first(where: { $0.session.id == only })
+                                state.selectSession(only, jumpToNode: match?.jumpToNodeId, revision: match?.revisionAtDay)
+                            } else if let hit = searchLookup[only] {
+                                state.selectSession(only, jumpToNode: hit.matchedNodeId)
+                            } else {
+                                state.selectSession(only)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sessionContextMenu(for session: ChatSessionSummary) -> some View {
+        Button(session.isPinned ? "Remove from Favorites" : "Add to Favorites") {
+            state.vault.updateSessionOrganization(chatId: session.id, isPinned: !session.isPinned)
+            state.reloadVaultMetadata()
+        }
+
+        Menu("Move to Folder") {
+            Button("None") {
+                state.vault.updateSessionOrganization(chatId: session.id, folderName: .some(nil))
+                state.reloadVaultMetadata()
+            }
+            Divider()
+            ForEach(state.folders, id: \.self) { folder in
+                Button(folder) {
+                    state.vault.updateSessionOrganization(chatId: session.id, folderName: .some(folder))
+                    state.reloadVaultMetadata()
+                }
+            }
+            Divider()
+            Button("New Folder…") { state.activeSheet = .newFolder }
+        }
+
+        Divider()
+
+        Button("Compact Selected (\(max(1, state.selectedSessionIds.count)))…") {
+            let targets = state.selectedSessionIds.contains(session.id)
+                ? state.allSessions.filter { state.selectedSessionIds.contains($0.id) }
+                : [session]
+            state.activeSheet = .compact(targets)
+        }
+
+        Button("Open on chat.z.ai") {
+            if let url = URL(string: "https://chat.z.ai/c/\(session.id)") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    // MARK: Column 3 — Conversation Detail Canvas (or First-Launch Welcome)
+
+    @ViewBuilder
+    private var detailColumn: some View {
+        if state.allSessions.isEmpty {
+            FirstLaunchWelcomeView(state: state)
+        } else if let chatId = state.activeSessionId, let session = state.vault.fetchSession(id: chatId) {
+            ConversationCanvasView(state: state, session: session)
+        } else {
+            ContentUnavailableView("Select a Conversation", systemImage: "bubble.left.and.text.bubble.right",
+                                   description: Text("Pick any conversation on the left, travel to any date, or search by keyword or meaning."))
+        }
+    }
+}
+
+// MARK: - First-Launch Calm Welcome View
+
+private struct FirstLaunchWelcomeView: View {
+    @Bindable var state: WorkspaceAppState
+    @ViewState private var showPrivacyPopover = false
+
+    var body: some View {
+        VStack(spacing: 22) {
+            Image(systemName: "externaldrive.fill.badge.checkmark")
+                .font(.system(size: 52))
+                .foregroundStyle(.tint)
+
+            VStack(spacing: 8) {
+                Text("Your Z.ai Conversation Vault")
+                    .font(.largeTitle.bold())
+                Text("Keep every conversation and attachment safe offline on this Mac — search by meaning, browse any past day, and ask follow-up questions anytime.")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 540)
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    state.startCheckAndSync()
+                } label: {
+                    Label("Bring In My Chats", systemImage: "arrow.down.circle.fill")
+                        .font(.headline)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
+                Button("Sign In with \(BrowserAuth.systemDefaultBrowserName())…") {
+                    state.activeSheet = .signIn
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            }
+
+            Button {
+                showPrivacyPopover.toggle()
+            } label: {
+                Label("Read-only to chat.z.ai · Everything stays on this Mac", systemImage: "checkmark.shield.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showPrivacyPopover) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("How Your Privacy Is Protected")
+                        .font(.headline)
+                    Text("• Read-only sync: never deletes or alters your Z.ai account.\n• Local SQLite + SHA-256 verified snapshots in Documents/Z.ai Backups.\n• Semantic search, OCR, and Apple AI run 100% on this Mac.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(16)
+                .frame(width: 360)
+            }
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Session Row View
+
+private struct SessionRowView: View {
+    let session: ChatSessionSummary
+    let searchHit: SearchResultItem?
+    let scale: Double
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if session.isPinned {
+                    Image(systemName: "star.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.yellow)
+                }
+                Text(session.title)
+                    .font(.system(size: 13.5 * scale, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if session.updatedAtMs > 0 {
+                    Text(session.updatedDate, style: .date)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            if let hit = searchHit {
+                HStack(spacing: 5) {
+                    Text(hit.matchSource.rawValue)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                    Text(hit.snippet)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text("\(session.messageCount) msgs")
+                if session.revisionCount > 1 {
+                    Label("v\(session.revisionCount)", systemImage: "clock.arrow.circlepath")
+                }
+                if session.missingAttachmentCount > 0 {
+                    Label("\(session.missingAttachmentCount) missing", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                } else if session.savedAttachmentCount > 0 {
+                    Label("\(session.savedAttachmentCount)", systemImage: "paperclip")
+                }
+                if session.onlineState == .offlineOnly {
+                    Text("Offline Copy")
+                        .foregroundStyle(.green)
+                } else if session.onlineState == .localExtended {
+                    Text("Continued")
+                        .foregroundStyle(.blue)
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+// MARK: - Calendar Time-Travel Popover
+
+private struct TimeTravelCalendarPopover: View {
+    @Bindable var state: WorkspaceAppState
+    @ViewState private var pickerDate: Date = Date()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Travel Back in Time", systemImage: "clock.arrow.circlepath")
+                    .font(.headline)
+                Spacer()
+                if state.timeTravelDate != nil {
+                    Button("Today") {
+                        state.timeTravelDate = nil
+                        state.inspectedRevision = nil
+                        state.showCalendarPopover = false
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            Picker("Mode", selection: $state.timeTravelMode) {
+                ForEach(TimeTravelMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            Text(state.timeTravelMode == .onThisDay
+                 ? "Shows every conversation with messages on the selected date and jumps right to that day."
+                 : "Reconstructs your vault and each conversation's exact version as saved on that date.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            DatePicker(
+                "Select Date",
+                selection: $pickerDate,
+                in: ...Date(),
+                displayedComponents: [.date]
+            )
+            .datePickerStyle(.graphical)
+            .labelsHidden()
+            .onChange(of: pickerDate) { _, newDate in
+                state.timeTravelDate = newDate
+            }
+
+            HStack {
+                Button("Show \(pickerDate.formatted(date: .abbreviated, time: .omitted))") {
+                    state.timeTravelDate = pickerDate
+                    state.showCalendarPopover = false
+                }
+                .buttonStyle(.borderedProminent)
+                Spacer()
+                let activeCount = state.vault.activeDays().count
+                Text("\(activeCount) active day\(activeCount == 1 ? "" : "s") indexed")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(width: 320)
+        .onAppear {
+            if let existing = state.timeTravelDate { pickerDate = existing }
+        }
+    }
+}
+
+// MARK: - Conversation Detail Canvas
+
+private struct ConversationCanvasView: View {
+    @Bindable var state: WorkspaceAppState
+    let session: ChatSessionSummary
+
+    private var activeRevisionForDiff: ChatRevision? {
+        state.inspectedRevision ?? state.currentRevisions.first
+    }
+
+    private var diffBadges: [String: TurnDiffBadge] {
+        guard let rev = activeRevisionForDiff else { return [:] }
+        return state.vault.diffBadges(for: session.id, revision: rev, allNodes: state.currentNodeDAG)
+    }
+
+    private var providerContributors: [(name: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        for m in state.currentMessages where !m.isUser {
+            let key = ProviderIdentityStyle.shortProviderName(m.modelOrProvider)
+            if counts[key] == nil { order.append(key) }
+            counts[key, default: 0] += 1
+        }
+        return order.map { ($0, counts[$0] ?? 0) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Multi-Provider Speaker Legend Bar (shown whenever 2+ AI providers contributed to this thread!)
+            if providerContributors.count > 1 {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.2.wave.2")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("Speakers in this chat:")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(providerContributors, id: \.name) { item in
+                        let color = ProviderIdentityStyle.tint(for: item.name)
+                        HStack(spacing: 4) {
+                            Circle().fill(color).frame(width: 7, height: 7)
+                            Text("\(item.name) (\(item.count))")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(color)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(color.opacity(0.12), in: Capsule())
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.03))
+                Divider()
+            }
+
+            // Revision / Time-Travel Banner
+            if let rev = state.inspectedRevision {
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Viewing version from \(rev.capturedDate.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.callout.weight(.semibold))
+                        Text(rev.summaryLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("Highlight changes", isOn: $state.showChangeDiffs)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                    Button("Return to Latest") {
+                        state.inspectedRevision = nil
+                        state.reloadActiveConversation(chatId: session.id)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.10))
+                Divider()
+            }
+
+            // Missing Attachments / Replyless Repair Banner
+            if session.missingAttachmentCount > 0 || session.isReplyless {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(session.isReplyless
+                         ? "Saved by an older version without assistant replies."
+                         : "\(session.missingAttachmentCount) attachment\(session.missingAttachmentCount == 1 ? "" : "s") missing offline — inspect in Files (⌥⌘I) to retry or link a local copy.")
+                        .font(.callout)
+                    Spacer()
+                    Button("Open Files Inspector") {
+                        state.inspectorTab = .files
+                        state.showInspector = true
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.yellow.opacity(0.10))
+                Divider()
+            }
+
+            // Scrollable Message Stream
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 14) {
+                        ForEach(state.currentMessages) { message in
+                            MessageBubbleView(
+                                state: state,
+                                message: message,
+                                badge: diffBadges[message.nodeId] ?? .unchanged,
+                                showDiffHighlight: state.showChangeDiffs && (state.currentRevisions.count > 1 || state.inspectedRevision != nil)
+                            )
+                            .id(message.nodeId)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 18)
+                }
+                .textSelection(.enabled)
+                .onChange(of: state.scrollToNodeId) { _, target in
+                    if let target {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(target, anchor: .center)
+                        }
+                        state.scrollToNodeId = nil
+                    }
+                }
+            }
+
+            Divider()
+
+            // Unified Follow-Up & Voice Conversation Bar
+            FollowUpComposerBar(state: state, session: session)
+        }
+        .navigationTitle(session.title)
+        .navigationSubtitle("\(state.currentMessages.count) messages · \(session.savedAttachmentCount) saved files\(session.revisionCount > 1 ? " · \(session.revisionCount) versions" : "")")
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    if let url = URL(string: "https://chat.z.ai/c/\(session.id)") {
+                        NSWorkspace.shared.open(url)
+                    }
+                } label: {
+                    Label("Open Online", systemImage: "arrow.up.right.square")
+                }
+                .help("Open this chat on chat.z.ai in \(BrowserAuth.systemDefaultBrowserName())")
+
+                Button {
+                    state.activeSheet = .cherryPickWorkbench
+                } label: {
+                    Label(
+                        state.cherryPickBasket.isEmpty ? "Cherry-Pick" : "Picked (\(state.cherryPickBasket.count))",
+                        systemImage: state.cherryPickBasket.isEmpty ? "tray.and.arrow.down" : "tray.full.fill"
+                    )
+                }
+                .tint(state.cherryPickBasket.isEmpty ? nil : .accentColor)
+                .help("Combine hand-picked messages, code, photos, and PDFs from any conversations and ask any AI (⇧⌘B)")
+
+                Button {
+                    state.activeSheet = .compact([session])
+                } label: {
+                    Label("Compact Chat", systemImage: "arrow.down.right.and.arrow.up.left")
+                }
+                .help("Shrink this conversation to save tokens for faster, sharper follow-ups")
+
+                Button {
+                    state.activeSheet = .phoneCompanion
+                } label: {
+                    Label("Phone Voice", systemImage: "iphone.radiowaves.left.and.right")
+                }
+                .help("Talk to your conversations from your phone (QR companion or phone call)")
+
+                Button {
+                    state.showInspector.toggle()
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.right")
+                }
+                .help("Show or hide Files, Version History, and Chat Info (⌥⌘I)")
+            }
+        }
+    }
+}
+
+// MARK: - Message Bubble View (Selectable, Monospace Code, Diffs, Branch Switcher, Quick Look)
+
+private struct MessageBubbleView: View {
+    @Bindable var state: WorkspaceAppState
+    let message: MessageNode
+    let badge: TurnDiffBadge
+    let showDiffHighlight: Bool
+    @ViewState private var showPreviousEdit = false
+    @ViewState private var copiedCodeIndex: Int? = nil
+
+    var body: some View {
+        HStack {
+            if message.isUser { Spacer(minLength: 48) }
+
+            VStack(alignment: .leading, spacing: 8) {
+                // Header: Color-Coded Provider Pill, Timestamp, Diff Pills & `< 2 of 3 >` Branch Switcher
+                HStack(spacing: 8) {
+                    if message.isUser {
+                        Label("You", systemImage: headerIcon)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    } else {
+                        let pColor = ProviderIdentityStyle.tint(for: message.modelOrProvider)
+                        HStack(spacing: 4) {
+                            Image(systemName: headerIcon)
+                            Text(message.modelOrProvider)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(pColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(pColor)
+                    }
+
+                    if let dt = message.date {
+                        Text(dt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    if showDiffHighlight {
+                        diffPillView
+                    } else if case .alternateBranch(let idx, let total, let siblings) = badge {
+                        branchSwitcher(index: idx, total: total, siblings: siblings)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    // Second Opinion (Cross-Provider Peer Review) on any Assistant Reply
+                    if !message.isUser {
+                        Button {
+                            if let sess = state.vault.fetchSession(id: message.chatId) {
+                                state.openPeerReview(for: message, in: sess)
+                            }
+                        } label: {
+                            Label("Second Opinion", systemImage: "checkmark.bubble")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("Have another AI provider review, fact-check, or improve this response")
+                    }
+
+                    // One-Click Cherry-Pick Toggle
+                    let picked = state.isMessageInBasket(message.nodeId)
+                    Button {
+                        let title = state.vault.fetchSession(id: message.chatId)?.title ?? "Conversation"
+                        state.toggleMessageInBasket(message, chatTitle: title)
+                    } label: {
+                        Label(picked ? "Picked" : "Pick", systemImage: picked ? "checkmark.circle.fill" : "plus.circle")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(picked ? Color.accentColor : Color.secondary)
+                    .help(picked ? "Remove this turn from your Cherry-Pick Basket" : "Add this turn to your Cherry-Pick Basket to ask any AI")
+
+                    Menu {
+                        Button(picked ? "Remove from Cherry-Pick Basket" : "Add Turn to Cherry-Pick Basket") {
+                            let title = state.vault.fetchSession(id: message.chatId)?.title ?? "Conversation"
+                            state.toggleMessageInBasket(message, chatTitle: title)
+                        }
+                        if !message.isUser {
+                            Button("Review Response with Another AI…") {
+                                if let sess = state.vault.fetchSession(id: message.chatId) {
+                                    state.openPeerReview(for: message, in: sess)
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("Continue Conversation From Here") {
+                            state.branchFromNode = message
+                        }
+                        Button("Copy Message Text") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(message.text, forType: .string)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .frame(width: 20)
+                }
+
+                // Previous Edited Text Disclosure (When Viewing Diffs)
+                if showPreviousEdit, case .edited(let previousText) = badge {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Previous version:")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text(previousText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                // Assistant Reasoning Disclosure
+                if !message.thinking.isEmpty {
+                    DisclosureGroup("Model reasoning (\(message.thinking.count) chars)") {
+                        Text(message.thinking.prefix(3_000))
+                            .font(.system(size: 12.5 * state.textScaleMultiplier))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                // Segmented Markdown Body + Monospace Code Fences
+                segmentsView
+
+                if !message.toolsSummary.isEmpty {
+                    Label("Tools used: \(message.toolsSummary)", systemImage: "wrench.and.screwdriver")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                // Inline Attachments
+                if !message.attachments.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(message.attachments) { att in
+                            InlineAttachmentCard(state: state, attachment: att)
+                        }
+                    }
+                }
+
+                // Provider & Cherry-Picked Context Provenance Annotations ("Who said what & based on which pieces")
+                if !message.isUser, let provenance = message.provenance, !provenance.sources.isEmpty {
+                    ProvenanceAttributionCard(state: state, provenance: provenance)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: 760, alignment: .leading)
+            .background(bubbleBackground, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(bubbleBorderColor, lineWidth: 1)
+            )
+
+            if !message.isUser { Spacer(minLength: 48) }
+        }
+    }
+
+    @ViewBuilder
+    private var segmentsView: some View {
+        let segments = ConversationCompactor.splitMarkdownSegments(message.text)
+        ForEach(segments.indices, id: \.self) { idx in
+            let seg = segments[idx]
+            if seg.isCode {
+                codeSegmentCard(idx: idx, language: seg.language, code: seg.text)
+            } else {
+                Text(seg.text)
+                    .font(.system(size: 14.5 * state.textScaleMultiplier))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func codeSegmentCard(idx: Int, language: String, code: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(language.isEmpty ? "code" : language)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    let title = state.vault.fetchSession(id: message.chatId)?.title ?? "Conversation"
+                    state.addCodeSnippetToBasket(
+                        chatId: message.chatId,
+                        chatTitle: title,
+                        nodeId: message.nodeId,
+                        language: language,
+                        code: code
+                    )
+                } label: {
+                    Label("Pick", systemImage: "plus.circle")
+                        .font(.caption2)
+                }
+                .buttonStyle(.borderless)
+                .help("Add this code block to your Cherry-Pick Basket")
+
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                    copiedCodeIndex = idx
+                } label: {
+                    Label(copiedCodeIndex == idx ? "Copied" : "Copy",
+                          systemImage: copiedCodeIndex == idx ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.primary.opacity(0.05))
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(code)
+                    .font(.system(size: 12.5 * state.textScaleMultiplier, design: .monospaced))
+                    .padding(10)
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor).opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    private var headerIcon: String {
+        switch message.origin {
+        case .voiceTurn, .phoneCall: return "waveform"
+        case .peerReview: return "checkmark.seal.fill"
+        case .cherryPickSynthesis: return "tray.full.fill"
+        case .localFollowUp: return message.isUser ? "person.fill" : "sparkles"
+        case .zaiSync: return message.isUser ? "person" : "cpu"
+        }
+    }
+
+    private var bubbleBackground: Color {
+        if message.isUser {
+            return Color.accentColor.opacity(0.11)
+        }
+        return Color(nsColor: .controlBackgroundColor)
+    }
+
+    private var bubbleBorderColor: Color {
+        if showDiffHighlight {
+            switch badge {
+            case .addedInRevision: return Color.green.opacity(0.45)
+            case .edited: return Color.orange.opacity(0.45)
+            default: break
+            }
+        }
+        return Color.primary.opacity(0.09)
+    }
+
+    @ViewBuilder
+    private var diffPillView: some View {
+        switch badge {
+        case .addedInRevision:
+            Text("New")
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Color.green.opacity(0.18), in: Capsule())
+                .foregroundStyle(.green)
+        case .edited:
+            Button {
+                showPreviousEdit.toggle()
+            } label: {
+                Text(showPreviousEdit ? "Hide previous" : "Edited · View previous")
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.orange)
+            }
+            .buttonStyle(.plain)
+        case .alternateBranch(let idx, let total, let siblings):
+            branchSwitcher(index: idx, total: total, siblings: siblings)
+        case .unchanged:
+            EmptyView()
+        }
+    }
+
+    private func branchSwitcher(index: Int, total: Int, siblings: [String]) -> some View {
+        HStack(spacing: 3) {
+            Button {
+                let prev = siblings[max(0, index - 2)]
+                try? state.vault.switchActiveBranch(chatId: message.chatId, targetNodeId: prev)
+                state.reloadVaultMetadata()
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .disabled(index <= 1)
+            Text("\(index)/\(total)")
+            Button {
+                let next = siblings[min(siblings.count - 1, index)]
+                try? state.vault.switchActiveBranch(chatId: message.chatId, targetNodeId: next)
+                state.reloadVaultMetadata()
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .disabled(index >= total)
+        }
+        .font(.caption2.monospacedDigit())
+        .buttonStyle(.plain)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .help("Switch between regenerated replies or follow-up branches")
+    }
+}
+
+// MARK: - Inline Attachment Card (Async Thumbnail, Audio Player, Quick Look)
+
+private struct InlineAttachmentCard: View {
+    @Bindable var state: WorkspaceAppState
+    let attachment: AttachmentRecord
+    @ViewState private var thumbnail: NSImage? = nil
+    @ViewState private var audioPlayer: AVAudioPlayer? = nil
+    @ViewState private var isPlayingAudio = false
+
+    private var fileURL: URL? {
+        let snap = state.vault.fetchSession(id: attachment.chatId)?.latestSnapshotFolder
+        return attachment.resolvedFileURL(backupRoot: state.vault.backupRootURL, snapshotFolder: snap)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if attachment.category == .image, let thumbnail, let url = fileURL {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 360, maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .onTapGesture {
+                        state.quickLookURL = url
+                    }
+                    .help("Click to preview in Quick Look")
+            }
+
+            HStack(spacing: 10) {
+                Image(systemName: iconForCategory(attachment.category))
+                    .foregroundStyle(attachment.isAvailableOffline ? Color.accentColor : Color.orange)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(attachment.name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        let bytes = max(attachment.actualSize, attachment.declaredSize)
+                        if bytes > 0 {
+                            Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                        }
+                        Text(attachment.isAvailableOffline ? "On This Mac" : "Missing Offline")
+                            .foregroundStyle(attachment.isAvailableOffline ? .green : .orange)
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 8)
+
+                if let url = fileURL {
+                    if attachment.category == .audio {
+                        Button {
+                            toggleAudio(url: url)
+                        } label: {
+                            Image(systemName: isPlayingAudio ? "stop.circle.fill" : "play.circle.fill")
+                                .font(.title3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button("Preview") {
+                        state.quickLookURL = url
+                    }
+                    .controlSize(.small)
+
+                    let attPicked = state.isAttachmentInBasket(attachment.id)
+                    Button {
+                        state.toggleAttachmentInBasket(attachment)
+                    } label: {
+                        Label(attPicked ? "Picked" : "Pick", systemImage: attPicked ? "checkmark.circle.fill" : "plus.circle")
+                    }
+                    .controlSize(.small)
+                    .help("Add this photo/PDF/file to your Cherry-Pick Basket")
+
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .controlSize(.small)
+                    .help("Show in Finder")
+                } else {
+                    Button("Retry") {
+                        state.retryAttachment(attachment)
+                    }
+                    .controlSize(.small)
+                    Button("Link File…") {
+                        state.linkLocalFileForAttachment(attachment)
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .task(id: fileURL) {
+            if attachment.category == .image, let url = fileURL {
+                thumbnail = await AsyncThumbnailCache.shared.thumbnail(for: url, maxPixelSize: 720)
+            }
+        }
+    }
+
+    private func toggleAudio(url: URL) {
+        if isPlayingAudio {
+            audioPlayer?.stop()
+            isPlayingAudio = false
+            return
+        }
+        if let player = try? AVAudioPlayer(contentsOf: url) {
+            audioPlayer = player
+            player.play()
+            isPlayingAudio = true
+        }
+    }
+
+    private func iconForCategory(_ cat: AttachmentCategory) -> String {
+        switch cat {
+        case .image: return "photo"
+        case .document: return "doc.richtext"
+        case .spreadsheet: return "tablecells"
+        case .archive: return "doc.zipper"
+        case .audio: return "waveform"
+        case .code: return "chevron.left.forwardslash.chevron.right"
+        case .all, .other: return "doc"
+        }
+    }
+}
+
+// MARK: - Unified Bottom Follow-Up & Voice Conversation Bar
+
+private struct FollowUpComposerBar: View {
+    @Bindable var state: WorkspaceAppState
+    let session: ChatSessionSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Cherry-Pick Basket Ready Strip
+            if !state.cherryPickBasket.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "tray.full.fill")
+                        .foregroundStyle(.tint)
+                    Text("\(state.cherryPickBasket.count) piece\(state.cherryPickBasket.count == 1 ? "" : "s") cherry-picked across your chats")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Button("Ask Any AI…") {
+                        state.activeSheet = .cherryPickWorkbench
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    Button("Clear") {
+                        state.cherryPickBasket.removeAll()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            // Active Live Voice Pill
+            if state.voice.isActive {
+                HStack(spacing: 12) {
+                    Image(systemName: state.voice.state == .speaking ? "speaker.wave.3.fill" : "waveform.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.tint)
+                        .symbolEffect(.pulse, isActive: state.voice.state == .listening || state.voice.state == .speaking)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(voiceHeadline)
+                            .font(.callout.weight(.semibold))
+                        Text(state.voice.liveTranscript.isEmpty
+                             ? "Speak naturally — pausing sends your question; speaking interrupts playback."
+                             : state.voice.liveTranscript)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+
+                    Spacer()
+
+                    if !state.voice.liveTranscript.isEmpty && state.voice.state == .listening {
+                        Button("Send Now") {
+                            state.voice.sendCurrentTranscriptNow()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                    }
+
+                    Button {
+                        state.voice.toggleMute()
+                    } label: {
+                        Image(systemName: state.voice.isMuted ? "mic.slash.fill" : "mic.fill")
+                    }
+                    .controlSize(.small)
+
+                    Button("End Voice") {
+                        state.voice.stopVoiceConversation()
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            // "Continue From Earlier Message" Indicator
+            if let branchNode = state.branchFromNode {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.branch")
+                        .foregroundStyle(.tint)
+                    Text("Branching from earlier turn: \"\(branchNode.text.prefix(60))…\"")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Use Latest Turn") {
+                        state.branchFromNode = nil
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                }
+            }
+
+            // Attached Local Follow-Up Files
+            if !state.attachedFollowUpFiles.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(state.attachedFollowUpFiles, id: \.path) { url in
+                            HStack(spacing: 4) {
+                                Image(systemName: "paperclip")
+                                Text(url.lastPathComponent)
+                                Button {
+                                    state.attachedFollowUpFiles.removeAll { $0 == url }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .font(.caption)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                        }
+                    }
+                }
+            }
+
+            if let err = state.followUpError {
+                HStack {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Dismiss") { state.followUpError = nil }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                }
+            }
+
+            // Main Input Row
+            HStack(alignment: .bottom, spacing: 8) {
+                Button {
+                    pickLocalAttachment()
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.title3)
+                }
+                .buttonStyle(.plain)
+                .help("Attach a local file from this Mac to include in your follow-up")
+
+                TextField("Ask a follow-up question about \"\(session.title)\"…", text: $state.followUpDraft, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        if !NSEvent.modifierFlags.contains(.shift) {
+                            Task { _ = await state.sendFollowUpQuestion() }
+                        }
+                    }
+
+                // Provider Selector Pill
+                Picker("", selection: $state.providerSettings.preferredProvider) {
+                    ForEach(FollowUpProviderKind.allCases) { p in
+                        Text(p.rawValue).tag(p)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 185)
+                .onChange(of: state.providerSettings.preferredProvider) { _, _ in
+                    LocalSecretVault.saveProviderSettings(state.providerSettings)
+                }
+
+                // Native Voice Button
+                Button {
+                    if state.voice.isActive {
+                        state.voice.stopVoiceConversation()
+                    } else {
+                        Task {
+                            await state.voice.startVoiceConversation(chatId: session.id) { spoken in
+                                await state.sendFollowUpQuestion(spoken, origin: .voiceTurn)
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: state.voice.isActive ? "waveform.circle.fill" : "mic")
+                }
+                .buttonStyle(.bordered)
+                .help("Start a hands-free voice conversation on this chat")
+
+                // Send Button
+                Button {
+                    Task { _ = await state.sendFollowUpQuestion() }
+                } label: {
+                    if state.isAskingFollowUp {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.title3)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.isAskingFollowUp || state.followUpDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    private var voiceHeadline: String {
+        switch state.voice.state {
+        case .idle: return "Voice idle"
+        case .listening: return state.voice.isMuted ? "Microphone muted" : "Listening…"
+        case .thinking: return "Thinking (\(state.providerSettings.preferredProvider.badgeName))…"
+        case .speaking: return "Speaking (\(state.providerSettings.preferredProvider.badgeName))…"
+        case .error(let msg): return msg
+        }
+    }
+
+    private func pickLocalAttachment() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK {
+            state.attachedFollowUpFiles.append(contentsOf: panel.urls)
+        }
+    }
+}
+
+// MARK: - Provider Visual Identity & Interactive Provenance Attribution Card
+
+enum ProviderIdentityStyle {
+    static func shortProviderName(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("claude") || lower.contains("anthropic") { return "Claude" }
+        if lower.contains("openai") || lower.contains("gpt") { return "ChatGPT" }
+        if lower.contains("gemini") { return "Gemini" }
+        if lower.contains("mac ai") || lower.contains("on-device") { return "On-Device Mac AI" }
+        if lower.contains("local (") || lower.contains("ollama") { return "Local Model" }
+        if lower.contains("glm") || lower.contains("z.ai") { return "Z.ai GLM" }
+        return raw.isEmpty ? "AI" : raw
+    }
+
+    static func tint(for raw: String) -> Color {
+        let lower = raw.lowercased()
+        if lower.contains("claude") || lower.contains("anthropic") { return .orange }
+        if lower.contains("openai") || lower.contains("gpt") { return .teal }
+        if lower.contains("gemini") { return .blue }
+        if lower.contains("mac ai") || lower.contains("on-device") { return .purple }
+        if lower.contains("local (") || lower.contains("ollama") { return .mint }
+        return .indigo
+    }
+}
+
+struct ProvenanceAttributionCard: View {
+    @Bindable var state: WorkspaceAppState
+    let provenance: ResponseProvenance
+    @ViewState private var inspectedSource: ContextSourceRef? = nil
+    @ViewState private var showClaimBreakdown: Bool = false
+
+    var body: some View {
+        let providerTint = ProviderIdentityStyle.tint(for: provenance.providerName)
+        VStack(alignment: .leading, spacing: 7) {
+            // Summary Attribution Line
+            HStack(spacing: 6) {
+                Image(systemName: provenance.reviewedProvider != nil ? "checkmark.seal.fill" : "link.badge.plus")
+                    .foregroundStyle(providerTint)
+                if let reviewed = provenance.reviewedProvider {
+                    Text("\(provenance.providerName) reviewed \(reviewed)\(provenance.reviewFocus.map { " (\($0))" } ?? "") · using \(provenance.sources.count) source piece\(provenance.sources.count == 1 ? "" : "s"):")
+                        .font(.caption.weight(.semibold))
+                } else {
+                    Text("Said by \(provenance.providerName) · based on \(provenance.sources.count) provided piece\(provenance.sources.count == 1 ? "" : "s"):")
+                        .font(.caption.weight(.semibold))
+                }
+                Spacer()
+            }
+
+            // Clickable Source Tag Chips ([S1], [F1], [R1]...)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(provenance.sources) { src in
+                        Button {
+                            inspectedSource = src
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("[\(src.tag)]")
+                                    .font(.caption2.monospaced().bold())
+                                    .foregroundStyle(providerTint)
+                                Image(systemName: iconForSourceKind(src.kind))
+                                    .font(.caption2)
+                                Text("\(src.label) · \(src.originSpeaker)")
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(providerTint.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to see exact excerpt or open source")
+                    }
+                }
+            }
+            .popover(item: $inspectedSource) { src in
+                sourceDetailPopover(src)
+            }
+
+            // Per-Statement Claim-to-Source Mapping Disclosure
+            if !provenance.attributions.isEmpty {
+                DisclosureGroup(
+                    "What came from which piece (\(provenance.attributions.count) grounded point\(provenance.attributions.count == 1 ? "" : "s"))",
+                    isExpanded: $showClaimBreakdown
+                ) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(provenance.attributions) { attr in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(attr.citedTags.map { "[\($0)]" }.joined(separator: " "))
+                                    .font(.caption2.monospaced().bold())
+                                    .foregroundStyle(providerTint)
+                                    .frame(minWidth: 38, alignment: .leading)
+                                Text(attr.statementPreview)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(providerTint.opacity(0.22), lineWidth: 1))
+    }
+
+    private func iconForSourceKind(_ kind: ContextSourceKind) -> String {
+        switch kind {
+        case .conversationSection: return "quote.bubble"
+        case .codeSnippet: return "chevron.left.forwardslash.chevron.right"
+        case .photo: return "photo"
+        case .pdf: return "doc.richtext"
+        case .file: return "doc"
+        case .reviewedResponse: return "checkmark.bubble"
+        }
+    }
+
+    private func sourceDetailPopover(_ src: ContextSourceRef) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("[\(src.tag)] \(src.kind.rawValue)")
+                    .font(.caption.monospaced().bold())
+                    .foregroundStyle(.tint)
+                Spacer()
+                Text("Said / Provided by: \(src.originSpeaker)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(src.label)
+                .font(.headline)
+
+            if !src.excerptPreview.isEmpty {
+                ScrollView {
+                    Text(src.excerptPreview)
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 140)
+                .padding(8)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            HStack {
+                if let chatId = src.sourceChatId, !chatId.isEmpty, state.vault.fetchSession(id: chatId) != nil {
+                    Button("Jump to Source Conversation") {
+                        inspectedSource = nil
+                        state.selectSession(chatId, jumpToNode: src.sourceNodeId)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                if let filePath = src.localFilePath, FileManager.default.fileExists(atPath: filePath) {
+                    Button("Preview File in Quick Look") {
+                        inspectedSource = nil
+                        state.quickLookURL = URL(fileURLWithPath: filePath)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Spacer()
+            }
+        }
+        .padding(14)
+        .frame(width: 390)
+    }
+}
+
+// MARK: - Global Attachments Library View (Middle Column when "All Files" Selected)
+
+private struct GlobalAttachmentsListView: View {
+    @Bindable var state: WorkspaceAppState
+    @ViewState private var categoryFilter: AttachmentCategory = .all
+    @ViewState private var onlyMissing: Bool = false
+
+    private var filteredAttachments: [AttachmentRecord] {
+        var list = state.vault.fetchAttachments()
+        if categoryFilter != .all {
+            list = list.filter { $0.category == categoryFilter }
+        }
+        if onlyMissing {
+            list = list.filter { !$0.isAvailableOffline }
+        }
+        let q = state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            list = list.filter {
+                $0.name.localizedCaseInsensitiveContains(q)
+                    || $0.chatTitle.localizedCaseInsensitiveContains(q)
+                    || ($0.extractedText?.localizedCaseInsensitiveContains(q) ?? false)
+            }
+        }
+        return list
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Picker("Type", selection: $categoryFilter) {
+                    ForEach(AttachmentCategory.allCases, id: \.self) { cat in
+                        Text(cat.rawValue).tag(cat)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+
+                Toggle("Missing only", isOn: $onlyMissing)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+            }
+            .padding(10)
+
+            Divider()
+
+            let items = filteredAttachments
+            if items.isEmpty {
+                ContentUnavailableView("No Matching Files", systemImage: "paperclip")
+            } else {
+                List(items) { att in
+                    Button {
+                        state.selectSession(att.chatId, jumpToNode: att.messageNodeId)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: att.isAvailableOffline ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(att.isAvailableOffline ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(att.name)
+                                    .font(.callout.weight(.medium))
+                                    .lineLimit(1)
+                                Text(att.chatTitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if let url = att.resolvedFileURL(
+                                backupRoot: state.vault.backupRootURL,
+                                snapshotFolder: state.vault.fetchSession(id: att.chatId)?.latestSnapshotFolder
+                            ) {
+                                Button {
+                                    state.quickLookURL = url
+                                } label: {
+                                    Image(systemName: "eye")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listStyle(.inset)
+            }
+        }
+    }
+}

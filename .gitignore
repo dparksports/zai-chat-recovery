@@ -10,5 +10,7 @@ windows-app/publish/
 desktop-app/bin/
 desktop-app/obj/
 desktop-app/publish/
+macos-app/.build/
+macos-app/dist/
 dist/
 desktop-app/screenshot.ps1
