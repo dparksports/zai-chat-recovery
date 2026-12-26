@@ -3,7 +3,7 @@
 # Local CI build, verification, and date-versioned release pipeline.
 # Builds and self-tests:
 #   1. Pure-Swift native macOS 26+ app  -> dist/ZaiChatRecovery-macos26-arm64.zip
-#   2. Cross-platform .NET 10 apps      -> dist/ZaiChatRecovery-{mac-arm64,mac-x64,windows-x64}.zip
+#   2. Cross-platform .NET 10 apps      -> dist/ZaiChatRecovery-windows-x64.zip
 #                                          dist/ZaiChatRecovery-linux-x64.tar.gz
 #   3. Python single-file CLI syntax & CLI parser check
 #
@@ -85,58 +85,22 @@ echo "==> [2/4] Building & self-testing pure-Swift macOS 26+ Vault..."
 "$REPO_ROOT/macos-app/build-app.sh" "$APP_VER"
 cp "$REPO_ROOT/macos-app/dist/ZaiChatRecovery-macos26-arm64.zip" "$DIST_DIR/"
 
-bundle_dotnet_mac() {
-    local rid="$1"
-    local suffix="$2"
-    local pub_dir="$STAGE_DIR/publish-${rid}"
-    local app_dir="$STAGE_DIR/bundle-${rid}/ZaiChatRecovery.app"
-
-    echo "==> [3/4] Publishing .NET 10 (${rid})..."
-    dotnet publish "$REPO_ROOT/desktop-app" -c Release -r "$rid" --self-contained -p:Version="$APP_VER" -o "$pub_dir" >/dev/null
-
-    if [ "$rid" = "osx-arm64" ] && [ "$(uname -m)" = "arm64" ]; then
-        echo "    Running .NET desktop verification suites on Apple Silicon..."
-        local code=0
-        "$pub_dir/ZaiChatRecovery" --selftest || code=$?
-        if [ "$code" -gt 2 ]; then
-            echo "    .NET --selftest failed with exit $code" >&2
-            exit 1
-        fi
-        "$pub_dir/ZaiChatRecovery" --save-selftest
-        "$pub_dir/ZaiChatRecovery" --brief-selftest
-        "$pub_dir/ZaiChatRecovery" --ui-smoke
+verify_dotnet_engine_locally() {
+    local pub_dir="$STAGE_DIR/dotnet-test-host"
+    echo "==> [3/4] Running .NET 10 engine & UI smoke tests on host..."
+    dotnet publish "$REPO_ROOT/desktop-app" -c Release --self-contained -p:Version="$APP_VER" -o "$pub_dir" >/dev/null
+    local code=0
+    "$pub_dir/ZaiChatRecovery" --selftest || code=$?
+    if [ "$code" -gt 2 ]; then
+        echo "    .NET --selftest failed with exit $code" >&2
+        exit 1
     fi
-
-    mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
-    cp -R "$pub_dir/." "$app_dir/Contents/MacOS/"
-    cp "$REPO_ROOT/assets/app.icns" "$app_dir/Contents/Resources/AppIcon.icns"
-    chmod +x "$app_dir/Contents/MacOS/ZaiChatRecovery"
-
-    cat > "$app_dir/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleExecutable</key><string>ZaiChatRecovery</string>
-  <key>CFBundleIdentifier</key><string>org.dpark.zai-chat-recovery</string>
-  <key>CFBundleName</key><string>Z.ai Chat Recovery</string>
-  <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${APP_VER}</string>
-  <key>CFBundleVersion</key><string>${APP_VER}</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-</dict>
-</plist>
-PLIST
-
-    codesign --force --deep --sign - "$app_dir"
-    codesign --verify --deep --strict "$app_dir"
-    ditto -c -k --keepParent "$app_dir" "$DIST_DIR/ZaiChatRecovery-${suffix}.zip"
+    "$pub_dir/ZaiChatRecovery" --save-selftest
+    "$pub_dir/ZaiChatRecovery" --brief-selftest
+    "$pub_dir/ZaiChatRecovery" --ui-smoke
 }
 
-bundle_dotnet_mac "osx-arm64" "mac-arm64"
-bundle_dotnet_mac "osx-x64" "mac-x64"
+verify_dotnet_engine_locally
 
 echo "==> [3/4] Publishing .NET 10 (win-x64)..."
 WIN_PUB="$STAGE_DIR/publish-win-x64"

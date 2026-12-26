@@ -50,11 +50,9 @@ Grab the file for your computer from [**Releases**](../../releases):
 
 | Download File | Best For | Built With |
 |---|---|---|
-| **`ZaiChatRecovery-macos26-arm64.zip`** | **Mac with Apple Silicon on macOS 26+** *(Recommended on modern Macs)* — Full Apple Human Interface Guidelines 3-pane Vault, Safari & default-browser login, multi-display screen capture (`⇧⌘2`), multi-camera studio (`⌥⌘C`), version diffs, Calendar Time Travel, hybrid meaning search, Cherry-Pick Workbench, Second-Opinion peer review with `[S1]`/`[F1]` provenance, On-Device Mac AI, and native Mac/Phone voice | **100% Pure Swift** (~1.3 MB, zero external packages, no paid Apple certificate needed) |
-| **`ZaiChatRecovery-mac-arm64.zip`** | Mac with Apple Silicon (M1/M2/M3/M4) on **macOS 11–15** | Cross-platform `.NET` app |
-| **`ZaiChatRecovery-mac-x64.zip`** | **Intel Mac** | Cross-platform `.NET` app |
-| **`ZaiChatRecovery-windows-x64.zip`** | **Windows 10 / 11** — unzip the folder and double-click `ZaiChatRecovery.exe` *(if Windows SmartScreen shows a blue prompt, click **More info → Run anyway**)* | Native `.NET` Windows build |
-| **`ZaiChatRecovery-linux-x64.tar.gz`** | **Ubuntu / Linux** (`x86_64`) — extract and launch `ZaiChatRecovery` | Self-contained Linux build |
+| **`ZaiChatRecovery-macos26-arm64.zip`** | **Mac (Apple Silicon, macOS 26+)** *(Latest Pure-Swift Vault)* — Apple HIG 3-pane workspace, Safari & default-browser login, multi-display screen capture (`⇧⌘2`), multi-camera studio (`⌥⌘C`), version diffs, Calendar Time Travel, hybrid meaning search, Cherry-Pick Workbench, Second-Opinion peer review with `[S1]`/`[F1]` provenance, On-Device Mac AI, and native Mac/Phone voice | **100% Pure Swift** (~1.6 MB, zero external packages, no paid Apple certificate needed) |
+| **`ZaiChatRecovery-windows-x64.zip`** | **Windows 10 / 11** — Core recovery, multi-browser sign-in, offline reading, missing-file repair, SHA-256 verification & handoff briefs *(unzip and run `ZaiChatRecovery.exe`; click **More info → Run anyway** if SmartScreen prompts)* | `.NET 10` Windows build *(classic recovery UI; macOS 26+ Vault features not yet ported)* |
+| **`ZaiChatRecovery-linux-x64.tar.gz`** | **Ubuntu / Linux** (`x86_64`) — Same core recovery & handoff brief features as Windows | Self-contained `.NET 10` Linux build |
 | [`recover_zai_chats.py`](recover_zai_chats.py) | Terminal users on any OS — single Python file, zero installs | Pure Python standard library |
 
 > **Why native toolkits per OS?** On macOS 26+, the app is pure Swift using Apple's native frameworks (`SwiftUI`, `SQLite3`, `WebKit`, `Vision`, `PDFKit`, `NLEmbedding`, `AVFoundation`, `ScreenCaptureKit`, and `FoundationModels`) so the download is ~1.3 MB and feels right at home on a Mac, while Windows uses `.NET` and Linux stays self-contained.
