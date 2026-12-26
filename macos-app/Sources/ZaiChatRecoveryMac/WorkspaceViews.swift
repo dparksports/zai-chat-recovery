@@ -25,6 +25,7 @@ enum SidebarDestination: Hashable {
     case needsRepair
     case offlineOnly
     case allAttachmentsLibrary
+    case savedClip(String)
     case geminiChats
     case zcodeAll
     case zcodeProject(String)
@@ -43,6 +44,8 @@ enum ActiveModalSheet: Identifiable {
     case signIn
     case compact([ChatSessionSummary])
     case cherryPickWorkbench
+    case saveClipFromHits([SearchHit], String, SearchFilter)
+    case saveClipFromBasket
     case peerReview(PeerReviewTarget)
     case screenStudio(CaptureDestination)
     case cameraStudio(CaptureDestination)
@@ -59,6 +62,8 @@ enum ActiveModalSheet: Identifiable {
         case .signIn: return "signIn"
         case .compact(let s): return "compact-\(s.map(\.id).joined())"
         case .cherryPickWorkbench: return "cherryPickWorkbench"
+        case .saveClipFromHits(_, let q, _): return "saveClipFromHits-\(q)"
+        case .saveClipFromBasket: return "saveClipFromBasket"
         case .peerReview(let t): return "peerReview-\(t.id)"
         case .screenStudio(let d): return "screenStudio-\(d == .activeQueryComposer ? "q" : "b")"
         case .cameraStudio(let d): return "cameraStudio-\(d == .activeQueryComposer ? "q" : "b")"
@@ -112,6 +117,15 @@ final class WorkspaceAppState {
     var activeSessionId: String? = nil
     var searchQuery: String = ""
     var searchResults: [SearchResultItem] = []
+    var searchFilter: SearchFilter = SearchFilter()
+    var searchHits: [SearchHit] = []
+    var selectedSearchHitIds: Set<String> = []
+    var searchResultsShowFoundItems: Bool = true
+    var includeTurnAttachmentsOnClip: Bool = true
+
+    // Saved Clips
+    var savedClips: [SavedClip] = []
+    var activeWorkbenchClipId: String? = nil
 
     // Calendar Time Travel
     var timeTravelDate: Date? = nil
@@ -198,6 +212,7 @@ final class WorkspaceAppState {
     func reloadVaultMetadata() {
         allSessions = vault.fetchAllSessions()
         zcodeProjects = vault.fetchZCodeProjects()
+        savedClips = vault.fetchAllClips()
         activeDaySet = vault.activeDays()
         accounts = vault.fetchAccounts()
         folders = vault.fetchFolders()
@@ -206,6 +221,10 @@ final class WorkspaceAppState {
         } else if let active = activeSessionId {
             reloadActiveConversation(chatId: active)
         }
+    }
+
+    func reloadSavedClips() {
+        savedClips = vault.fetchAllClips()
     }
 
     func selectSession(_ chatId: String?, jumpToNode: String? = nil, revision: ChatRevision? = nil) {
@@ -252,7 +271,7 @@ final class WorkspaceAppState {
 
         // Apply sidebar destination filter
         switch sidebarSelection ?? .allChats {
-        case .allChats, .allAttachmentsLibrary:
+        case .allChats, .allAttachmentsLibrary, .savedClip:
             break
         case .pinned:
             base = base.filter(\.isPinned)
@@ -287,14 +306,22 @@ final class WorkspaceAppState {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             searchResults = []
+            searchHits = []
+            selectedSearchHitIds.removeAll()
             return
         }
         let vaultRef = vault
+        let activeFilter = searchFilter
         Task.detached(priority: .userInitiated) {
-            let results = vaultRef.search(query: q)
+            let hits = vaultRef.searchHits(query: q, filter: activeFilter)
+            let results = vaultRef.search(query: q, filter: activeFilter)
             await MainActor.run {
-                if self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q {
+                if self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q,
+                   self.searchFilter == activeFilter {
+                    self.searchHits = hits
                     self.searchResults = results
+                    let validIds = Set(hits.map(\.id))
+                    self.selectedSearchHitIds = self.selectedSearchHitIds.intersection(validIds)
                 }
             }
         }
@@ -910,10 +937,20 @@ final class WorkspaceAppState {
         } else {
             let snap = vault.fetchSession(id: att.chatId)?.latestSnapshotFolder
             let resolved = att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: snap)
+            let transcript: String = {
+                if let ext = att.extractedText, !ext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return ext
+                }
+                if let resolved {
+                    return AttachmentTextExtractor.extractText(from: resolved, category: att.category, maxChars: 32_000, highAccuracyOCR: true) ?? ""
+                }
+                return ""
+            }()
             cherryPickBasket.append(CherryPickItem(
                 id: "att|\(att.id)",
                 kind: .vaultAttachment(att, resolvedURL: resolved),
-                editableText: ""
+                editableText: "",
+                transcribedText: transcript
             ))
         }
     }
@@ -922,12 +959,151 @@ final class WorkspaceAppState {
         for url in urls {
             let id = "file|\(url.standardizedFileURL.path)"
             guard !cherryPickBasket.contains(where: { $0.id == id }) else { continue }
+            let cat = AttachmentCategory.classify(name: url.lastPathComponent, kind: "file", mimeType: nil)
+            let transcript = AttachmentTextExtractor.extractText(from: url, category: cat, maxChars: 32_000, highAccuracyOCR: true) ?? ""
             cherryPickBasket.append(CherryPickItem(
                 id: id,
                 kind: .localMacFile(url),
-                editableText: ""
+                editableText: "",
+                transcribedText: transcript
             ))
         }
+    }
+
+    // MARK: Persistent Saved Clip Helpers
+
+    func addSearchHitsToBasket(_ hits: [SearchHit], includeTurnAttachments: Bool) {
+        let tempId = "basket-\(UUID().uuidString.lowercased())"
+        let clipItems = ClipBuilder.itemsFromSearchHits(
+            hits,
+            clipId: tempId,
+            query: searchQuery,
+            includeTurnAttachments: includeTurnAttachments,
+            vault: vault
+        )
+        let newBasketItems = ClipBuilder.cherryPickItems(from: clipItems, vault: vault)
+        for item in newBasketItems where !cherryPickBasket.contains(where: { $0.id == item.id }) {
+            cherryPickBasket.append(item)
+        }
+    }
+
+    @discardableResult
+    func createAndSaveClip(
+        title: String,
+        notes: String = "",
+        defaultPrompt: String = "",
+        mode: ClipMode = .smartRefreshable,
+        hits: [SearchHit],
+        query: String,
+        filter: SearchFilter,
+        includeTurnAttachments: Bool
+    ) -> SavedClip? {
+        let clipId = "clip|\(UUID().uuidString.lowercased())"
+        let items = ClipBuilder.itemsFromSearchHits(
+            hits,
+            clipId: clipId,
+            query: query,
+            includeTurnAttachments: includeTurnAttachments,
+            vault: vault
+        )
+        guard !items.isEmpty else { return nil }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let trimmedQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recipe: ClipQueryRecipe? = trimmedQ.isEmpty ? nil : ClipQueryRecipe(
+            queries: [trimmedQ],
+            filter: filter,
+            includeUserAttachments: includeTurnAttachments
+        )
+        let clip = SavedClip(
+            id: clipId,
+            title: title,
+            notes: notes,
+            mode: mode,
+            queryRecipe: recipe,
+            defaultPrompt: defaultPrompt,
+            tags: [],
+            isPinned: false,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+            items: items,
+            runCount: 0
+        )
+        do {
+            try vault.saveClip(clip)
+            reloadSavedClips()
+            return clip
+        } catch {
+            return nil
+        }
+    }
+
+    @discardableResult
+    func createAndSaveClipFromBasket(
+        title: String,
+        notes: String = "",
+        defaultPrompt: String = "",
+        overrideBasket: [CherryPickItem]? = nil
+    ) -> SavedClip? {
+        let sourceBasket = overrideBasket ?? cherryPickBasket
+        let clipId = "clip|\(UUID().uuidString.lowercased())"
+        let items = ClipBuilder.itemsFromCherryPickBasket(sourceBasket, clipId: clipId, vault: vault)
+        guard !items.isEmpty else { return nil }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let clip = SavedClip(
+            id: clipId,
+            title: title,
+            notes: notes,
+            mode: .staticSnapshot,
+            queryRecipe: nil,
+            defaultPrompt: defaultPrompt,
+            tags: [],
+            isPinned: false,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+            items: items,
+            runCount: 0
+        )
+        do {
+            try vault.saveClip(clip)
+            activeWorkbenchClipId = clip.id
+            reloadSavedClips()
+            return clip
+        } catch {
+            return nil
+        }
+    }
+
+    @discardableResult
+    func appendSearchHitsToClip(_ hits: [SearchHit], clipId: String, includeTurnAttachments: Bool) -> Int {
+        let items = ClipBuilder.itemsFromSearchHits(
+            hits,
+            clipId: clipId,
+            query: searchQuery,
+            includeTurnAttachments: includeTurnAttachments,
+            vault: vault
+        )
+        let added = (try? vault.appendItems(items, toClipId: clipId, mergingQuery: searchQuery)) ?? 0
+        reloadSavedClips()
+        return added
+    }
+
+    func openClipInWorkbench(_ clip: SavedClip) {
+        cherryPickBasket = ClipBuilder.cherryPickItems(from: clip.items, vault: vault)
+        activeWorkbenchClipId = clip.id
+        activeSheet = .cherryPickWorkbench
+    }
+
+    func selectSavedClip(_ clipId: String) {
+        sidebarSelection = .savedClip(clipId)
+    }
+
+    func deleteClip(_ clipId: String) {
+        try? vault.deleteClip(id: clipId)
+        if activeWorkbenchClipId == clipId { activeWorkbenchClipId = nil }
+        if case .savedClip(let active) = sidebarSelection, active == clipId {
+            sidebarSelection = .allChats
+        }
+        reloadSavedClips()
     }
 
     func openPeerReview(for assistantMessage: MessageNode, in session: ChatSessionSummary) {
@@ -999,6 +1175,10 @@ struct RootWorkspaceView: View {
                 CompactConversationSheet(state: state, sessions: sessions)
             case .cherryPickWorkbench:
                 CherryPickWorkbenchSheet(state: state)
+            case .saveClipFromHits(let hits, let q, let filter):
+                SaveClipSheet(state: state, source: .searchHits(hits: hits, query: q, filter: filter))
+            case .saveClipFromBasket:
+                SaveClipSheet(state: state, source: .cherryPickBasket)
             case .peerReview(let target):
                 PeerReviewSheet(state: state, target: target)
             case .screenStudio(let dest):
@@ -1065,6 +1245,45 @@ struct RootWorkspaceView: View {
 
                     Label("All Files", systemImage: "doc.on.doc")
                         .tag(SidebarDestination.allAttachmentsLibrary)
+                }
+
+                Section("Saved Clips") {
+                    if state.savedClips.isEmpty {
+                        Text("Search & save what you said + files")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(state.savedClips) { clip in
+                            Label(clip.title, systemImage: clip.isPinned ? "bookmark.fill" : "bookmark")
+                                .badge(clip.items.count)
+                                .tag(SidebarDestination.savedClip(clip.id))
+                                .help("\(clip.userExcerptCount) user excerpt(s) · \(clip.fileCount) attached file(s) (\(clip.transcribedFileCount) transcribed)")
+                                .contextMenu {
+                                    Button("Open in Cherry-Pick Workbench") {
+                                        state.openClipInWorkbench(clip)
+                                    }
+                                    Button(clip.isPinned ? "Unpin Clip" : "Pin Clip") {
+                                        try? state.vault.updateClipMetadata(clipId: clip.id, isPinned: !clip.isPinned)
+                                        state.reloadSavedClips()
+                                    }
+                                    Divider()
+                                    Button("Copy as Prompt Markdown") {
+                                        let txt = ClipQueryFormatter.formatExportText(clip: clip, format: .promptMarkdown)
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(txt, forType: .string)
+                                    }
+                                    Button("Copy My Words + File Text") {
+                                        let txt = ClipQueryFormatter.formatExportText(clip: clip, format: .myWordsAndFileText, onlyUserSaid: true)
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(txt, forType: .string)
+                                    }
+                                    Divider()
+                                    Button("Delete Clip", role: .destructive) {
+                                        state.deleteClip(clip.id)
+                                    }
+                                }
+                        }
+                    }
                 }
 
                 Section("Sources & ZCode Projects") {
@@ -1192,10 +1411,28 @@ struct RootWorkspaceView: View {
 
     @ViewBuilder
     private var middleColumn: some View {
+        let isSearching = !state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if state.sidebarSelection == .allAttachmentsLibrary {
             GlobalAttachmentsListView(state: state)
+        } else if isSearching && state.searchResultsShowFoundItems {
+            SearchHitsColumnView(state: state)
         } else {
             VStack(spacing: 0) {
+                if isSearching {
+                    // Quick switcher back to Found Items & speaker filter while browsing Chats
+                    HStack(spacing: 6) {
+                        Picker("View", selection: $state.searchResultsShowFoundItems) {
+                            Text("Found Items (\(state.searchHits.count))").tag(true)
+                            Text("Chats (\(state.displayedSessions.count))").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    Divider()
+                }
                 // Time-Travel & Count Header Bar
                 HStack(spacing: 8) {
                     Button {
@@ -1326,7 +1563,9 @@ struct RootWorkspaceView: View {
 
     @ViewBuilder
     private var detailColumn: some View {
-        if state.allSessions.isEmpty {
+        if case .savedClip(let clipId) = state.sidebarSelection {
+            SavedClipDetailView(state: state, clipId: clipId)
+        } else if state.allSessions.isEmpty {
             FirstLaunchWelcomeView(state: state)
         } else if let chatId = state.activeSessionId, let session = state.vault.fetchSession(id: chatId) {
             ConversationCanvasView(state: state, session: session)

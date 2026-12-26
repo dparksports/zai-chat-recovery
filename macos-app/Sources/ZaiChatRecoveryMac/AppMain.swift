@@ -157,6 +157,19 @@ struct ZaiChatRecoveryMacApp: App {
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
 
+                Button("Save Picked / Found Items as Clip…") {
+                    if !appState.searchHits.isEmpty {
+                        let chosen = appState.selectedSearchHitIds.isEmpty
+                            ? appState.searchHits
+                            : appState.searchHits.filter { appState.selectedSearchHitIds.contains($0.id) }
+                        appState.activeSheet = .saveClipFromHits(chosen, appState.searchQuery, appState.searchFilter)
+                    } else if !appState.cherryPickBasket.isEmpty {
+                        appState.activeSheet = .saveClipFromBasket
+                    }
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(appState.searchHits.isEmpty && appState.cherryPickBasket.isEmpty)
+
                 Button("Compact Selected Conversation…") {
                     if let activeId = appState.activeSessionId,
                        let session = appState.vault.fetchSession(id: activeId) {

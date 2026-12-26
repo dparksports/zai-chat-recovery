@@ -787,6 +787,285 @@ enum MacVaultSelfTest {
                 check(rootHost.bounds.width == 1220, "Updated RootWorkspaceView with left-panel Calendar failed layout")
             }
             report.append("13. In-app Concierge (Guide + Drive App + Tier-3 Gate + Undo) & Left-Panel Calendar: OK")
+
+            // 14. Message-Level Search, "What I Said" Filter, Photo/PDF Transcription & Persistent Saved Clips
+            do {
+                // Generate a high-contrast PNG photo with text so real Vision OCR transcribes it
+                let photoURL = backupsURL.appendingPathComponent("clip_receipt_photo.png")
+                let photoImg = NSImage(size: NSSize(width: 900, height: 260))
+                photoImg.lockFocus()
+                NSColor.white.setFill()
+                NSBezierPath(rect: NSRect(x: 0, y: 0, width: 900, height: 260)).fill()
+                ("RECEIPT 9042 TOTAL 675 DOLLARS" as NSString).draw(at: NSPoint(x: 40, y: 110), withAttributes: [
+                    .font: NSFont.boldSystemFont(ofSize: 42),
+                    .foregroundColor: NSColor.black
+                ])
+                photoImg.unlockFocus()
+                if let tiff = photoImg.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let pngData = rep.representation(using: .png, properties: [:]) {
+                    try pngData.write(to: photoURL)
+                }
+
+                // Generate a native-text PDF attachment
+                let pdfURL = backupsURL.appendingPathComponent("solar_contract_8841.pdf")
+                let pdfPageRect = CGRect(x: 0, y: 0, width: 612, height: 792)
+                if let ctx = CGContext(pdfURL as CFURL, mediaBox: nil, nil) {
+                    var mediaBox = pdfPageRect
+                    ctx.beginPage(mediaBox: &mediaBox)
+                    let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+                    NSGraphicsContext.saveGraphicsState()
+                    NSGraphicsContext.current = nsCtx
+                    ("Contract 8841: Solar panel array total $14,900 with 25-year output guarantee." as NSString).draw(
+                        in: NSRect(x: 48, y: 660, width: 510, height: 90),
+                        withAttributes: [.font: NSFont.systemFont(ofSize: 18), .foregroundColor: NSColor.black]
+                    )
+                    NSGraphicsContext.restoreGraphicsState()
+                    ctx.endPage()
+                    ctx.closePDF()
+                }
+
+                // Generate a scanned (image-only) PDF to verify PDFKit -> Vision OCR fallback!
+                let scannedPDFURL = backupsURL.appendingPathComponent("scanned_warranty_7712.pdf")
+                let scanPageImg = NSImage(size: NSSize(width: 900, height: 260))
+                scanPageImg.lockFocus()
+                NSColor.white.setFill()
+                NSBezierPath(rect: NSRect(x: 0, y: 0, width: 900, height: 260)).fill()
+                ("WARRANTY 7712 VALID 2036" as NSString).draw(at: NSPoint(x: 40, y: 110), withAttributes: [
+                    .font: NSFont.boldSystemFont(ofSize: 44),
+                    .foregroundColor: NSColor.black
+                ])
+                scanPageImg.unlockFocus()
+                if let scanTiff = scanPageImg.tiffRepresentation,
+                   let scanRep = NSBitmapImageRep(data: scanTiff),
+                   let scanCG = scanRep.cgImage,
+                   let pdfCtx = CGContext(scannedPDFURL as CFURL, mediaBox: nil, nil) {
+                    var box = CGRect(x: 0, y: 0, width: 900, height: 260)
+                    pdfCtx.beginPage(mediaBox: &box)
+                    pdfCtx.draw(scanCG, in: box)
+                    pdfCtx.endPage()
+                    pdfCtx.closePDF()
+                }
+
+                let scannedOCR = AttachmentTextExtractor.extractText(from: scannedPDFURL, category: .document, highAccuracyOCR: true) ?? ""
+                check(scannedOCR.contains("7712") || scannedOCR.uppercased().contains("WARRANTY"),
+                      "Scanned image-only PDF Vision OCR fallback missed text: '\(scannedOCR)'")
+
+                // Create a conversation with 2 separate USER turns mentioning "solar", 1 ASSISTANT reply mentioning "solar",
+                // and BOTH the photo and native PDF attached to USER turns (initially with nil extractedText to test on-save transcription!)
+                let cId = "chat-clip-solar"
+                let clipPhotoAtt = AttachmentRecord(
+                    id: "att-clip-photo", chatId: cId, chatTitle: "Solar Array Planning",
+                    messageNodeId: "su1", role: "USER", timestampMs: dec25Ms + 1000,
+                    zFileId: nil, sourceURL: nil, name: "clip_receipt_photo.png",
+                    kind: "image", mimeType: "image/png",
+                    declaredSize: 0, actualSize: 0, sha256: VaultStore.sha256File(at: photoURL),
+                    localRelativePath: nil, absoluteOverridePath: photoURL.path,
+                    onlineState: .localOnly, offlineState: .verifiedOnMac,
+                    extractedText: nil, lastError: nil
+                )
+                let clipPDFAtt = AttachmentRecord(
+                    id: "att-clip-pdf", chatId: cId, chatTitle: "Solar Array Planning",
+                    messageNodeId: "su2", role: "USER", timestampMs: dec25Ms + 3000,
+                    zFileId: nil, sourceURL: nil, name: "solar_contract_8841.pdf",
+                    kind: "file", mimeType: "application/pdf",
+                    declaredSize: 0, actualSize: 0, sha256: VaultStore.sha256File(at: pdfURL),
+                    localRelativePath: nil, absoluteOverridePath: pdfURL.path,
+                    onlineState: .localOnly, offlineState: .verifiedOnMac,
+                    extractedText: nil, lastError: nil
+                )
+                let su1 = MessageNode(
+                    chatId: cId, nodeId: "su1", parentId: nil, childrenIds: ["sa1"],
+                    role: "USER", timestampMs: dec25Ms + 1000,
+                    text: "Here is my solar deposit receipt photo; email me at alice@example.com with sk-secretkey1234567890abcdef and check /Users/alice/solar.",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("su1"),
+                    attachments: [clipPhotoAtt]
+                )
+                let sa1 = MessageNode(
+                    chatId: cId, nodeId: "sa1", parentId: "su1", childrenIds: ["su2"],
+                    role: "ASSISTANT", timestampMs: dec25Ms + 2000,
+                    text: "Your solar deposit looks clear. Upload the solar contract PDF next.",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "glm-5",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("sa1"),
+                    attachments: []
+                )
+                let su2 = MessageNode(
+                    chatId: cId, nodeId: "su2", parentId: "sa1", childrenIds: [],
+                    role: "USER", timestampMs: dec25Ms + 3000,
+                    text: "Attached the solar contract PDF — I want to keep total solar cost under $15k.",
+                    thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                    origin: .zaiSync, contentHash: VaultStore.sha256Hex("su2"),
+                    attachments: [clipPDFAtt]
+                )
+                try vault.upsertSessionGraph(
+                    chatId: cId, accountEmail: "alice@example.invalid", title: "Solar Array Planning",
+                    createdAtMs: dec25Ms + 1000, updatedAtMs: dec25Ms + 3000, capturedAtMs: dec25Ms + 3000,
+                    activeLeafId: "su2", nodes: [su1, sa1, su2], snapshotFolder: nil, sourceKind: .zai
+                )
+
+                // Test message-level searchHits with speaker filtering
+                var userOnlyFilter = SearchFilter()
+                userOnlyFilter.speaker = .userOnly
+                let userHits = vault.searchHits(query: "solar", filter: userOnlyFilter)
+                let solarUserHits = userHits.filter { $0.chatId == cId }
+                check(solarUserHits.count == 2 && solarUserHits.allSatisfy(\.isUserMessage),
+                      "userOnly searchHits should return BOTH user messages from same chat (got \(solarUserHits.count))")
+
+                var aiOnlyFilter = SearchFilter()
+                aiOnlyFilter.speaker = .assistantOnly
+                let aiHits = vault.searchHits(query: "solar", filter: aiOnlyFilter).filter { $0.chatId == cId }
+                check(aiHits.count == 1 && !aiHits[0].isUserMessage,
+                      "assistantOnly searchHits should return only the assistant reply (got \(aiHits.count))")
+
+                let turnCtx = vault.fetchTurnContext(chatId: cId, nodeId: "su1")
+                check(turnCtx.node?.nodeId == "su1" && turnCtx.firstReply?.nodeId == "sa1",
+                      "fetchTurnContext failed to resolve surrounding reply")
+
+                // Save found USER items + attached photo & PDF (with automatic transcription + durable copy!) as a persistent Clip
+                var savedClipId = ""
+                MainActor.assumeIsolated {
+                    let clipState = WorkspaceAppState(vault: vault)
+                    let created = clipState.createAndSaveClip(
+                        title: "Solar Requirements & Proofs",
+                        notes: "What I said about solar + receipts & contract",
+                        defaultPrompt: "Summarize my solar constraints and verify totals from the attached photo and PDF.",
+                        mode: .smartRefreshable,
+                        hits: solarUserHits,
+                        query: "solar",
+                        filter: userOnlyFilter,
+                        includeTurnAttachments: true
+                    )
+                    check(created != nil, "createAndSaveClip returned nil")
+                    if let created {
+                        savedClipId = created.id
+                        check(created.userExcerptCount == 2, "Expected 2 user excerpts in clip, got \(created.userExcerptCount)")
+                        check(created.fileCount == 2, "Expected 2 attached files (photo + PDF) in clip, got \(created.fileCount)")
+
+                        // Verify durable file copy + PDF text + Photo Vision OCR transcription
+                        let pdfItem = created.items.first(where: { $0.attachmentName == "solar_contract_8841.pdf" })
+                        let photoItem = created.items.first(where: { $0.attachmentName == "clip_receipt_photo.png" })
+                        check(pdfItem?.transcribedText.contains("14,900") == true,
+                              "PDF text was not transcribed into saved clip item: '\(pdfItem?.transcribedText ?? "nil")'")
+                        check(photoItem?.transcribedText.contains("9042") == true || photoItem?.transcribedText.contains("675") == true,
+                              "Photo Vision OCR text was not transcribed into saved clip item: '\(photoItem?.transcribedText ?? "nil")'")
+                        check(pdfItem?.localFilePath?.contains("_vault_files/clips/") == true && pdfItem?.fileURL != nil,
+                              "Attached PDF was not preserved durably under _vault_files/clips/")
+                        check(photoItem?.localFilePath?.contains("_vault_files/clips/") == true && photoItem?.fileURL != nil,
+                              "Attached photo was not preserved durably under _vault_files/clips/")
+                    }
+                }
+
+                // Verify SQLite round-trip reload
+                let reloadedClip = vault.fetchClip(id: savedClipId)
+                check(reloadedClip?.items.count == 4 && reloadedClip?.transcribedFileCount == 2,
+                      "SQLite round-trip lost clip items or transcribed text (items=\(reloadedClip?.items.count ?? -1), transcribed=\(reloadedClip?.transcribedFileCount ?? -1))")
+
+                // Verify Privacy Scrubber + Multi-Format Export + Provider Assembly + Portable Folder Bundle
+                if let rc = reloadedClip {
+                    let scrubbedMD = ClipQueryFormatter.formatExportText(
+                        clip: rc, format: .promptMarkdown, scrubPrivacy: true, onlyUserSaid: true, includeTranscribedFileText: true
+                    )
+                    check(!scrubbedMD.contains("alice@example.com") && !scrubbedMD.contains("sk-secretkey1234567890abcdef") && !scrubbedMD.contains("/Users/alice/"),
+                          "ClipPrivacyScrubber failed to mask email/API key/local path")
+                    check(scrubbedMD.contains("14,900") && (scrubbedMD.contains("9042") || scrubbedMD.contains("675")),
+                          "Prompt Markdown export omitted transcribed PDF/photo text")
+
+                    let plainTxt = ClipQueryFormatter.formatExportText(
+                        clip: rc, format: .myWordsAndFileText, scrubPrivacy: false, onlyUserSaid: true, includeTranscribedFileText: true
+                    )
+                    check(plainTxt.contains("under $15k") && plainTxt.contains("14,900"),
+                          "My Words + File Text export missing user words or file text")
+
+                    let jsonTxt = ClipQueryFormatter.formatExportText(clip: rc, format: .structuredJSON)
+                    check(jsonTxt.contains("vault-clip/1") && jsonTxt.contains("transcribed_text"),
+                          "Structured JSON export missing schema or transcribed_text")
+
+                    let assembledClip = ClipQueryFormatter.assembleForProvider(items: rc.items, vault: vault, scrubPrivacy: true, includeTranscribedFileText: true)
+                    check(assembledClip.preparedFiles.count == 2 && assembledClip.contextMarkdown.contains("14,900"),
+                          "ClipQueryFormatter.assembleForProvider missing multimodal files or inline transcribed text")
+
+                    let exportParent = tempRoot.appendingPathComponent("clip-exports", isDirectory: true)
+                    try FileManager.default.createDirectory(at: exportParent, withIntermediateDirectories: true)
+                    let bundleDir = try ClipQueryFormatter.exportPortableBundle(clip: rc, toDirectory: exportParent, vault: vault, scrubPrivacy: true)
+                    check(FileManager.default.fileExists(atPath: bundleDir.appendingPathComponent("clip-query.md").path)
+                          && FileManager.default.fileExists(atPath: bundleDir.appendingPathComponent("clip.vaultclip.json").path)
+                          && FileManager.default.fileExists(atPath: bundleDir.appendingPathComponent("files/solar_contract_8841.pdf").path)
+                          && FileManager.default.fileExists(atPath: bundleDir.appendingPathComponent("files/clip_receipt_photo.png").path),
+                          "Portable Clip bundle export missing expected Markdown, JSON, or copied photo/PDF files")
+
+                    // Verify clip_runs persistence
+                    let runRec = ClipRunRecord(
+                        id: "run-test-1", clipId: rc.id, providerKind: FollowUpProviderKind.ollamaLocal.rawValue,
+                        providerBadge: "Local Model", modelName: "llama3.2", promptText: "Check solar budget",
+                        resultChatId: nil, ranAtMs: dec25Ms + 4000
+                    )
+                    try vault.recordClipRun(runRec)
+                    check(vault.fetchClipRuns(clipId: rc.id).count == 1, "clip_runs persistence failed")
+
+                    // Verify multi-search dedup append + Smart Refresh ("Check for New Matches")
+                    let dedupAdded = try vault.appendItems(rc.items, toClipId: rc.id, mergingQuery: "solar")
+                    check(dedupAdded == 0, "appendItems failed to deduplicate already-present items (added \(dedupAdded))")
+
+                    // Import a brand-new matching user message and verify Smart Refresh finds ONLY it
+                    let su3 = MessageNode(
+                        chatId: "chat-clip-solar-2", nodeId: "su3", parentId: nil, childrenIds: [],
+                        role: "USER", timestampMs: dec25Ms + 5000,
+                        text: "Follow-up solar inverter decision: pick microinverters for shade tolerance.",
+                        thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                        origin: .zaiSync, contentHash: VaultStore.sha256Hex("su3"), attachments: []
+                    )
+                    try vault.upsertSessionGraph(
+                        chatId: "chat-clip-solar-2", accountEmail: "alice@example.invalid", title: "Solar Inverter Choice",
+                        createdAtMs: dec25Ms + 5000, updatedAtMs: dec25Ms + 5000, capturedAtMs: dec25Ms + 5000,
+                        activeLeafId: "su3", nodes: [su3], snapshotFolder: nil, sourceKind: .zai
+                    )
+                    let freshMatches = ClipBuilder.findNewMatches(for: rc, in: vault)
+                    check(freshMatches.contains(where: { $0.nodeId == "su3" })
+                          && !freshMatches.contains(where: { $0.nodeId == "su1" || $0.nodeId == "su2" }),
+                          "Smart Refresh should include su3 and exclude already-clipped su1/su2, got \(freshMatches.map(\.nodeId))")
+
+                    // Verify SwiftUI hosting & layout of all new Clip Saver views
+                    MainActor.assumeIsolated {
+                        let st2 = WorkspaceAppState(vault: vault)
+                        st2.searchQuery = "solar"
+                        st2.searchFilter = userOnlyFilter
+                        st2.searchHits = solarUserHits
+                        st2.sidebarSelection = .savedClip(rc.id)
+
+                        let hitsHost = NSHostingView(rootView: SearchHitsColumnView(state: st2))
+                        hitsHost.frame = NSRect(x: 0, y: 0, width: 340, height: 640)
+                        hitsHost.layoutSubtreeIfNeeded()
+                        check(hitsHost.bounds.width == 340, "SearchHitsColumnView failed layout")
+
+                        let detailHost = NSHostingView(rootView: SavedClipDetailView(state: st2, clipId: rc.id))
+                        detailHost.frame = NSRect(x: 0, y: 0, width: 880, height: 680)
+                        detailHost.layoutSubtreeIfNeeded()
+                        check(detailHost.bounds.width == 880, "SavedClipDetailView failed layout")
+
+                        let saveHost = NSHostingView(rootView: SaveClipSheet(
+                            state: st2,
+                            source: .searchHits(hits: solarUserHits, query: "solar", filter: userOnlyFilter)
+                        ))
+                        saveHost.frame = NSRect(x: 0, y: 0, width: 540, height: 420)
+                        saveHost.layoutSubtreeIfNeeded()
+                        check(saveHost.bounds.width == 540, "SaveClipSheet failed layout")
+
+                        let refreshHost = NSHostingView(rootView: SmartRefreshClipSheet(
+                            state: st2, clip: rc, newHits: freshMatches, onAdded: {}
+                        ))
+                        refreshHost.frame = NSRect(x: 0, y: 0, width: 560, height: 420)
+                        refreshHost.layoutSubtreeIfNeeded()
+                        check(refreshHost.bounds.width == 560, "SmartRefreshClipSheet failed layout")
+
+                        let fullRootHost = NSHostingView(rootView: RootWorkspaceView(state: st2))
+                        fullRootHost.frame = NSRect(x: 0, y: 0, width: 1220, height: 780)
+                        fullRootHost.layoutSubtreeIfNeeded()
+                        check(fullRootHost.bounds.width == 1220, "RootWorkspaceView with active SavedClip failed layout")
+                    }
+                }
+                report.append("14. Message-level search, 'What I Said' filter, Photo/PDF OCR transcription & Saved Clips: OK")
+            }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")
         }

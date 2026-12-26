@@ -8,6 +8,7 @@
 // states, and hybrid keyword + semantic embeddings in library.sqlite.
 
 import Accelerate
+import AppKit
 import CryptoKit
 import Foundation
 import NaturalLanguage
@@ -17,10 +18,15 @@ import Vision
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-// MARK: - Attachment Text & OCR Extractor (PDFKit + Vision + Plain Text)
+// MARK: - Attachment Text & OCR Extractor (PDFKit + Scanned-PDF/Photo Vision OCR + RTF + Plain Text)
 
 enum AttachmentTextExtractor {
-    static func extractText(from url: URL, category: AttachmentCategory, maxChars: Int = 16_000) -> String? {
+    static func extractText(
+        from url: URL,
+        category: AttachmentCategory,
+        maxChars: Int = 16_000,
+        highAccuracyOCR: Bool = false
+    ) -> String? {
         guard FileManager.default.fileExists(atPath: url.path),
               let attr = try? FileManager.default.attributesOfItem(atPath: url.path),
               let fileSize = attr[.size] as? Int64,
@@ -33,11 +39,26 @@ enum AttachmentTextExtractor {
             guard fileSize <= 60 * 1024 * 1024, let doc = PDFDocument(url: url) else { return nil }
             var out = ""
             let limit = min(doc.pageCount, 40)
+            var ocrPagesRun = 0
+            let maxOCRPages = highAccuracyOCR ? 10 : 4
             for idx in 0..<limit {
-                if let pageText = doc.page(at: idx)?.string, !pageText.isEmpty {
-                    out += pageText + "\n"
-                    if out.count >= maxChars { break }
+                guard let page = doc.page(at: idx) else { continue }
+                let nativeText = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if nativeText.count >= 12 {
+                    out += nativeText + "\n"
+                } else if ocrPagesRun < maxOCRPages {
+                    // Fallback Vision OCR for scanned / image-only PDF pages
+                    let thumb = page.thumbnail(of: NSSize(width: 1400, height: 1850), for: .mediaBox)
+                    if let tiff = thumb.tiffRepresentation,
+                       let rep = NSBitmapImageRep(data: tiff),
+                       let cg = rep.cgImage,
+                       let pageOCR = recognizeText(cgImage: cg, highAccuracy: highAccuracyOCR),
+                       !pageOCR.isEmpty {
+                        out += pageOCR + "\n"
+                    }
+                    ocrPagesRun += 1
                 }
+                if out.count >= maxChars { break }
             }
             let trimmed = String(out.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
@@ -45,19 +66,18 @@ enum AttachmentTextExtractor {
 
         if category == .image {
             guard fileSize <= 30 * 1024 * 1024 else { return nil }
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .fast
-            request.usesLanguageCorrection = true
-            let handler = VNImageRequestHandler(url: url, options: [:])
-            do {
-                try handler.perform([request])
-                let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-                let joined = String(lines.joined(separator: "\n").prefix(maxChars))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return joined.isEmpty ? nil : joined
-            } catch {
-                return nil
-            }
+            return recognizeText(at: url, maxChars: maxChars, highAccuracy: highAccuracyOCR)
+        }
+
+        if ext == "rtf", fileSize <= 5_000_000,
+           let data = try? Data(contentsOf: url),
+           let attrStr = try? NSAttributedString(
+               data: data,
+               options: [.documentType: NSAttributedString.DocumentType.rtf],
+               documentAttributes: nil
+           ) {
+            let trimmed = String(attrStr.string.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
 
         let readableExts: Set<String> = [
@@ -73,6 +93,50 @@ enum AttachmentTextExtractor {
             }
         }
         return nil
+    }
+
+    private static func recognizeText(at url: URL, maxChars: Int, highAccuracy: Bool) -> String? {
+        let levels: [VNRequestTextRecognitionLevel] = highAccuracy ? [.accurate, .fast] : [.fast]
+        for level in levels {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = level
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(url: url, options: [:])
+            if let joined = performRecognition(handler: handler, request: request, maxChars: maxChars) {
+                return joined
+            }
+        }
+        return nil
+    }
+
+    private static func recognizeText(cgImage: CGImage, highAccuracy: Bool) -> String? {
+        let levels: [VNRequestTextRecognitionLevel] = highAccuracy ? [.accurate, .fast] : [.fast]
+        for level in levels {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = level
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            if let joined = performRecognition(handler: handler, request: request, maxChars: 16_000) {
+                return joined
+            }
+        }
+        return nil
+    }
+
+    private static func performRecognition(
+        handler: VNImageRequestHandler,
+        request: VNRecognizeTextRequest,
+        maxChars: Int
+    ) -> String? {
+        do {
+            try handler.perform([request])
+            let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            let joined = String(lines.joined(separator: "\n").prefix(maxChars))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return joined.isEmpty ? nil : joined
+        } catch {
+            return nil
+        }
     }
 }
 
@@ -309,6 +373,59 @@ final class VaultStore: @unchecked Sendable {
                 created_at_ms INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS saved_clips (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                clip_mode TEXT NOT NULL DEFAULT 'static',
+                query_recipe_json TEXT,
+                default_prompt TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_saved_clips_updated ON saved_clips(is_pinned DESC, updated_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS clip_items (
+                id TEXT PRIMARY KEY,
+                clip_id TEXT NOT NULL REFERENCES saved_clips(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL DEFAULT 0,
+                item_kind TEXT NOT NULL,
+                chat_id TEXT,
+                chat_title TEXT NOT NULL DEFAULT '',
+                node_id TEXT,
+                role TEXT NOT NULL DEFAULT 'USER',
+                speaker_label TEXT NOT NULL DEFAULT 'You',
+                timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                source_query TEXT,
+                match_source TEXT,
+                language TEXT NOT NULL DEFAULT '',
+                original_text TEXT NOT NULL DEFAULT '',
+                edited_text TEXT NOT NULL DEFAULT '',
+                transcribed_text TEXT NOT NULL DEFAULT '',
+                attachment_id TEXT,
+                attachment_name TEXT,
+                attachment_mime TEXT,
+                attachment_category TEXT,
+                attachment_sha256 TEXT,
+                local_file_path TEXT,
+                is_included INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_clip_items_clip ON clip_items(clip_id, position ASC);
+
+            CREATE TABLE IF NOT EXISTS clip_runs (
+                id TEXT PRIMARY KEY,
+                clip_id TEXT NOT NULL REFERENCES saved_clips(id) ON DELETE CASCADE,
+                provider_kind TEXT NOT NULL,
+                provider_badge TEXT NOT NULL DEFAULT '',
+                model_name TEXT NOT NULL DEFAULT '',
+                prompt_text TEXT NOT NULL DEFAULT '',
+                result_chat_id TEXT,
+                ran_at_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_clip_runs_clip ON clip_runs(clip_id, ran_at_ms DESC);
             """)
             // Safe non-destructive migrations for existing databases
             try? exec("ALTER TABLE message_nodes ADD COLUMN provenance_json TEXT;")
@@ -316,6 +433,7 @@ final class VaultStore: @unchecked Sendable {
             try? exec("ALTER TABLE sessions ADD COLUMN project_id TEXT;")
             try? exec("ALTER TABLE sessions ADD COLUMN workspace_path TEXT;")
             try? exec("ALTER TABLE sessions ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}';")
+            try? exec("ALTER TABLE message_embeddings ADD COLUMN role TEXT NOT NULL DEFAULT '';")
         }
     }
 
@@ -1174,39 +1292,65 @@ final class VaultStore: @unchecked Sendable {
             try? saveAttachmentLocked(current)
             try? refreshAttachmentCountsLocked(chatId: current.chatId)
             if let extractedText, !extractedText.isEmpty {
+                try? run("DELETE FROM messages_fts WHERE chat_id = ? AND node_id = ? AND source_kind = 'attachment' AND title = ?;",
+                         binds: [current.chatId, current.messageNodeId, current.name])
+                let searchable = [current.name, extractedText].joined(separator: "\n")
                 try? run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, ?, 'attachment', ?, ?);",
-                         binds: [current.chatId, current.messageNodeId, current.name, extractedText])
+                         binds: [current.chatId, current.messageNodeId, current.name, searchable])
+                if let vec = LocalSemanticEmbedder.embed("\(current.name): \(extractedText)") {
+                    let snip = "\(current.name): " + String(extractedText.replacingOccurrences(of: "\n", with: " ").prefix(140))
+                    try? saveEmbeddingLocked(
+                        chunkId: "\(current.chatId)|att|\(current.id)",
+                        chatId: current.chatId,
+                        nodeId: current.messageNodeId,
+                        timestampMs: current.timestampMs,
+                        snippet: snip,
+                        vector: vec,
+                        role: "ATTACHMENT"
+                    )
+                }
             }
         }
     }
 
     // MARK: - Unified Hybrid Search (SQLite FTS5 Keyword + NLEmbedding/Accelerate Semantic RRF)
 
-    func search(query: String, account: String? = nil, onlyWithFiles: Bool = false) -> [SearchResultItem] {
+    /// Returns message-level and attachment-level hybrid search hits (without collapsing to 1 per chat),
+    /// filtered by speaker (`What I Said`, `My Words + Files`, `AI Replies`, `Files & OCR`), match mode,
+    /// date range, and source.
+    func searchHits(query: String, filter: SearchFilter = SearchFilter()) -> [SearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        return queue.sync {
-            // 1. Keyword FTS5 Search (BM25)
-            var keywordHits: [(chatId: String, nodeId: String?, snippet: String, kind: String)] = []
-            if let ftsQuery = Self.makeSafeFTSQuery(trimmed) {
+        return queue.sync { () -> [SearchHit] in
+            struct RawKWHit {
+                let chatId: String
+                let nodeId: String?
+                let kind: String      // "title" | "message" | "attachment"
+                let ftsTitle: String  // attachment name when kind == "attachment"
+                let snippet: String
+            }
+            var keywordHits: [RawKWHit] = []
+            if filter.mode != .semanticOnly, let ftsQuery = Self.makeSafeFTSQuery(trimmed) {
                 var stmt: OpaquePointer?
                 let sql = """
-                    SELECT chat_id, node_id, source_kind, snippet(messages_fts, 4, '', '', ' … ', 18), bm25(messages_fts, 5.0, 1.0) AS rank
+                    SELECT chat_id, node_id, source_kind, title, snippet(messages_fts, 4, '', '', ' … ', 22), bm25(messages_fts, 5.0, 1.0) AS rank
                     FROM messages_fts
                     WHERE messages_fts MATCH ?
                     ORDER BY rank ASC
-                    LIMIT 80;
+                    LIMIT 220;
                     """
                 if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                     sqlite3_bind_text(stmt, 1, ftsQuery, -1, SQLITE_TRANSIENT)
                     while sqlite3_step(stmt) == SQLITE_ROW {
                         let cid = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
-                        let nid = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
+                        let rawNid = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
+                        let nid = (rawNid?.isEmpty == false) ? rawNid : nil
                         let kind = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "message"
-                        let snip = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+                        let titleCol = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
+                        let snip = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
                         if !cid.isEmpty {
-                            keywordHits.append((cid, nid, snip, kind))
+                            keywordHits.append(RawKWHit(chatId: cid, nodeId: nid, kind: kind, ftsTitle: titleCol, snippet: snip))
                         }
                     }
                 }
@@ -1214,102 +1358,712 @@ final class VaultStore: @unchecked Sendable {
             }
 
             // 2. Semantic Search via Apple NaturalLanguage + Accelerate vDSP SIMD
-            var semanticHits: [(chatId: String, nodeId: String?, snippet: String, similarity: Float, ts: Int64)] = []
-            if let qVec = LocalSemanticEmbedder.embed(trimmed) {
+            struct RawSemHit {
+                let chunkId: String
+                let chatId: String
+                let nodeId: String?
+                let kind: String      // "title" | "message" | "attachment"
+                let attachmentIdHint: String?
+                let snippet: String
+                let similarity: Float
+                let ts: Int64
+                let storedRole: String
+            }
+            var semanticHits: [RawSemHit] = []
+            if filter.mode != .keywordOnly, let qVec = LocalSemanticEmbedder.embed(trimmed) {
                 var stmt: OpaquePointer?
-                let sql = "SELECT chat_id, node_id, timestamp_ms, snippet, dim, vector FROM message_embeddings WHERE dim = ?;"
+                let sql = "SELECT chunk_id, chat_id, node_id, timestamp_ms, snippet, dim, vector, role FROM message_embeddings WHERE dim = ?;"
                 if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                     sqlite3_bind_int(stmt, 1, Int32(qVec.count))
                     while sqlite3_step(stmt) == SQLITE_ROW {
-                        let byteCount = Int(sqlite3_column_bytes(stmt, 5))
+                        let storedRole = sqlite3_column_text(stmt, 7).map { String(cString: $0) } ?? ""
+                        // Fast pre-filter when role is already recorded on the embedding row
+                        if !storedRole.isEmpty {
+                            let upperRole = storedRole.uppercased()
+                            switch filter.speaker {
+                            case .userOnly where !upperRole.contains("USER"):
+                                continue
+                            case .assistantOnly where !upperRole.contains("ASSISTANT"):
+                                continue
+                            case .attachmentsOnly where upperRole != "ATTACHMENT":
+                                continue
+                            case .userAndFiles where !upperRole.contains("USER") && upperRole != "ATTACHMENT":
+                                continue
+                            default:
+                                break
+                            }
+                        }
+
+                        let byteCount = Int(sqlite3_column_bytes(stmt, 6))
                         guard byteCount == qVec.count * MemoryLayout<Float>.size,
-                              let rawPtr = sqlite3_column_blob(stmt, 5) else { continue }
+                              let rawPtr = sqlite3_column_blob(stmt, 6) else { continue }
                         let floatPtr = rawPtr.assumingMemoryBound(to: Float.self)
                         let buf = UnsafeBufferPointer(start: floatPtr, count: qVec.count)
                         let sim = LocalSemanticEmbedder.cosineSimilarity(qVec, buf)
                         if sim >= 0.34 {
-                            let cid = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
-                            let nid = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
-                            let ts = sqlite3_column_int64(stmt, 2)
-                            let snip = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
-                            semanticHits.append((cid, nid, snip, sim, ts))
+                            let chunkId = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+                            let cid = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                            let rawNid = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+                            let nid = (rawNid?.isEmpty == false) ? rawNid : nil
+                            let ts = sqlite3_column_int64(stmt, 3)
+                            let snip = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
+
+                            let kind: String
+                            var attIdHint: String? = nil
+                            if chunkId.hasSuffix("|title") {
+                                kind = "title"
+                            } else if let range = chunkId.range(of: "|att|") {
+                                kind = "attachment"
+                                attIdHint = String(chunkId[range.upperBound...])
+                            } else {
+                                kind = "message"
+                            }
+                            semanticHits.append(RawSemHit(
+                                chunkId: chunkId, chatId: cid, nodeId: nid, kind: kind,
+                                attachmentIdHint: attIdHint, snippet: snip, similarity: sim, ts: ts, storedRole: storedRole
+                            ))
                         }
                     }
                 }
                 sqlite3_finalize(stmt)
                 semanticHits.sort { $0.similarity > $1.similarity }
-                if semanticHits.count > 60 { semanticHits = Array(semanticHits.prefix(60)) }
+                if semanticHits.count > 160 { semanticHits = Array(semanticHits.prefix(160)) }
             }
 
-            // 3. Reciprocal Rank Fusion (RRF) per chat_id
-            struct Agg {
+            // 3. Reciprocal Rank Fusion (RRF) at hit granularity (chatId + nodeId + kind + optional attachment discriminator)
+            struct HitAgg {
+                let key: String
+                let chatId: String
+                let nodeId: String?
+                let kind: String
+                var ftsTitle: String = ""
+                var attachmentIdHint: String? = nil
                 var rrfScore: Double = 0
-                var nodeId: String?
                 var snippet: String = ""
                 var hasKeyword = false
-                var keywordKind: String = "message"
                 var hasSemantic = false
-                var matchedDateMs: Int64?
+                var matchedDateMs: Int64 = 0
             }
-            var fused: [String: Agg] = [:]
+            var fused: [String: HitAgg] = [:]
 
             var kwRank = 0
-            var seenKwChats = Set<String>()
+            var seenKwKeys = Set<String>()
             for hit in keywordHits {
-                guard seenKwChats.insert(hit.chatId).inserted else { continue }
+                let disc = hit.kind == "attachment" ? "|\(hit.ftsTitle)" : ""
+                let key = "\(hit.chatId)|\(hit.nodeId ?? "")|\(hit.kind)\(disc)"
+                guard seenKwKeys.insert(key).inserted else { continue }
                 kwRank += 1
-                var entry = fused[hit.chatId] ?? Agg()
-                entry.rrfScore += 1.0 / Double(50 + kwRank)
-                entry.hasKeyword = true
-                entry.keywordKind = hit.kind
-                entry.nodeId = hit.nodeId
-                entry.snippet = hit.snippet.replacingOccurrences(of: "\n", with: " ")
-                fused[hit.chatId] = entry
+                var agg = fused[key] ?? HitAgg(key: key, chatId: hit.chatId, nodeId: hit.nodeId, kind: hit.kind)
+                agg.rrfScore += 1.0 / Double(50 + kwRank)
+                agg.hasKeyword = true
+                agg.ftsTitle = hit.ftsTitle
+                agg.snippet = hit.snippet.replacingOccurrences(of: "\n", with: " ")
+                fused[key] = agg
             }
 
             var semRank = 0
-            var seenSemChats = Set<String>()
+            var seenSemKeys = Set<String>()
             for hit in semanticHits {
-                guard seenSemChats.insert(hit.chatId).inserted else { continue }
+                let disc: String = {
+                    if hit.kind == "attachment" {
+                        if let aid = hit.attachmentIdHint, let att = try? fetchAttachmentByIdLocked(aid) {
+                            return "|\(att.name)"
+                        }
+                        return "|\(hit.chunkId)"
+                    }
+                    return ""
+                }()
+                let key = "\(hit.chatId)|\(hit.nodeId ?? "")|\(hit.kind)\(disc)"
+                guard seenSemKeys.insert(key).inserted else { continue }
                 semRank += 1
-                var entry = fused[hit.chatId] ?? Agg()
-                entry.rrfScore += (1.0 / Double(55 + semRank)) * Double(max(0.5, hit.similarity))
-                entry.hasSemantic = true
-                if entry.snippet.isEmpty { entry.snippet = hit.snippet }
-                if entry.nodeId == nil { entry.nodeId = hit.nodeId }
-                if entry.matchedDateMs == nil && hit.ts > 0 { entry.matchedDateMs = hit.ts }
-                fused[hit.chatId] = entry
+                var agg = fused[key] ?? HitAgg(key: key, chatId: hit.chatId, nodeId: hit.nodeId, kind: hit.kind)
+                agg.rrfScore += (1.0 / Double(55 + semRank)) * Double(max(0.5, hit.similarity))
+                agg.hasSemantic = true
+                if agg.attachmentIdHint == nil { agg.attachmentIdHint = hit.attachmentIdHint }
+                if agg.snippet.isEmpty { agg.snippet = hit.snippet }
+                if agg.matchedDateMs == 0 && hit.ts > 0 { agg.matchedDateMs = hit.ts }
+                fused[key] = agg
             }
 
-            // Optional account / attachment filtering
-            if account != nil || onlyWithFiles {
-                let allowed = Set(fetchAllSessionsUnlocked(account: account)
-                    .filter { !onlyWithFiles || ($0.savedAttachmentCount + $0.missingAttachmentCount) > 0 }
-                    .map(\.id))
-                fused = fused.filter { allowed.contains($0.key) }
+            guard !fused.isEmpty else { return [] }
+
+            // 4. Hydrate sessions, message nodes, and attachments for matched chats only
+            let sessions = fetchAllSessionsUnlocked(account: filter.account)
+            let allowedSessionsById: [String: ChatSessionSummary] = {
+                var map: [String: ChatSessionSummary] = [:]
+                let allowedSources = filter.sourceKinds.map { Set($0) }
+                for s in sessions {
+                    if filter.onlyWithFiles && (s.savedAttachmentCount + s.missingAttachmentCount) == 0 { continue }
+                    if let allowedSources, !allowedSources.contains(s.sourceKind) { continue }
+                    map[s.id] = s
+                }
+                return map
+            }()
+
+            let matchedChatIds = Set(fused.values.map(\.chatId)).intersection(allowedSessionsById.keys)
+            var nodesByChat: [String: [String: MessageNode]] = [:]
+            var attsByChat: [String: [AttachmentRecord]] = [:]
+            for cid in matchedChatIds {
+                nodesByChat[cid] = (try? fetchNodeMapLocked(chatId: cid)) ?? [:]
+                attsByChat[cid] = (try? fetchAttachmentsLocked(chatId: cid)) ?? []
             }
 
-            return fused.map { (chatId, agg) in
-                let source: SearchMatchSource = {
+            // 5. Build rich SearchHit values and apply speaker + date range filters
+            var out: [SearchHit] = []
+            for agg in fused.values {
+                guard let session = allowedSessionsById[agg.chatId] else { continue }
+                let chatNodes = nodesByChat[agg.chatId] ?? [:]
+                let chatAtts = attsByChat[agg.chatId] ?? []
+
+                let matchSource: SearchMatchSource = {
                     if agg.hasKeyword && agg.hasSemantic { return .hybridBoth }
                     if agg.hasKeyword {
-                        if agg.keywordKind == "title" { return .keywordTitle }
-                        if agg.keywordKind == "attachment" { return .attachmentText }
+                        if agg.kind == "title" { return .keywordTitle }
+                        if agg.kind == "attachment" { return .attachmentText }
                         return .keywordMessage
                     }
                     return .semanticMeaning
                 }()
-                return SearchResultItem(
-                    chatId: chatId,
-                    matchedNodeId: agg.nodeId,
-                    snippet: agg.snippet,
-                    matchSource: source,
-                    score: agg.rrfScore,
-                    matchedDateMs: agg.matchedDateMs
+
+                if agg.kind == "attachment" {
+                    guard filter.speaker == .all || filter.speaker == .userAndFiles || filter.speaker == .attachmentsOnly else {
+                        continue
+                    }
+                    var matchedAtt: AttachmentRecord? = nil
+                    if let aid = agg.attachmentIdHint {
+                        matchedAtt = chatAtts.first(where: { $0.id == aid })
+                    }
+                    if matchedAtt == nil, !agg.ftsTitle.isEmpty {
+                        matchedAtt = chatAtts.first(where: {
+                            $0.name == agg.ftsTitle && (agg.nodeId == nil || $0.messageNodeId == agg.nodeId)
+                        }) ?? chatAtts.first(where: { $0.name == agg.ftsTitle })
+                    }
+                    if matchedAtt == nil, let nid = agg.nodeId {
+                        matchedAtt = chatAtts.first(where: { $0.messageNodeId == nid })
+                    }
+                    let ts = matchedAtt?.timestampMs ?? (agg.matchedDateMs > 0 ? agg.matchedDateMs : session.updatedAtMs)
+                    if let sMs = filter.startDateMs, ts > 0, ts < sMs { continue }
+                    if let eMs = filter.endDateMs, ts > 0, ts >= eMs { continue }
+
+                    let full = matchedAtt?.extractedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let fallbackName = matchedAtt?.name ?? (agg.ftsTitle.isEmpty ? "Attached File" : agg.ftsTitle)
+                    let displaySnippet = agg.snippet.isEmpty
+                        ? (full.isEmpty ? fallbackName : String(full.replacingOccurrences(of: "\n", with: " ").prefix(200)))
+                        : agg.snippet
+                    out.append(SearchHit(
+                        id: agg.key,
+                        chatId: session.id,
+                        chatTitle: session.title,
+                        nodeId: matchedAtt?.messageNodeId ?? agg.nodeId,
+                        role: "ATTACHMENT",
+                        speakerLabel: fallbackName,
+                        timestampMs: ts,
+                        snippet: displaySnippet,
+                        fullText: full.isEmpty ? fallbackName : full,
+                        matchSource: matchSource,
+                        score: agg.rrfScore,
+                        matchedAttachment: matchedAtt,
+                        turnAttachments: matchedAtt.map { [$0] } ?? []
+                    ))
+                } else if agg.kind == "title" {
+                    guard filter.speaker == .all else { continue }
+                    let ts = session.updatedAtMs
+                    if let sMs = filter.startDateMs, ts > 0, ts < sMs { continue }
+                    if let eMs = filter.endDateMs, ts > 0, ts >= eMs { continue }
+                    out.append(SearchHit(
+                        id: agg.key,
+                        chatId: session.id,
+                        chatTitle: session.title,
+                        nodeId: nil,
+                        role: "TITLE",
+                        speakerLabel: "Chat Title",
+                        timestampMs: ts,
+                        snippet: session.title,
+                        fullText: session.title,
+                        matchSource: matchSource,
+                        score: agg.rrfScore,
+                        matchedAttachment: nil,
+                        turnAttachments: []
+                    ))
+                } else {
+                    guard let nid = agg.nodeId, let node = chatNodes[nid] else { continue }
+                    let isUser = node.isUser
+                    switch filter.speaker {
+                    case .all:
+                        break
+                    case .userOnly, .userAndFiles:
+                        guard isUser else { continue }
+                    case .assistantOnly:
+                        guard !isUser else { continue }
+                    case .attachmentsOnly:
+                        continue
+                    }
+                    let ts = node.timestampMs > 0 ? node.timestampMs : (agg.matchedDateMs > 0 ? agg.matchedDateMs : session.updatedAtMs)
+                    if let sMs = filter.startDateMs, ts > 0, ts < sMs { continue }
+                    if let eMs = filter.endDateMs, ts > 0, ts >= eMs { continue }
+
+                    let turnAtts = chatAtts.filter { $0.messageNodeId == node.nodeId }
+                    let speaker = isUser ? "You" : (node.modelOrProvider.isEmpty ? "AI" : node.modelOrProvider)
+                    let snip = agg.snippet.isEmpty
+                        ? String(node.text.replacingOccurrences(of: "\n", with: " ").prefix(220))
+                        : agg.snippet
+                    out.append(SearchHit(
+                        id: agg.key,
+                        chatId: session.id,
+                        chatTitle: session.title,
+                        nodeId: node.nodeId,
+                        role: node.role,
+                        speakerLabel: speaker,
+                        timestampMs: ts,
+                        snippet: snip,
+                        fullText: node.text,
+                        matchSource: matchSource,
+                        score: agg.rrfScore,
+                        matchedAttachment: nil,
+                        turnAttachments: turnAtts
+                    ))
+                }
+            }
+
+            return out.sorted {
+                if abs($0.score - $1.score) > 1e-9 { return $0.score > $1.score }
+                return $0.timestampMs > $1.timestampMs
+            }
+        }
+    }
+
+    /// Fetches the immediate parent and first reply around a matched turn so users can peek context on short "What I said" hits.
+    func fetchTurnContext(chatId: String, nodeId: String) -> (parent: MessageNode?, node: MessageNode?, firstReply: MessageNode?) {
+        queue.sync {
+            let map = (try? fetchNodeMapLocked(chatId: chatId)) ?? [:]
+            guard let node = map[nodeId] else { return (nil, nil, nil) }
+            let parent = node.parentId.flatMap { map[$0] }
+            let reply = node.childrenIds.compactMap { map[$0] }.first
+            return (parent, node, reply)
+        }
+    }
+
+    func search(query: String, account: String? = nil, onlyWithFiles: Bool = false) -> [SearchResultItem] {
+        var filter = SearchFilter()
+        filter.account = account
+        filter.onlyWithFiles = onlyWithFiles
+        return search(query: query, filter: filter)
+    }
+
+    func search(query: String, filter: SearchFilter) -> [SearchResultItem] {
+        let hits = searchHits(query: query, filter: filter)
+        var bestByChat: [String: SearchHit] = [:]
+        var scoreSumByChat: [String: Double] = [:]
+        for hit in hits {
+            scoreSumByChat[hit.chatId, default: 0] += hit.score
+            if let existing = bestByChat[hit.chatId] {
+                if hit.score > existing.score {
+                    bestByChat[hit.chatId] = hit
+                }
+            } else {
+                bestByChat[hit.chatId] = hit
+            }
+        }
+        return bestByChat.values
+            .map { best in
+                SearchResultItem(
+                    chatId: best.chatId,
+                    matchedNodeId: best.nodeId,
+                    snippet: best.snippet,
+                    matchSource: best.matchSource,
+                    score: scoreSumByChat[best.chatId] ?? best.score,
+                    matchedDateMs: best.timestampMs > 0 ? best.timestampMs : nil
                 )
             }
             .sorted { $0.score > $1.score }
+    }
+
+    // MARK: - Persistent Saved Clips & Durable File Preservation + Transcription
+
+    /// Preserves a durable SHA-256-deduplicated copy of an attached photo, PDF, or file under
+    /// `_vault_files/clips/` and extracts/transcribes its text (PDFKit + scanned-PDF/photo Vision OCR + RTF/text)
+    /// whenever text is present. Also backfills `attachments` & `messages_fts` for vault attachments.
+    func preserveAndTranscribeFile(
+        sourceURL: URL,
+        existingAttachment: AttachmentRecord? = nil,
+        highAccuracyOCR: Bool = true
+    ) -> (preservedURL: URL?, transcribedText: String?, sha256: String?, mimeType: String?) {
+        guard FileManager.default.fileExists(atPath: sourceURL.path) else {
+            return (nil, existingAttachment?.extractedText, existingAttachment?.sha256, existingAttachment?.mimeType)
         }
+
+        let name = existingAttachment?.name ?? sourceURL.lastPathComponent
+        let category = AttachmentCategory.classify(name: name, kind: existingAttachment?.kind ?? "file", mimeType: existingAttachment?.mimeType)
+        let sha = existingAttachment?.sha256 ?? Self.sha256File(at: sourceURL)
+
+        // Ensure a durable offline copy inside `_vault_files/clips/` so clips never lose files moved/deleted elsewhere
+        let clipsDir = backupRootURL
+            .appendingPathComponent("_vault_files", isDirectory: true)
+            .appendingPathComponent("clips", isDirectory: true)
+        var preservedURL: URL = sourceURL
+        do {
+            try FileManager.default.createDirectory(at: clipsDir, withIntermediateDirectories: true)
+            let safeBase = Self.sanitizeClipFileName(name)
+            let prefix = String((sha ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")).prefix(12))
+            let destURL = clipsDir.appendingPathComponent("\(prefix)_\(safeBase)")
+            if sourceURL.standardizedFileURL.path == destURL.standardizedFileURL.path {
+                preservedURL = destURL
+            } else if FileManager.default.fileExists(atPath: destURL.path) {
+                preservedURL = destURL
+            } else {
+                try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                preservedURL = destURL
+            }
+        } catch {
+            preservedURL = sourceURL
+        }
+
+        // Reuse existing extracted text if present, otherwise run on-demand PDFKit / Vision OCR / text transcription
+        let existingClean = existingAttachment?.extractedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let transcribed: String?
+        if !existingClean.isEmpty {
+            transcribed = existingClean
+        } else {
+            transcribed = AttachmentTextExtractor.extractText(
+                from: preservedURL,
+                category: category,
+                maxChars: 32_000,
+                highAccuracyOCR: highAccuracyOCR
+            )
+        }
+
+        // Backfill newly transcribed text into the Vault attachment record & FTS index for future searches
+        if let att = existingAttachment,
+           existingClean.isEmpty,
+           let newlyTranscribed = transcribed,
+           !newlyTranscribed.isEmpty {
+            updateAttachmentState(attachmentId: att.id, extractedText: newlyTranscribed)
+        }
+
+        let mime = existingAttachment?.mimeType ?? Self.inferMimeType(for: name)
+        return (preservedURL, transcribed, sha, mime)
+    }
+
+    private static func sanitizeClipFileName(_ raw: String) -> String {
+        let base = URL(fileURLWithPath: raw).lastPathComponent
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._- "))
+        let cleaned = base.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let out = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        return out.isEmpty ? "attached_file" : String(out.prefix(120))
+    }
+
+    private static func inferMimeType(for name: String) -> String {
+        switch URL(fileURLWithPath: name).pathExtension.lowercased() {
+        case "pdf": return "application/pdf"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "gif": return "image/gif"
+        case "txt", "md", "log": return "text/plain"
+        case "csv": return "text/csv"
+        case "json": return "application/json"
+        case "rtf": return "application/rtf"
+        case "mp3": return "audio/mpeg"
+        case "wav": return "audio/wav"
+        case "m4a": return "audio/mp4"
+        default: return "application/octet-stream"
+        }
+    }
+
+    func fetchAllClips() -> [SavedClip] {
+        queue.sync {
+            (try? fetchAllClipsLocked()) ?? []
+        }
+    }
+
+    func fetchClip(id: String) -> SavedClip? {
+        queue.sync {
+            try? fetchClipByIdLocked(id)
+        }
+    }
+
+    func saveClip(_ clip: SavedClip) throws {
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE;")
+            do {
+                let recipeJSON: String? = clip.queryRecipe
+                    .flatMap { try? JSONEncoder().encode($0) }
+                    .flatMap { String(data: $0, encoding: .utf8) }
+                let tagsJSON = (try? String(data: JSONEncoder().encode(clip.tags), encoding: .utf8)) ?? "[]"
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                let created = clip.createdAtMs > 0 ? clip.createdAtMs : nowMs
+                let updated = clip.updatedAtMs > 0 ? clip.updatedAtMs : nowMs
+
+                try run("""
+                    INSERT INTO saved_clips(
+                        id, title, notes, clip_mode, query_recipe_json, default_prompt,
+                        tags_json, is_pinned, created_at_ms, updated_at_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        notes = excluded.notes,
+                        clip_mode = excluded.clip_mode,
+                        query_recipe_json = excluded.query_recipe_json,
+                        default_prompt = excluded.default_prompt,
+                        tags_json = excluded.tags_json,
+                        is_pinned = excluded.is_pinned,
+                        updated_at_ms = excluded.updated_at_ms;
+                    """, binds: [
+                        clip.id, clip.title, clip.notes, clip.mode.rawValue, recipeJSON,
+                        clip.defaultPrompt, tagsJSON, clip.isPinned ? 1 : 0, created, updated
+                    ])
+
+                try run("DELETE FROM clip_items WHERE clip_id = ?;", binds: [clip.id])
+                for (idx, item) in clip.items.enumerated() {
+                    try insertClipItemLocked(item, clipId: clip.id, position: idx)
+                }
+                try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+                throw error
+            }
+        }
+    }
+
+    @discardableResult
+    func appendItems(_ newItems: [ClipItem], toClipId clipId: String, mergingQuery: String? = nil) throws -> Int {
+        try queue.sync {
+            guard var clip = try fetchClipByIdLocked(clipId) else { return 0 }
+            var existingKeys = Set(clip.items.map(\.dedupKey))
+            var added = 0
+            for var item in newItems {
+                guard existingKeys.insert(item.dedupKey).inserted else { continue }
+                item.clipId = clip.id
+                item.position = clip.items.count
+                clip.items.append(item)
+                added += 1
+            }
+            if let q = mergingQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+                if var recipe = clip.queryRecipe {
+                    if !recipe.queries.contains(where: { $0.caseInsensitiveCompare(q) == .orderedSame }) {
+                        recipe.queries.append(q)
+                        clip.queryRecipe = recipe
+                    }
+                } else {
+                    clip.queryRecipe = ClipQueryRecipe(queries: [q], filter: SearchFilter(), includeUserAttachments: true)
+                }
+            }
+            guard added > 0 || mergingQuery != nil else { return 0 }
+            clip.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+            try exec("BEGIN IMMEDIATE;")
+            do {
+                let recipeJSON: String? = clip.queryRecipe
+                    .flatMap { try? JSONEncoder().encode($0) }
+                    .flatMap { String(data: $0, encoding: .utf8) }
+                try run("UPDATE saved_clips SET query_recipe_json = ?, updated_at_ms = ? WHERE id = ?;",
+                        binds: [recipeJSON, clip.updatedAtMs, clip.id])
+                try run("DELETE FROM clip_items WHERE clip_id = ?;", binds: [clip.id])
+                for (idx, item) in clip.items.enumerated() {
+                    try insertClipItemLocked(item, clipId: clip.id, position: idx)
+                }
+                try exec("COMMIT;")
+            } catch {
+                try? exec("ROLLBACK;")
+                throw error
+            }
+            return added
+        }
+    }
+
+    func updateClipMetadata(
+        clipId: String,
+        title: String? = nil,
+        notes: String? = nil,
+        defaultPrompt: String? = nil,
+        isPinned: Bool? = nil,
+        mode: ClipMode? = nil
+    ) throws {
+        try queue.sync {
+            guard var clip = try fetchClipByIdLocked(clipId) else { return }
+            if let title { clip.title = title }
+            if let notes { clip.notes = notes }
+            if let defaultPrompt { clip.defaultPrompt = defaultPrompt }
+            if let isPinned { clip.isPinned = isPinned }
+            if let mode { clip.mode = mode }
+            clip.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            try run("""
+                UPDATE saved_clips
+                SET title = ?, notes = ?, default_prompt = ?, is_pinned = ?, clip_mode = ?, updated_at_ms = ?
+                WHERE id = ?;
+                """, binds: [
+                    clip.title, clip.notes, clip.defaultPrompt,
+                    clip.isPinned ? 1 : 0, clip.mode.rawValue, clip.updatedAtMs, clip.id
+                ])
+        }
+    }
+
+    func deleteClip(id: String) throws {
+        try queue.sync {
+            try run("DELETE FROM clip_items WHERE clip_id = ?;", binds: [id])
+            try run("DELETE FROM clip_runs WHERE clip_id = ?;", binds: [id])
+            try run("DELETE FROM saved_clips WHERE id = ?;", binds: [id])
+        }
+    }
+
+    func recordClipRun(_ runRecord: ClipRunRecord) throws {
+        try queue.sync {
+            try run("""
+                INSERT OR REPLACE INTO clip_runs(
+                    id, clip_id, provider_kind, provider_badge, model_name, prompt_text, result_chat_id, ran_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """, binds: [
+                    runRecord.id, runRecord.clipId, runRecord.providerKind, runRecord.providerBadge,
+                    runRecord.modelName, runRecord.promptText, runRecord.resultChatId, runRecord.ranAtMs
+                ])
+            try run("UPDATE saved_clips SET updated_at_ms = ? WHERE id = ?;",
+                    binds: [max(runRecord.ranAtMs, Int64(Date().timeIntervalSince1970 * 1000)), runRecord.clipId])
+        }
+    }
+
+    func fetchClipRuns(clipId: String) -> [ClipRunRecord] {
+        queue.sync {
+            var stmt: OpaquePointer?
+            let sql = """
+                SELECT id, clip_id, provider_kind, provider_badge, model_name, prompt_text, result_chat_id, ran_at_ms
+                FROM clip_runs WHERE clip_id = ? ORDER BY ran_at_ms DESC LIMIT 50;
+                """
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, clipId, -1, SQLITE_TRANSIENT)
+            var list: [ClipRunRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                list.append(ClipRunRecord(
+                    id: colString(stmt, 0),
+                    clipId: colString(stmt, 1),
+                    providerKind: colString(stmt, 2),
+                    providerBadge: colString(stmt, 3),
+                    modelName: colString(stmt, 4),
+                    promptText: colString(stmt, 5),
+                    resultChatId: colOptString(stmt, 6),
+                    ranAtMs: sqlite3_column_int64(stmt, 7)
+                ))
+            }
+            return list
+        }
+    }
+
+    private func insertClipItemLocked(_ item: ClipItem, clipId: String, position: Int) throws {
+        try run("""
+            INSERT OR REPLACE INTO clip_items(
+                id, clip_id, position, item_kind, chat_id, chat_title, node_id, role, speaker_label,
+                timestamp_ms, source_query, match_source, language, original_text, edited_text,
+                transcribed_text, attachment_id, attachment_name, attachment_mime, attachment_category,
+                attachment_sha256, local_file_path, is_included
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """, binds: [
+                item.id, clipId, position, item.kind.rawValue, item.chatId, item.chatTitle,
+                item.nodeId, item.role, item.speakerLabel, item.timestampMs, item.sourceQuery,
+                item.matchSource, item.language, item.originalText, item.editedText,
+                item.transcribedText, item.attachmentId, item.attachmentName, item.attachmentMime,
+                item.attachmentCategoryRaw, item.attachmentSha256, item.localFilePath,
+                item.isIncluded ? 1 : 0
+            ])
+    }
+
+    private func fetchAllClipsLocked() throws -> [SavedClip] {
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT id, title, notes, clip_mode, query_recipe_json, default_prompt,
+                   tags_json, is_pinned, created_at_ms, updated_at_ms
+            FROM saved_clips
+            ORDER BY is_pinned DESC, updated_at_ms DESC;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var clips: [SavedClip] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            var clip = readClipRow(stmt)
+            clip.items = (try? fetchClipItemsLocked(clipId: clip.id)) ?? []
+            clip.runCount = (try? scalarIntLocked("SELECT COUNT(*) FROM clip_runs WHERE clip_id = ?;", binds: [clip.id])) ?? 0
+            clips.append(clip)
+        }
+        return clips
+    }
+
+    private func fetchClipByIdLocked(_ id: String) throws -> SavedClip? {
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT id, title, notes, clip_mode, query_recipe_json, default_prompt,
+                   tags_json, is_pinned, created_at_ms, updated_at_ms
+            FROM saved_clips WHERE id = ? LIMIT 1;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        var clip = readClipRow(stmt)
+        clip.items = (try? fetchClipItemsLocked(clipId: clip.id)) ?? []
+        clip.runCount = (try? scalarIntLocked("SELECT COUNT(*) FROM clip_runs WHERE clip_id = ?;", binds: [clip.id])) ?? 0
+        return clip
+    }
+
+    private func readClipRow(_ stmt: OpaquePointer?) -> SavedClip {
+        let recipe = colOptString(stmt, 4).flatMap { try? JSONDecoder().decode(ClipQueryRecipe.self, from: Data($0.utf8)) }
+        let tags = (try? JSONDecoder().decode([String].self, from: Data(colString(stmt, 6).utf8))) ?? []
+        return SavedClip(
+            id: colString(stmt, 0),
+            title: colString(stmt, 1),
+            notes: colString(stmt, 2),
+            mode: ClipMode(rawValue: colString(stmt, 3)) ?? .staticSnapshot,
+            queryRecipe: recipe,
+            defaultPrompt: colString(stmt, 5),
+            tags: tags,
+            isPinned: sqlite3_column_int(stmt, 7) != 0,
+            createdAtMs: sqlite3_column_int64(stmt, 8),
+            updatedAtMs: sqlite3_column_int64(stmt, 9),
+            items: [],
+            runCount: 0
+        )
+    }
+
+    private func fetchClipItemsLocked(clipId: String) throws -> [ClipItem] {
+        var stmt: OpaquePointer?
+        let sql = """
+            SELECT id, clip_id, position, item_kind, chat_id, chat_title, node_id, role, speaker_label,
+                   timestamp_ms, source_query, match_source, language, original_text, edited_text,
+                   transcribed_text, attachment_id, attachment_name, attachment_mime, attachment_category,
+                   attachment_sha256, local_file_path, is_included
+            FROM clip_items WHERE clip_id = ? ORDER BY position ASC;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, clipId, -1, SQLITE_TRANSIENT)
+        var out: [ClipItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append(ClipItem(
+                id: colString(stmt, 0),
+                clipId: colString(stmt, 1),
+                position: Int(sqlite3_column_int(stmt, 2)),
+                kind: ClipItemKind(rawValue: colString(stmt, 3)) ?? .messageExcerpt,
+                chatId: colOptString(stmt, 4),
+                chatTitle: colString(stmt, 5),
+                nodeId: colOptString(stmt, 6),
+                role: colString(stmt, 7),
+                speakerLabel: colString(stmt, 8),
+                timestampMs: sqlite3_column_int64(stmt, 9),
+                sourceQuery: colOptString(stmt, 10),
+                matchSource: colOptString(stmt, 11),
+                language: colString(stmt, 12),
+                originalText: colString(stmt, 13),
+                editedText: colString(stmt, 14),
+                transcribedText: colString(stmt, 15),
+                attachmentId: colOptString(stmt, 16),
+                attachmentName: colOptString(stmt, 17),
+                attachmentMime: colOptString(stmt, 18),
+                attachmentCategoryRaw: colOptString(stmt, 19),
+                attachmentSha256: colOptString(stmt, 20),
+                localFilePath: colOptString(stmt, 21),
+                isIncluded: sqlite3_column_int(stmt, 22) != 0
+            ))
+        }
+        return out
     }
 
     private static func makeSafeFTSQuery(_ input: String) -> String? {
@@ -1646,7 +2400,7 @@ final class VaultStore: @unchecked Sendable {
                 binds: [chatId, title, title])
 
         if let titleVec = LocalSemanticEmbedder.embed(title) {
-            try saveEmbeddingLocked(chunkId: "\(chatId)|title", chatId: chatId, nodeId: nil, timestampMs: 0, snippet: title, vector: titleVec)
+            try saveEmbeddingLocked(chunkId: "\(chatId)|title", chatId: chatId, nodeId: nil, timestampMs: 0, snippet: title, vector: titleVec, role: "TITLE")
         }
 
         for node in nodes where !node.text.isEmpty {
@@ -1655,7 +2409,7 @@ final class VaultStore: @unchecked Sendable {
             let combined = "\(title): \(node.text)"
             if let vec = LocalSemanticEmbedder.embed(combined) {
                 let snip = String(node.text.replacingOccurrences(of: "\n", with: " ").prefix(180))
-                try saveEmbeddingLocked(chunkId: "\(chatId)|\(node.nodeId)", chatId: chatId, nodeId: node.nodeId, timestampMs: node.timestampMs, snippet: snip, vector: vec)
+                try saveEmbeddingLocked(chunkId: "\(chatId)|\(node.nodeId)", chatId: chatId, nodeId: node.nodeId, timestampMs: node.timestampMs, snippet: snip, vector: vec, role: node.role)
             }
         }
 
@@ -1665,17 +2419,17 @@ final class VaultStore: @unchecked Sendable {
                     binds: [chatId, att.messageNodeId, att.name, searchable])
             if let ext = att.extractedText, !ext.isEmpty, let vec = LocalSemanticEmbedder.embed("\(att.name): \(ext)") {
                 let snip = "\(att.name): " + String(ext.replacingOccurrences(of: "\n", with: " ").prefix(140))
-                try saveEmbeddingLocked(chunkId: "\(chatId)|att|\(att.id)", chatId: chatId, nodeId: att.messageNodeId, timestampMs: att.timestampMs, snippet: snip, vector: vec)
+                try saveEmbeddingLocked(chunkId: "\(chatId)|att|\(att.id)", chatId: chatId, nodeId: att.messageNodeId, timestampMs: att.timestampMs, snippet: snip, vector: vec, role: "ATTACHMENT")
             }
         }
     }
 
-    private func saveEmbeddingLocked(chunkId: String, chatId: String, nodeId: String?, timestampMs: Int64, snippet: String, vector: [Float]) throws {
+    private func saveEmbeddingLocked(chunkId: String, chatId: String, nodeId: String?, timestampMs: Int64, snippet: String, vector: [Float], role: String = "") throws {
         let data = vector.withUnsafeBufferPointer { Data(buffer: $0) }
         try run("""
-            INSERT OR REPLACE INTO message_embeddings(chunk_id, chat_id, node_id, timestamp_ms, snippet, dim, vector)
-            VALUES(?, ?, ?, ?, ?, ?, ?);
-            """, binds: [chunkId, chatId, nodeId, timestampMs, snippet, vector.count, data])
+            INSERT OR REPLACE INTO message_embeddings(chunk_id, chat_id, node_id, timestamp_ms, snippet, dim, vector, role)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?);
+            """, binds: [chunkId, chatId, nodeId, timestampMs, snippet, vector.count, data, role])
     }
 
     private func saveNodeLocked(_ node: MessageNode, seqOrder: Int) throws {

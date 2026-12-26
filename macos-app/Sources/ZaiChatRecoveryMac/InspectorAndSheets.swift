@@ -1074,6 +1074,11 @@ struct CherryPickWorkbenchSheet: View {
     @ViewState private var showInlineCamera: Bool = false
     @ViewState private var showInlineScreenStudio: Bool = false
     @ViewState private var croppingBasketIndex: Int? = nil
+    @ViewState private var includeTranscribedFileText: Bool = true
+    @ViewState private var scrubPrivacyBeforeSend: Bool = false
+    @ViewState private var clipStatusBanner: String? = nil
+    @ViewState private var showSaveClipInlinePopover: Bool = false
+    @ViewState private var quickClipTitle: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1125,10 +1130,13 @@ struct CherryPickWorkbenchSheet: View {
                     backupRoot: state.vault.backupRootURL
                 ) { editedURL in
                     let note = state.cherryPickBasket[idx].editableText
+                    let cat = AttachmentCategory.classify(name: editedURL.lastPathComponent, kind: "file", mimeType: nil)
+                    let ocr = AttachmentTextExtractor.extractText(from: editedURL, category: cat, maxChars: 32_000, highAccuracyOCR: true) ?? ""
                     state.cherryPickBasket[idx] = CherryPickItem(
                         id: "file|\(editedURL.standardizedFileURL.path)",
                         kind: .localMacFile(editedURL),
                         editableText: note,
+                        transcribedText: ocr,
                         isIncluded: state.cherryPickBasket[idx].isIncluded
                     )
                     selectedItemID = state.cherryPickBasket[idx].id
@@ -1204,6 +1212,65 @@ struct CherryPickWorkbenchSheet: View {
                 Label("Files / PDFs…", systemImage: "plus.rectangle.on.folder")
             }
             .buttonStyle(.bordered)
+
+            if !state.savedClips.isEmpty {
+                Menu {
+                    ForEach(state.savedClips) { clip in
+                        Button("Load \"\(clip.title)\" (\(clip.items.count))") {
+                            state.cherryPickBasket = ClipBuilder.cherryPickItems(from: clip.items, vault: state.vault)
+                            state.activeWorkbenchClipId = clip.id
+                            selectedItemID = state.cherryPickBasket.first?.id
+                            if userQuestion.isEmpty && !clip.defaultPrompt.isEmpty {
+                                userQuestion = clip.defaultPrompt
+                            }
+                            clipStatusBanner = "Loaded Saved Clip \"\(clip.title)\"."
+                        }
+                    }
+                } label: {
+                    Label("Load Clip", systemImage: "bookmark")
+                }
+                .menuStyle(.borderedButton)
+            }
+
+            Button {
+                quickClipTitle = newConversationTitle == "Cherry-Picked Synthesis"
+                    ? "Saved Clip (\(Date().formatted(date: .abbreviated, time: .omitted)))"
+                    : newConversationTitle
+                showSaveClipInlinePopover = true
+            } label: {
+                Label("Save as Clip", systemImage: "bookmark.fill")
+            }
+            .buttonStyle(.bordered)
+            .disabled(state.cherryPickBasket.isEmpty)
+            .popover(isPresented: $showSaveClipInlinePopover, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Save Basket as Reusable Clip")
+                        .font(.headline)
+                    Text("Saves every excerpt plus attached photos, PDFs, and their transcribed text so you can reuse them with any local or online service.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Clip Title", text: $quickClipTitle)
+                        .textFieldStyle(.roundedBorder)
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { showSaveClipInlinePopover = false }
+                        Button("Save Clip") {
+                            let clean = quickClipTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let saved = state.createAndSaveClipFromBasket(
+                                title: clean.isEmpty ? "Saved Clip" : clean,
+                                defaultPrompt: userQuestion
+                            ) {
+                                clipStatusBanner = "Saved Clip \"\(saved.title)\" (\(saved.items.count) items, \(saved.transcribedFileCount) transcribed file(s))."
+                            }
+                            showSaveClipInlinePopover = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(quickClipTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                .padding(14)
+                .frame(width: 340)
+            }
         }
     }
 
@@ -1310,21 +1377,57 @@ struct CherryPickWorkbenchSheet: View {
                 }
                 .listStyle(.inset)
 
-                // Trim / Note Editor for Selected Item
+                // Trim / Note & Transcribed Text Editor for Selected Item
                 if let selId = selectedItemID,
                    let selIdx = state.cherryPickBasket.firstIndex(where: { $0.id == selId }) {
                     let isFile = state.cherryPickBasket[selIdx].isAttachment
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(isFile ? "Optional note about this file:" : "Edit / trim excerpt (keep just the lines you want):")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        TextEditor(text: Binding(
-                            get: { state.cherryPickBasket[selIdx].editableText },
-                            set: { state.cherryPickBasket[selIdx].editableText = $0 }
-                        ))
-                        .font(.system(size: 12, design: .monospaced))
-                        .frame(height: 110)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    VStack(alignment: .leading, spacing: 6) {
+                        if isFile {
+                            HStack {
+                                Text("Transcribed / extracted text (from Photo / PDF):")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if let url = state.cherryPickBasket[selIdx].fileURL {
+                                    Button("Re-OCR") {
+                                        let cat = AttachmentCategory.classify(name: url.lastPathComponent, kind: "file", mimeType: nil)
+                                        let extracted = AttachmentTextExtractor.extractText(from: url, category: cat, maxChars: 32_000, highAccuracyOCR: true) ?? ""
+                                        state.cherryPickBasket[selIdx].transcribedText = extracted
+                                        clipStatusBanner = extracted.isEmpty
+                                            ? "No readable text found in \(url.lastPathComponent)."
+                                            : "Transcribed \(extracted.count) chars from \(url.lastPathComponent)."
+                                    }
+                                    .font(.caption2)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                            TextEditor(text: Binding(
+                                get: { state.cherryPickBasket[selIdx].transcribedText },
+                                set: { state.cherryPickBasket[selIdx].transcribedText = $0 }
+                            ))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(height: 82)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                            TextField("Optional note about this file…", text: Binding(
+                                get: { state.cherryPickBasket[selIdx].editableText },
+                                set: { state.cherryPickBasket[selIdx].editableText = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        } else {
+                            Text("Edit / trim excerpt (keep just the lines you want):")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            TextEditor(text: Binding(
+                                get: { state.cherryPickBasket[selIdx].editableText },
+                                set: { state.cherryPickBasket[selIdx].editableText = $0 }
+                            ))
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(height: 110)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
                     }
                 }
             }
@@ -1348,6 +1451,25 @@ struct CherryPickWorkbenchSheet: View {
                             }
                             .labelsHidden()
                             Spacer()
+                            Label(
+                                primaryProvider.isLocalPrivate ? "Local" : "Online",
+                                systemImage: primaryProvider.isLocalPrivate ? "lock.laptopcomputer" : "globe"
+                            )
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(primaryProvider.isLocalPrivate ? .green : .blue)
+                        }
+
+                        HStack(spacing: 12) {
+                            Toggle("Include file transcribed text", isOn: $includeTranscribedFileText)
+                                .font(.caption2)
+                            Toggle("Scrub private details", isOn: $scrubPrivacyBeforeSend)
+                                .font(.caption2)
+                        }
+
+                        if let banner = clipStatusBanner {
+                            Text(banner)
+                                .font(.caption2)
+                                .foregroundStyle(.green)
                         }
 
                         TextField("Ask any question across these picked excerpts, photos & PDFs…", text: $userQuestion, axis: .vertical)
@@ -1358,6 +1480,41 @@ struct CherryPickWorkbenchSheet: View {
                             TextField("New vault title", text: $newConversationTitle)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.caption)
+
+                            Menu {
+                                Button("Copy Prompt-Ready Markdown") {
+                                    let assembled = CherryPickAssembler.assemble(
+                                        items: state.cherryPickBasket,
+                                        vault: state.vault,
+                                        scrubPrivacy: scrubPrivacyBeforeSend,
+                                        includeTranscribedFileText: includeTranscribedFileText
+                                    )
+                                    let q = scrubPrivacyBeforeSend ? ClipPrivacyScrubber.scrub(userQuestion) : userQuestion
+                                    let out = q.isEmpty ? assembled.contextMarkdown : "\(assembled.contextMarkdown)\n---\n\n### Question\n\(q)"
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(out, forType: .string)
+                                    clipStatusBanner = "Copied Clip + transcribed file text to clipboard."
+                                }
+                                Divider()
+                                ForEach(ExternalWebDestination.allCases.filter { $0 != .custom }) { dest in
+                                    Button("Copy & Open \(dest.rawValue)") {
+                                        let assembled = CherryPickAssembler.assemble(
+                                            items: state.cherryPickBasket,
+                                            vault: state.vault,
+                                            scrubPrivacy: scrubPrivacyBeforeSend,
+                                            includeTranscribedFileText: includeTranscribedFileText
+                                        )
+                                        let q = scrubPrivacyBeforeSend ? ClipPrivacyScrubber.scrub(userQuestion) : userQuestion
+                                        let out = q.isEmpty ? assembled.contextMarkdown : "\(assembled.contextMarkdown)\n---\n\n### Question\n\(q)"
+                                        clipStatusBanner = ClipQueryFormatter.copyAndOpenWebService(destination: dest, payload: out)
+                                    }
+                                }
+                            } label: {
+                                Label("Copy / Web", systemImage: "arrow.up.forward.app")
+                            }
+                            .menuStyle(.borderedButton)
+                            .disabled(state.cherryPickBasket.isEmpty)
+
                             Button {
                                 Task { await runPrimaryAsk() }
                             } label: {
@@ -1523,13 +1680,19 @@ struct CherryPickWorkbenchSheet: View {
         reviewProvenance = nil
         defer { isRunningPrimary = false }
 
-        let assembled = CherryPickAssembler.assemble(items: state.cherryPickBasket, vault: state.vault)
+        let assembled = CherryPickAssembler.assemble(
+            items: state.cherryPickBasket,
+            vault: state.vault,
+            scrubPrivacy: scrubPrivacyBeforeSend,
+            includeTranscribedFileText: includeTranscribedFileText
+        )
+        let questionToSend = scrubPrivacyBeforeSend ? ClipPrivacyScrubber.scrub(userQuestion) : userQuestion
         do {
             let outcome = try await FollowUpService.askCherryPicked(
                 assembledContextMarkdown: assembled.contextMarkdown,
                 preparedFiles: assembled.preparedFiles,
                 sourceRefs: assembled.sourceRefs,
-                userQuestion: userQuestion,
+                userQuestion: questionToSend,
                 provider: primaryProvider,
                 settings: state.providerSettings
             )

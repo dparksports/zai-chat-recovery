@@ -114,7 +114,12 @@ enum MultimodalAttachmentPreparer {
 // MARK: - Cherry-Pick Context Assembler
 
 enum CherryPickAssembler {
-    static func assemble(items: [CherryPickItem], vault: VaultStore) -> (
+    static func assemble(
+        items: [CherryPickItem],
+        vault: VaultStore,
+        scrubPrivacy: Bool = false,
+        includeTranscribedFileText: Bool = true
+    ) -> (
         contextMarkdown: String,
         preparedFiles: [PreparedMultimodalAttachment],
         attachmentRecords: [AttachmentRecord],
@@ -129,10 +134,14 @@ enum CherryPickAssembler {
         var sourceRefs: [ContextSourceRef] = []
         var seenPaths = Set<String>()
 
+        func maybeScrub(_ s: String) -> String {
+            scrubPrivacy ? ClipPrivacyScrubber.scrub(s) : s
+        }
+
         for item in activeItems {
             switch item.kind {
             case .messageExcerpt(let chatId, let chatTitle, let nodeId, let role, let author, let ts):
-                let body = item.editableText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let body = maybeScrub(item.editableText.trimmingCharacters(in: .whitespacesAndNewlines))
                 guard !body.isEmpty else { continue }
                 sectionNum += 1
                 let tag = "S\(sectionNum)"
@@ -155,7 +164,7 @@ enum CherryPickAssembler {
                 ))
 
             case .codeSnippet(let chatId, let chatTitle, let nodeId, let lang):
-                let body = item.editableText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let body = maybeScrub(item.editableText.trimmingCharacters(in: .whitespacesAndNewlines))
                 guard !body.isEmpty else { continue }
                 sectionNum += 1
                 let tag = "S\(sectionNum)"
@@ -179,17 +188,33 @@ enum CherryPickAssembler {
                 attachmentRecords.append(att)
                 fileNum += 1
                 let tag = "F\(fileNum)"
-                var extractedPreview = att.extractedText ?? ""
+                let overrideTranscript = item.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                var extractedText = overrideTranscript.isEmpty ? (att.extractedText ?? "") : overrideTranscript
                 if let url, seenPaths.insert(url.standardizedFileURL.path).inserted,
-                   let prep = MultimodalAttachmentPreparer.prepareFile(at: url, mimeHint: att.mimeType, existingExtractedText: att.extractedText) {
+                   let prep = MultimodalAttachmentPreparer.prepareFile(
+                       at: url,
+                       mimeHint: att.mimeType,
+                       existingExtractedText: extractedText.isEmpty ? nil : extractedText
+                   ) {
                     preparedFiles.append(prep)
-                    if extractedPreview.isEmpty { extractedPreview = prep.extractedText ?? "" }
+                    if extractedText.isEmpty { extractedText = prep.extractedText ?? "" }
                 }
                 let srcKind: ContextSourceKind = att.category == .image ? .photo : (att.name.lowercased().hasSuffix(".pdf") ? .pdf : .file)
-                let note = item.editableText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let note = maybeScrub(item.editableText.trimmingCharacters(in: .whitespacesAndNewlines))
+                let cleanTranscript = maybeScrub(extractedText.trimmingCharacters(in: .whitespacesAndNewlines))
                 md += "- **[\(tag)] Attached \(srcKind.rawValue) `\(att.name)`** *(from \"\(att.chatTitle)\")*"
                 if !note.isEmpty { md += " — User note: \(note)" }
-                md += "\n\n"
+                md += "\n"
+                if includeTranscribedFileText && !cleanTranscript.isEmpty {
+                    let clipped = cleanTranscript.count > 8_000
+                        ? String(cleanTranscript.prefix(8_000)) + "\n_(…trimmed \(cleanTranscript.count - 8_000) chars of transcribed text)_"
+                        : cleanTranscript
+                    md += "  > **Transcribed text from `\(att.name)`:**\n"
+                    for line in clipped.components(separatedBy: .newlines) {
+                        md += "  > \(line)\n"
+                    }
+                }
+                md += "\n"
                 sourceRefs.append(ContextSourceRef(
                     tag: tag,
                     kind: srcKind,
@@ -198,21 +223,25 @@ enum CherryPickAssembler {
                     sourceChatId: att.chatId.isEmpty ? nil : att.chatId,
                     sourceChatTitle: att.chatTitle.isEmpty ? nil : att.chatTitle,
                     sourceNodeId: att.messageNodeId.isEmpty ? nil : att.messageNodeId,
-                    excerptPreview: String((note.isEmpty ? extractedPreview : "\(note)\n\(extractedPreview)").prefix(320)),
+                    excerptPreview: String((note.isEmpty ? cleanTranscript : "\(note)\n\(cleanTranscript)").prefix(320)),
                     localFilePath: url?.path
                 ))
 
             case .localMacFile(let url):
                 fileNum += 1
                 let tag = "F\(fileNum)"
-                var extractedPreview = ""
+                let overrideTranscript = item.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                var extractedText = overrideTranscript
                 let extLower = url.pathExtension.lowercased()
                 let cat = AttachmentCategory.classify(name: url.lastPathComponent, kind: "file", mimeType: nil)
                 let srcKind: ContextSourceKind = cat == .image ? .photo : (extLower == "pdf" ? .pdf : .file)
                 if seenPaths.insert(url.standardizedFileURL.path).inserted,
-                   let prep = MultimodalAttachmentPreparer.prepareFile(at: url) {
+                   let prep = MultimodalAttachmentPreparer.prepareFile(
+                       at: url,
+                       existingExtractedText: extractedText.isEmpty ? nil : extractedText
+                   ) {
                     preparedFiles.append(prep)
-                    extractedPreview = prep.extractedText ?? ""
+                    if extractedText.isEmpty { extractedText = prep.extractedText ?? "" }
                     attachmentRecords.append(AttachmentRecord(
                         id: "local|\(UUID().uuidString)|\(prep.fileName)",
                         chatId: "", chatTitle: "Mac File", messageNodeId: "",
@@ -222,13 +251,24 @@ enum CherryPickAssembler {
                         mimeType: prep.mimeType, declaredSize: prep.fileSize, actualSize: prep.fileSize,
                         sha256: VaultStore.sha256File(at: url), localRelativePath: nil,
                         absoluteOverridePath: url.path, onlineState: .localOnly,
-                        offlineState: .userLinked, extractedText: prep.extractedText, lastError: nil
+                        offlineState: .userLinked, extractedText: extractedText.isEmpty ? prep.extractedText : extractedText, lastError: nil
                     ))
                 }
-                let note = item.editableText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let note = maybeScrub(item.editableText.trimmingCharacters(in: .whitespacesAndNewlines))
+                let cleanTranscript = maybeScrub(extractedText.trimmingCharacters(in: .whitespacesAndNewlines))
                 md += "- **[\(tag)] Attached \(srcKind.rawValue) `\(url.lastPathComponent)`**"
                 if !note.isEmpty { md += " — User note: \(note)" }
-                md += "\n\n"
+                md += "\n"
+                if includeTranscribedFileText && !cleanTranscript.isEmpty {
+                    let clipped = cleanTranscript.count > 8_000
+                        ? String(cleanTranscript.prefix(8_000)) + "\n_(…trimmed \(cleanTranscript.count - 8_000) chars of transcribed text)_"
+                        : cleanTranscript
+                    md += "  > **Transcribed text from `\(url.lastPathComponent)`:**\n"
+                    for line in clipped.components(separatedBy: .newlines) {
+                        md += "  > \(line)\n"
+                    }
+                }
+                md += "\n"
                 sourceRefs.append(ContextSourceRef(
                     tag: tag,
                     kind: srcKind,
@@ -237,7 +277,7 @@ enum CherryPickAssembler {
                     sourceChatId: nil,
                     sourceChatTitle: nil,
                     sourceNodeId: nil,
-                    excerptPreview: String((note.isEmpty ? extractedPreview : "\(note)\n\(extractedPreview)").prefix(320)),
+                    excerptPreview: String((note.isEmpty ? cleanTranscript : "\(note)\n\(cleanTranscript)").prefix(320)),
                     localFilePath: url.path
                 ))
             }

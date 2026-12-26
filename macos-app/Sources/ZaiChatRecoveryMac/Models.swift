@@ -347,12 +347,88 @@ struct AttachmentRecord: Identifiable, Hashable, Sendable {
 
 // MARK: - Hybrid Search & Time Travel
 
-enum SearchMatchSource: String, Sendable {
+enum SearchMatchSource: String, Codable, Hashable, Sendable {
     case keywordTitle = "Title match"
     case keywordMessage = "Exact match"
     case attachmentText = "Inside file"
     case semanticMeaning = "Related meaning"
     case hybridBoth = "Exact + meaning"
+}
+
+enum SearchSpeakerFilter: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case all = "All"
+    case userOnly = "What I Said"
+    case userAndFiles = "My Words + Files"
+    case assistantOnly = "AI Replies"
+    case attachmentsOnly = "Files & OCR"
+
+    var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .all: return "text.magnifyingglass"
+        case .userOnly: return "person.fill"
+        case .userAndFiles: return "person.crop.rectangle.stack"
+        case .assistantOnly: return "sparkles"
+        case .attachmentsOnly: return "paperclip"
+        }
+    }
+}
+
+enum SearchMatchMode: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case hybrid = "Exact + Meaning"
+    case keywordOnly = "Exact Words"
+    case semanticOnly = "Meaning"
+
+    var id: String { rawValue }
+}
+
+struct SearchFilter: Codable, Hashable, Sendable {
+    var speaker: SearchSpeakerFilter = .all
+    var mode: SearchMatchMode = .hybrid
+    var sourceKinds: [SessionSourceKind]? = nil
+    var account: String? = nil
+    var onlyWithFiles: Bool = false
+    var startDateMs: Int64? = nil
+    var endDateMs: Int64? = nil
+}
+
+struct SearchHit: Identifiable, Hashable, Sendable {
+    let id: String
+    let chatId: String
+    let chatTitle: String
+    let nodeId: String?
+    let role: String                      // "USER" | "ASSISTANT" | "ATTACHMENT" | "TITLE"
+    let speakerLabel: String              // "You" | provider name | "File" | "Title"
+    let timestampMs: Int64
+    let snippet: String
+    let fullText: String
+    let matchSource: SearchMatchSource
+    let score: Double
+    let matchedAttachment: AttachmentRecord?
+    let turnAttachments: [AttachmentRecord]
+
+    var isUserMessage: Bool {
+        matchedAttachment == nil && role.uppercased().contains("USER")
+    }
+
+    var isAttachmentHit: Bool {
+        matchedAttachment != nil || role.uppercased() == "ATTACHMENT"
+    }
+
+    var date: Date? {
+        timestampMs > 0 ? Date(timeIntervalSince1970: Double(timestampMs) / 1000.0) : nil
+    }
+
+    var hasTranscribedAttachmentText: Bool {
+        if let ma = matchedAttachment, let txt = ma.extractedText, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return turnAttachments.contains { att in
+            guard let txt = att.extractedText else { return false }
+            return !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
 }
 
 struct SearchResultItem: Identifiable, Hashable, Sendable {
@@ -463,6 +539,15 @@ enum FollowUpProviderKind: String, CaseIterable, Identifiable, Codable, Sendable
         case .openAICompatible: return "Custom AI"
         }
     }
+
+    var isLocalPrivate: Bool {
+        switch self {
+        case .appleLocal, .ollamaLocal:
+            return true
+        case .zaiWeb, .geminiWeb, .zaiAPI, .anthropic, .openAI, .gemini, .openAICompatible:
+            return false
+        }
+    }
 }
 
 struct ProviderSettings: Codable, Equatable, Sendable {
@@ -490,7 +575,15 @@ struct CherryPickItem: Identifiable, Hashable, Sendable {
     let id: String
     let kind: Kind
     var editableText: String
+    var transcribedText: String = ""
     var isIncluded: Bool = true
+
+    var isUserSaid: Bool {
+        if case .messageExcerpt(_, _, _, let role, _, _) = kind {
+            return role.uppercased().contains("USER")
+        }
+        return false
+    }
 
     var title: String {
         switch kind {
@@ -636,6 +729,215 @@ struct ResponseProvenance: Codable, Hashable, Sendable {
     let reviewFocus: String?
     let sources: [ContextSourceRef]
     let attributions: [ClaimAttribution]
+}
+
+// MARK: - Persistent Saved Clips (Curated "What I Said" + Attached Photos/PDFs & Transcribed Text)
+
+enum ClipMode: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case staticSnapshot = "static"
+    case smartRefreshable = "smart"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .staticSnapshot: return "Static Snapshot"
+        case .smartRefreshable: return "Refreshable Search Clip"
+        }
+    }
+}
+
+enum ClipItemKind: String, Codable, Hashable, Sendable {
+    case messageExcerpt = "message_excerpt"
+    case codeSnippet = "code_snippet"
+    case vaultAttachment = "vault_attachment"
+    case localFile = "local_file"
+    case note = "note"
+}
+
+enum ClipSortOrder: String, CaseIterable, Identifiable, Sendable {
+    case manual = "Manual Order"
+    case chronological = "Timeline (Oldest First)"
+    case reverseChronological = "Newest First"
+    case byChat = "Group by Chat"
+
+    var id: String { rawValue }
+}
+
+enum ClipItemFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All Items"
+    case userSaidOnly = "Only What I Said"
+    case filesOnly = "Photos, PDFs & Files"
+
+    var id: String { rawValue }
+}
+
+enum ClipExportFormat: String, CaseIterable, Identifiable, Sendable {
+    case promptMarkdown = "Prompt-Ready Markdown"
+    case myWordsAndFileText = "My Words + File Text (Plain)"
+    case structuredJSON = "Structured JSON (.vaultclip.json)"
+
+    var id: String { rawValue }
+}
+
+enum ExternalWebDestination: String, CaseIterable, Identifiable, Sendable {
+    case chatGPT = "ChatGPT Web"
+    case claude = "Claude.ai"
+    case perplexity = "Perplexity"
+    case geminiWeb = "Google Gemini Web"
+    case chatZai = "chat.z.ai"
+    case custom = "Custom Online or Local Web URL…"
+
+    var id: String { rawValue }
+
+    var defaultURLString: String {
+        switch self {
+        case .chatGPT: return "https://chatgpt.com/"
+        case .claude: return "https://claude.ai/new"
+        case .perplexity: return "https://www.perplexity.ai/"
+        case .geminiWeb: return "https://gemini.google.com/app"
+        case .chatZai: return "https://chat.z.ai/"
+        case .custom: return "http://127.0.0.1:3000/"
+        }
+    }
+}
+
+struct ClipQueryRecipe: Codable, Hashable, Sendable {
+    var queries: [String]
+    var filter: SearchFilter
+    var includeUserAttachments: Bool = true
+}
+
+struct ClipItem: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    var clipId: String
+    var position: Int
+    var kind: ClipItemKind
+    var chatId: String?
+    var chatTitle: String
+    var nodeId: String?
+    var role: String                      // "USER" | "ASSISTANT" | "ATTACHMENT" | "NOTE"
+    var speakerLabel: String
+    var timestampMs: Int64
+    var sourceQuery: String?
+    var matchSource: String?
+    var language: String = ""
+    var originalText: String
+    var editedText: String                // Trimmed/edited excerpt (for messages/code/notes) or optional user note (for files)
+    var transcribedText: String = ""      // Extracted/OCR/PDF text for attached photos, PDFs, & files (editable!)
+    var attachmentId: String?
+    var attachmentName: String?
+    var attachmentMime: String?
+    var attachmentCategoryRaw: String?
+    var attachmentSha256: String?
+    var localFilePath: String?
+    var isIncluded: Bool = true
+
+    var isAttachment: Bool {
+        kind == .vaultAttachment || kind == .localFile
+    }
+
+    var isUserSaid: Bool {
+        !isAttachment && (role.uppercased().contains("USER") || kind == .note)
+    }
+
+    var hasTranscribedText: Bool {
+        !transcribedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var category: AttachmentCategory {
+        if let raw = attachmentCategoryRaw, let parsed = AttachmentCategory(rawValue: raw) {
+            return parsed
+        }
+        return AttachmentCategory.classify(name: attachmentName ?? "", kind: "file", mimeType: attachmentMime)
+    }
+
+    var fileURL: URL? {
+        guard let path = localFilePath, !path.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: path)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    var displayTitle: String {
+        switch kind {
+        case .messageExcerpt:
+            let who = role.uppercased().contains("USER") ? "You" : (speakerLabel.isEmpty ? "AI" : speakerLabel)
+            return "\(who) · \(chatTitle.isEmpty ? "Conversation" : chatTitle)"
+        case .codeSnippet:
+            return "\(language.isEmpty ? "Code" : language.uppercased()) snippet · \(chatTitle)"
+        case .vaultAttachment, .localFile:
+            return attachmentName ?? (localFilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Attached File")
+        case .note:
+            return chatTitle.isEmpty ? "Note" : chatTitle
+        }
+    }
+
+    var displaySubtitle: String {
+        switch kind {
+        case .messageExcerpt, .note:
+            var parts: [String] = []
+            if timestampMs > 0 {
+                parts.append(Date(timeIntervalSince1970: Double(timestampMs) / 1000.0).formatted(date: .abbreviated, time: .shortened))
+            }
+            if let q = sourceQuery, !q.isEmpty {
+                parts.append("matched \"\(q)\"")
+            }
+            return parts.isEmpty ? "Saved excerpt" : parts.joined(separator: " · ")
+        case .codeSnippet:
+            return chatTitle.isEmpty ? "Saved code block" : "From \(chatTitle)"
+        case .vaultAttachment, .localFile:
+            var parts: [String] = [category.rawValue]
+            if !chatTitle.isEmpty { parts.append("from \"\(chatTitle)\"") }
+            parts.append(fileURL != nil ? "Saved on Mac" : "File unlinked")
+            if hasTranscribedText { parts.append("Text transcribed") }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    /// Stable deduplication key across multi-search clip appends.
+    var dedupKey: String {
+        if let aid = attachmentId, !aid.isEmpty { return "att|\(aid)" }
+        if isAttachment, let sha = attachmentSha256, !sha.isEmpty { return "sha|\(sha)" }
+        if isAttachment, let path = localFilePath, !path.isEmpty { return "path|\(path)" }
+        if let cid = chatId, let nid = nodeId, !cid.isEmpty, !nid.isEmpty {
+            if kind == .codeSnippet {
+                return "code|\(cid)|\(nid)|\(VaultStore.sha256Hex(originalText).prefix(12))"
+            }
+            return "node|\(cid)|\(nid)"
+        }
+        return "id|\(id)"
+    }
+}
+
+struct SavedClip: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    var title: String
+    var notes: String = ""
+    var mode: ClipMode = .staticSnapshot
+    var queryRecipe: ClipQueryRecipe? = nil
+    var defaultPrompt: String = ""
+    var tags: [String] = []
+    var isPinned: Bool = false
+    var createdAtMs: Int64
+    var updatedAtMs: Int64
+    var items: [ClipItem] = []
+    var runCount: Int = 0
+
+    var includedItems: [ClipItem] { items.filter(\.isIncluded) }
+    var userExcerptCount: Int { items.filter(\.isUserSaid).count }
+    var fileCount: Int { items.filter(\.isAttachment).count }
+    var transcribedFileCount: Int { items.filter { $0.isAttachment && $0.hasTranscribedText }.count }
+}
+
+struct ClipRunRecord: Identifiable, Codable, Hashable, Sendable {
+    let id: String
+    let clipId: String
+    let providerKind: String
+    let providerBadge: String
+    let modelName: String
+    let promptText: String
+    let resultChatId: String?
+    let ranAtMs: Int64
 }
 
 // MARK: - Objective-C Exception-Safe JSON Helpers
