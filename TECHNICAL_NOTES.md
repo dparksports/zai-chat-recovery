@@ -963,6 +963,18 @@ Silicon; throwaway profiles, no credentials):
 - *A snap Firefox cannot see `/tmp`* (Ubuntu's default). Its temporary
   profile goes under `~/snap/firefox/common/` instead.
 
+**A crash that was already there.** The release build's own `--selftest`
+exited 3 on the first Mac here that had Firefox on it:
+`BrowserMatrix.FirefoxStorage` listed `…/Firefox/Profiles` with no guard, and
+on a Mac that keeps Firefox's data private (the same protection as §1) that
+threw `UnauthorizedAccessException` out of `FindTokenCandidates` — so the
+check ended as a generic "Couldn't check just now" instead of *This Mac is
+keeping Firefox's sign-in private*. The Chromium listing has had its guard
+since v2026.12.16; Firefox never did, and nobody noticed because no Mac that
+ran the tests had Firefox installed. Fixed in both scanners (C# and Python),
+and `--selftest` — which CI runs on all three OSes — now reproduces it with a
+folder of its own that nobody may list.
+
 **Tests.**
 
 - `--signin-selftest` runs once per browser: `--browser Firefox` names the
@@ -974,6 +986,8 @@ Silicon; throwaway profiles, no credentials):
   is literally what closing the last window does. On macOS a closed window
   should show as an empty tab list, which the loop already handles from
   Chromium — that reading is by inspection.
+- `--selftest` starts with the discovery guard above: red on the old listing,
+  green with the fix.
 - The offline half of the self-test also checks the browser choice (with
   pretend browsers, a Mac's usual "Safari is the default" state included),
   the Linux desktop ids, and the paste steps for Safari, Firefox, an unknown

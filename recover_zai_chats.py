@@ -411,7 +411,17 @@ def find_token_candidates():
     ):
         if not os.path.isdir(profiles_root):
             continue
-        for prof in os.listdir(profiles_root):
+        # an off-limits profiles folder is REPORTED, never thrown (v2026.12.25:
+        # on a Mac that keeps Firefox's data private this listing killed the
+        # whole run with PermissionError)
+        try:
+            profiles = os.listdir(profiles_root)
+        except PermissionError:
+            ACCESS_BLOCKED.append("Firefox")   # installed, but off-limits: say so
+            continue
+        except OSError:
+            continue
+        for prof in profiles:
             db = os.path.join(profiles_root, prof, "webappsstore.sqlite")
             if not os.path.isfile(db):
                 continue

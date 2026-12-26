@@ -83,17 +83,30 @@ internal static class BrowserMatrix
         }
     }
 
-    /// <summary>Firefox keeps site localStorage in webappsstore.sqlite (unencrypted).</summary>
-    public static IEnumerable<(string sqlitePath, string label)> FirefoxStorage()
+    /// <summary>Firefox keeps site localStorage in webappsstore.sqlite (unencrypted).
+    /// <paramref name="onBlocked"/>: the browser's name when it is installed
+    /// here but the OS refused to let us list its profiles - reported, never
+    /// thrown, exactly like <see cref="ChromiumLeveldbs"/>. Until v2026.12.25
+    /// this listing had no guard, so on a Mac that keeps Firefox's data
+    /// private the whole check died with "Access to the path ... is denied"
+    /// instead of saying so (found by the release build's own --selftest, on
+    /// the first day a Firefox existed on that Mac).
+    /// <paramref name="profilesRoot"/>: where to look - the real one, unless
+    /// the self-test points at a folder of its own.</summary>
+    public static IEnumerable<(string sqlitePath, string label)> FirefoxStorage(Action<string>? onBlocked = null, string? profilesRoot = null)
     {
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string profilesRoot = OperatingSystem.IsWindows()
+        profilesRoot ??= OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetEnvironmentVariable("APPDATA") ?? "", "Mozilla", "Firefox", "Profiles")
             : OperatingSystem.IsMacOS()
                 ? Path.Combine(home, "Library", "Application Support", "Firefox", "Profiles")
                 : Path.Combine(home, ".mozilla", "firefox");
         if (!Directory.Exists(profilesRoot)) yield break;
-        foreach (var prof in Directory.GetDirectories(profilesRoot))
+        string[] profiles;
+        try { profiles = Directory.GetDirectories(profilesRoot); }
+        catch (UnauthorizedAccessException) { onBlocked?.Invoke("Firefox"); yield break; }   // installed, but off-limits
+        catch (Exception) { yield break; }   // unreadable for another reason: skip it
+        foreach (var prof in profiles)
         {
             var db = Path.Combine(prof, "webappsstore.sqlite");
             if (File.Exists(db))
@@ -436,7 +449,7 @@ internal static class Recovery
                 catch (Exception) { }
             }
         }
-        foreach (var (sqlite, label) in BrowserMatrix.FirefoxStorage())
+        foreach (var (sqlite, label) in BrowserMatrix.FirefoxStorage(Block))
         {
             try { ScanFile(ReadAllSharing(sqlite), label, new FileInfo(sqlite).LastWriteTimeUtc.Ticks, 0, found); }
             // an off-limits store is UnauthorizedAccessException, which the old

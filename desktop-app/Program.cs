@@ -1730,6 +1730,32 @@ internal static class SelfTest
             sb.AppendLine($"skia native init: FAILED {ex.GetType().Name}: {ex.Message}");
             Write(sb); return 4;
         }
+        // A browser folder the OS keeps private must be REPORTED, never thrown.
+        // Until v2026.12.25 Firefox's profile listing had no guard, and the whole
+        // check died with "Access to the path ... is denied" (the release build's
+        // own --selftest caught it). Reproduced here with a folder of our own
+        // that nobody may list - so it fails on every OS, not just a Mac with
+        // a hidden Firefox.
+        {
+            var blocked = new List<string>();
+            string dir = Path.Combine(Path.GetTempPath(), "zai-selftest-nolist-" + Guid.NewGuid().ToString("N"));
+            string verdict;
+            try
+            {
+                Directory.CreateDirectory(dir);
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(dir, UnixFileMode.None);
+                int found = BrowserMatrix.FirefoxStorage(blocked.Add, dir).Count();
+                // Windows has no file mode to remove here: there the check is only "nothing thrown"
+                bool ok = found == 0 && (OperatingSystem.IsWindows() || blocked.SequenceEqual(new[] { "Firefox" }));
+                verdict = ok
+                    ? "OK (a browser folder the OS keeps private is reported, not thrown)"
+                    : $"FAILED (found {found}, reported blocked: [{string.Join(", ", blocked)}])";
+            }
+            catch (Exception ex) { verdict = $"FAILED ({ex.GetType().Name}: {ex.Message})"; }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+            sb.AppendLine("discovery guards: " + verdict);
+            if (!verdict.StartsWith("OK", StringComparison.Ordinal)) { Write(sb); return 4; }
+        }
         try
         {
             var cands = Recovery.FindTokenCandidates();
