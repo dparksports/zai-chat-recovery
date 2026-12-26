@@ -10,8 +10,9 @@ For users whose chat.z.ai conversation list (sidebar) suddenly appeared EMPTY
 (e.g. the frontend regression around 2026-10-16) while the conversations are
 still stored on Z.ai's servers. This tool proves it and recovers everything:
 
-  1. Finds your chat.z.ai session token in the local storage of any Chromium
-     browser profile on this machine (Chrome / Edge / Brave / Chromium).
+  1. Finds your chat.z.ai session token in the local storage of the browsers
+     on this machine (Chrome / Edge / Brave / Chromium, Firefox, and Safari
+     on a Mac that lets this script read it - that needs Full Disk Access).
   2. Calls Z.ai's own read-only REST API:
        GET  /api/v1/chats                     -> full conversation list
        GET  /api/v1/chats/{id}                -> per-chat message tree
@@ -348,6 +349,133 @@ def ldb_snappy_blocks(path):
         return
 
 
+def _text_views(data):
+    """The text in a file's bytes, for the scan: plain text, and UTF-16 from
+    byte 0 and from byte 1. The second start is not a nicety: SQLite puts text
+    wherever a page has room, and in a Safari store WebKit wrote on 2026-12-25
+    the sign-in sat on an odd byte - read from byte 0 only, it was garbage."""
+    n = len(data)
+    return (data.decode("ascii", "ignore"),
+            data[:n - n % 2].decode("utf-16le", "ignore"),
+            data[1:(n - 1) - (n - 1) % 2 + 1].decode("utf-16le", "ignore"))
+
+
+def _is_legacy_chat_zai_store(name):
+    """The per-site file names of older WebKits ("https_chat.z.ai_0.localstorage"
+    and its "-wal"). Exact host: the underscore after it is part of the name, so
+    "chat.z.ai.example.com" is another site's file."""
+    return (name.startswith("https_chat.z.ai_")
+            and (name.endswith(".localstorage") or name.endswith(".localstorage-wal")))
+
+
+def _read_origin(b, at):
+    """One origin record at `at` of an "origin" file: protocol and host, each a
+    byte count then a flag byte, then the port (00 = the default, 01 and two
+    bytes for any other). Returns (site, next byte) or None."""
+    if at + 5 > len(b) or b[at] == 0 or b[at] > 16 or b[at + 1:at + 4] != b"\0\0\0":
+        return None
+    p, plen = at + 5, b[at]
+    if p + plen + 5 > len(b):
+        return None
+    protocol = b[p:p + plen]
+    h = p + plen
+    if b[h] == 0 or b[h] > 255 or b[h + 1:h + 4] != b"\0\0\0":
+        return None
+    start, hlen = h + 5, b[h]
+    if start + hlen + 1 > len(b):
+        return None
+    host = b[start:start + hlen]
+    q = start + hlen
+    nxt = q + 1 + (2 if b[q] == 1 else 0)
+    if nxt > len(b):
+        return None
+    site = protocol + b"://" + host + (b"" if b[q] == 0 else b":port")
+    return site, nxt
+
+
+def _names_chat_zai(origin_file):
+    """The "origin" file of a WebKit store folder names its site, twice - the
+    page's own origin and its top-level site:
+        05 00 00 00 | 01 | https | 09 00 00 00 | 01 | chat.z.ai | 00
+    True only when BOTH are https://chat.z.ai on its default port. Every store
+    seen had two equal records, so which is the page's own is not known - and a
+    store that names chat.z.ai only as another page's top-level site belongs to
+    that other page: its sign-in is not chat.z.ai's to send."""
+    try:
+        with open(origin_file, "rb") as f:
+            b = f.read(256)
+    except OSError:
+        return False
+    first = _read_origin(b, 0)
+    if not first or first[0] != b"https://chat.z.ai":
+        return False
+    second = _read_origin(b, first[1])
+    return bool(second) and second[0] == b"https://chat.z.ai"
+
+
+def safari_stores(roots=None):
+    """Safari's chat.z.ai store on a Mac, file by file (empty elsewhere).
+    `roots`: where to look - the real ones, unless a test points elsewhere.
+
+    WebKit keeps one SQLite file per site: since macOS 14 in a folder named by
+    a hash under WebsiteData/Default, with an "origin" file naming the site;
+    earlier systems named the file after the site itself. The newest rows live
+    in the "-wal" sidecar, not in the main file, so it is returned too. Only
+    chat.z.ai's store is opened: every other site's folder is a hash, and of it
+    nothing is read but the few bytes that say which site it is. A store the
+    OS keeps private is REPORTED ("Safari" in ACCESS_BLOCKED), never thrown -
+    and macOS releases Safari's data to Full Disk Access alone."""
+    if sys.platform != "darwin":
+        return []
+    home = os.path.expanduser("~")
+    stores = []
+
+    def add_store(d):
+        for sub in (d, os.path.join(d, "LocalStorage")):
+            if os.path.isdir(sub):
+                stores.extend(os.path.join(sub, f) for f in os.listdir(sub)
+                              if f in ("localstorage.sqlite3", "localstorage.sqlite3-wal")
+                              or _is_legacy_chat_zai_store(f))
+
+    for root in roots or (os.path.join(home, "Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData"),
+                          os.path.join(home, "Library/WebKit/com.apple.Safari/WebsiteData"),
+                          os.path.join(home, "Library/Safari/LocalStorage")):
+        if not os.path.isdir(root):
+            continue
+        try:
+            # older WebKit: the site's file sits next to "Default", or right here
+            for d in (root, os.path.join(root, "LocalStorage")):
+                if os.path.isdir(d):
+                    stores.extend(os.path.join(d, f) for f in os.listdir(d)
+                                  if _is_legacy_chat_zai_store(f))
+            # since macOS 14: WebsiteData/Default/<hash>/<hash>/origin names the site
+            default = os.path.join(root, "Default")
+            # a busy Safari holds thousands of site folders: bounded, and each
+            # one is asked only "is it chat.z.ai?"
+            stack, seen = [(default, 0)], 0
+            while stack and seen < 20_000:
+                d, depth = stack.pop()
+                seen += 1
+                origin = os.path.join(d, "origin")
+                if os.path.isfile(origin):
+                    if _names_chat_zai(origin):
+                        add_store(d)
+                    continue   # a store folder: nothing of ours below it
+                if depth > 5:
+                    continue
+                for name in os.listdir(d):
+                    entry = os.path.join(d, name)
+                    if name != "LocalStorage" and os.path.isdir(entry):
+                        stack.append((entry, depth + 1))
+        except PermissionError:
+            # installed, but off-limits: say so - once, though Safari has more than one such folder
+            if "Safari" not in ACCESS_BLOCKED:
+                ACCESS_BLOCKED.append("Safari")
+        except OSError:
+            continue
+    return stores
+
+
 # Browsers found on this machine whose data the OS refused to let this script
 # read. macOS keeps other apps' data private ("Operation not permitted" on the
 # browser's profile folder); a silent skip used to print "no candidate tokens
@@ -384,14 +512,12 @@ def find_token_candidates():
                     continue
                 mtime = os.path.getmtime(f)
                 hits = set()
-                for blob in (data.decode("ascii", "ignore"),
-                             data.decode("utf-16le", "ignore")):
+                for blob in _text_views(data):
                     hits |= {(m.start(), m.group()) for m in JWT_RE.finditer(blob)}
                 # compacted records: Snappy-compressed blocks of the .ldb tables
                 if base.endswith(".ldb"):
                     for bi, blk in enumerate(ldb_snappy_blocks(f)):
-                        for blob in (blk.decode("ascii", "ignore"),
-                                     blk.decode("utf-16le", "ignore")):
+                        for blob in _text_views(blk):
                             hits |= {(1_000_000 * (bi + 1) + m.start(), m.group())
                                      for m in JWT_RE.finditer(blob)}
                 for pos, tok in hits:
@@ -433,7 +559,7 @@ def find_token_candidates():
             except OSError:
                 continue
             hits = set()
-            for blob in (data.decode("ascii", "ignore"), data.decode("utf-16le", "ignore")):
+            for blob in _text_views(data):
                 hits |= {(m.start(), m.group()) for m in JWT_RE.finditer(blob)}
             for pos, tok in hits:
                 email = jwt_email(tok)
@@ -443,6 +569,28 @@ def find_token_candidates():
                     "mtime": os.path.getmtime(db), "pos": pos, "token": tok,
                     "email": email, "where": f"Firefox/{prof}/webappsstore.sqlite",
                 })
+    # Safari (a Mac): its chat.z.ai store, main file and "-wal" sidecar. Read as
+    # bytes and never opened with SQLite - a reader cannot checkpoint the
+    # sidecar or change anything in Safari's store
+    for path in safari_stores():
+        try:
+            data = open(path, "rb").read()
+        except PermissionError:
+            ACCESS_BLOCKED.append("Safari")
+            continue
+        except OSError:
+            continue
+        hits = set()
+        for blob in _text_views(data):
+            hits |= {(m.start(), m.group()) for m in JWT_RE.finditer(blob)}
+        for pos, tok in hits:
+            email = jwt_email(tok)
+            if email == "unknown":
+                continue
+            found.append({
+                "mtime": os.path.getmtime(path), "pos": pos, "token": tok,
+                "email": email, "where": "Safari/" + os.path.basename(path),
+            })
     found.sort(key=lambda c: (c["email"].startswith("guest-"),
                              -c["mtime"], -c["pos"]))
     dedup, out = set(), []
@@ -464,6 +612,8 @@ def _blocked_hint():
         print("macOS keeps browser data private. Allow the app running this script (your Terminal)"
               " under System Settings > Privacy & Security > Files & Folders (or Full Disk Access),"
               " then rerun - or pass the sign-in with --token.")
+        if "Safari" in ACCESS_BLOCKED:
+            print("Safari's data is released by Full Disk Access alone - Files & Folders never lists it.")
 
 
 def validate_token(tok):

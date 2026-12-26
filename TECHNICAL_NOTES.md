@@ -15,11 +15,14 @@ otherwise.
     under `~/snap/chromium/common/chromium`
 - Firefox keeps `localStorage` in `webappsstore.sqlite` (unencrypted) —
   scanned byte-wise, no SQLite driver needed.
-- Safari is not scanned. Its automation route cannot help the sign-in window
-  either (§20), and finding its store needs a look inside Safari's data on a
-  Mac that has signed in with Safari — which nobody has done yet.
+- Safari keeps `localStorage` in one SQLite file per site, in a folder named
+  by a hash next to an `origin` file naming the site (§21). Only chat.z.ai's
+  store is opened, read as bytes — never with SQLite, which could rewrite
+  Safari's store. macOS releases it to Full Disk Access alone; until then the
+  app reports Safari as blocked rather than skipping it.
 - chat.z.ai stores its session JWT under the `token` key. The scanners read
-  raw bytes of `*.log`/`*.ldb` (both ASCII and UTF-16LE passes) and regex for
+  raw bytes of `*.log`/`*.ldb` (an ASCII pass and two UTF-16LE passes, from
+  byte 0 and from byte 1 — §21) and regex for
   `eyJhbGciOi…` JWTs, decoding each payload's `email` claim.
 - **Windows gotcha:** .NET `File.ReadAllBytes` opens with `FileShare.Read`,
   which fails on Chrome's live `.log` (Chrome holds a write handle). Open with
@@ -867,7 +870,7 @@ the z.ai chats; how would you support users with Safari, Firefox and Chrome?"
 |---|---|---|
 | Chrome | worked | worked, but Brave outranked it |
 | Firefox | worked (`webappsstore.sqlite`, §1) | not offered — Firefox is not a Chromium browser |
-| Safari | not scanned | not offered |
+| Safari | not scanned (until §21, the same day) | not offered |
 
 `FindBrowser()` ranked Brave first whenever Brave was installed, and its
 "preferred" test (a browser whose data folder exists) was a fixed order in
@@ -903,9 +906,10 @@ nothing in Safari until its developer features are switched on.
 3. **Safari: honest words, not a window.** No automation route lets the user
    type into Safari: `safaridriver`'s windows are covered by a "glass pane"
    that catches mouse and keyboard input (Apple's own documentation), and a
-   window the user cannot type into cannot host a sign-in. Safari is still
-   not in the scan (§1), and a Mac with only Safari still has no Sign in
-   button. What Safari users got is paste steps that work in Safari.
+   window the user cannot type into cannot host a sign-in. Safari was still
+   not in the scan (§1) at that point — §21, the same day, changed that — and
+   a Mac with only Safari still has no Sign in button. What Safari users got
+   here is paste steps that work in Safari.
 4. **Paste steps per browser** (`PasteSignInDialog.Steps`): the console is
    in a different place in each. Safari: Settings > Advanced > "Show features
    for web developers" (once), then Option-Command-C. Firefox:
@@ -1015,9 +1019,132 @@ association lookup, `xdg-mime` and the snap profile folder are by inspection
 only. A real sign-in in the Firefox window (it needs a human and an account),
 Google's in particular. Firefox's own "controlled by automated test software"
 bar: the page reports automation mode, but nobody here has seen the bar. Any
-other Firefox version than 162. And Safari's store for the scan: where
-current Safari keeps `localStorage`, and whether the byte scan sees the
-token, needs a look inside Safari's data on a Mac that has signed in with
-Safari — not done.
+other Firefox version than 162. (Safari's store for the scan: §21, written
+the same day.)
 
+## 21. Safari in the scan (2026-12-25, same day)
+
+**What was asked.** "Approve to implement the Safari support."
+
+**What was true.** §20 left Safari out of the scan for one reason: nobody had
+looked inside Safari's store, and on the Mac here macOS would not let anyone
+— not the apps this was built from, not the app. That had not changed by the
+time of the approval: every Safari folder still answered "Operation not
+permitted". So the format was learned from WebKit itself instead. A throwaway
+tool of our own — a `WKWebView` on a persistent data store, compiled from the
+Command Line Tools, its window off-screen — loaded chat.z.ai and wrote one
+key. Same engine, same macOS, and a store that belongs to nobody. The app's
+own scanner was then run on the file it wrote.
+
+**What Safari's store looks like** (macOS 27.3.1, from that store):
+
+- Not `https_chat.z.ai_0.localstorage`, the name every path guess had
+  assumed. A sandboxed Safari (macOS 14 and later) keeps it at
+  `~/Library/Containers/com.apple.Safari/Data/Library/WebKit/WebsiteData/Default/<hash>/<hash>/LocalStorage/localstorage.sqlite3`,
+  next to an `origin` file naming the site. The probe's own store had exactly
+  this shape; Safari's container is known to have the `WebsiteData/Default`
+  folder and a `WebsiteData/LocalStorage` one, where older WebKits kept
+  per-site files — and is unreadable beyond that.
+- `origin` names the site twice — the page's own origin and its top-level
+  site — each as byte count, flag, protocol, byte count, flag, host, port
+  (`00` for the default port, `01` and two bytes for any other):
+  `05 00 00 00 | 01 | https | 09 00 00 00 | 01 | chat.z.ai | 00`.
+- One table, `ItemTable(key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB NOT
+  NULL ON CONFLICT FAIL)`, database encoding UTF-8. Values are UTF-16LE blobs
+  with no marker byte: the 278-character guest sign-in was a 556-byte blob
+  starting `65 00 79 00`.
+- **Everything was in the `-wal` sidecar.** The main file was 4 KB (the empty
+  table); the sidecar, 53 KB, held all 20 rows.
+
+**Two things the scan got wrong until now.**
+
+1. **UTF-16 from byte 0 only.** SQLite puts text wherever a page has room, and
+   in that real sidecar the sign-in sat on an *odd* byte. A UTF-16LE decode
+   from byte 0 found nothing; from byte 1 it found the sign-in five times (one
+   per WAL frame). The scan as it was would have read exactly the right file
+   and reported "no sign-in". Both scanners now decode UTF-16 from byte 0
+   **and** byte 1 — for every browser, since Firefox's `webappsstore.sqlite`
+   has the same property.
+2. **Which store is chat.z.ai's.** Every other site's store sits next to it.
+   The app reads each folder's `origin` file (about 50 bytes) and opens a
+   store only when **both** records are `https://chat.z.ai` on its default
+   port. Both, because in every store seen the two records were equal, so
+   which of them is the page's own origin is not known — and a store that
+   names chat.z.ai only as *another* page's top-level site belongs to that
+   other page. Its sign-in is not chat.z.ai's to send. (WebKit wrote no
+   persistent store at all for a page that stored inside another site's
+   frame.) This is the one browser where the app opens a single site's store:
+   the Chromium scan reads every site's localStorage in a profile, because
+   LevelDB keeps them in one file.
+
+**What changed.** `BrowserMatrix.SafariStorage` in C#, `safari_stores()` in
+`recover_zai_chats.py`: the files of chat.z.ai's Safari store —
+`localstorage.sqlite3` and its `-wal`, and the per-site files of older
+systems, `https_chat.z.ai_0.localstorage` — under the three roots a Mac may
+have (the container, `~/Library/WebKit/com.apple.Safari/WebsiteData` from
+before the sandbox, and the oldest, `~/Library/Safari/LocalStorage`). A folder
+the OS keeps private is reported as "Safari" in `BlockedBrowsers` /
+`ACCESS_BLOCKED`, at the top and one level down, never thrown — the §20 guard,
+now for the third browser. The files are read as bytes and never opened with
+SQLite: a reader could checkpoint the sidecar, and this app changes nothing.
+Where a message names Safari it now points at **Full Disk Access** (the hero,
+the Settings dialog, the Terminal hint, the self-test's line, Python's hint):
+Files & Folders does not release Safari's data.
+
+**Gotchas met while building it.**
+
+- *The range operator binds looser than minus.* `origin[h - 10..h - 5]` is
+  `h - (10..h) - 5`. The compiler said so; parentheses.
+- *The first origin check was one byte off* — length and flag in the wrong
+  order. The self-test's fixture caught it on its first run (the hash-folder
+  store "not found"), before anything ran against a real file.
+- *The Python walk did not descend.* `os.listdir` returns names, and each was
+  tested as a path from the working directory. The same fixture, run in
+  Python, caught it; the C# walk had been right.
+- *The fixture's first version could not see two classes of bug* — the
+  protocol of the second record, and a block one level down. Two mutations
+  stayed green. The fixture grew both cases; then all eleven were red.
+
+**Tests.**
+
+- `--selftest` builds a store the way WebKit built the real one — hash
+  folders, `origin` files, rows on an odd byte in the sidecar — plus three
+  look-alike sites (`evil.example`, `notchat.z.ai`, `chat.z.ai.example.com`),
+  each holding a decoy sign-in, and requires exactly chat.z.ai's three files
+  and its two sign-ins. The origin check on its own, for shapes this machine
+  will never have: a port, a subdomain, plain http (in either record), chat.z.ai
+  as another page's top-level site, chat.z.ai under another site, a truncated
+  file.
+- The discovery guard now covers Safari too, at the top and one level down.
+- **Mutation-checked, each red before the restore:** the odd-byte pass off;
+  the top-level site not checked; the protocol of either record not checked; a
+  non-default port passing; the sidecar not collected; a block not reported in
+  the walk; a block not reported at the root; the legacy name loose; the hash
+  folders not walked.
+- **The real file.** The app's own `ScanFile`, on the sidecar WebKit wrote,
+  through a hook that existed for one run and was removed: five candidates, one
+  distinct token, 278 characters, a guest's — what the page itself reported.
+  Nothing in the main file, and nothing for a second probe's store (a local
+  test page on a port).
+- Python: the same fixture, the same look-alikes, both blocked levels, and the
+  real file — all pass.
+
+**Verified** (macOS 27.3.1): `--selftest` from the build folder and from an
+ad-hoc signed bundle launched through LaunchServices both end with "ACCESS
+BLOCKED by the OS for: Brave, Firefox, Safari" — the block is *seen* in the
+real launch context, not skipped. The Python scan on the same Mac reports
+`['Brave', 'Firefox', 'Safari']`.
+
+**Not verified.**
+
+- **A read of a real Safari store.** No app here may read one. That Safari's
+  files have the probe's layout is an inference: same WebKit, same macOS, and
+  a container with the two folders that layout needs. The older layouts are
+  accepted by inspection only.
+- **That Full Disk Access releases it.** Nobody has granted it here. That
+  Files & Folders does not is an observation: the app is prompted for other
+  browsers' folders and never for Safari's.
+- Which `origin` record is the page's own. The both-records rule makes that
+  moot until a store with two different records is seen on disk.
+- Whether a given Safari has a chat.z.ai store at all.
 

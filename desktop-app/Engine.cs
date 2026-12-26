@@ -3,9 +3,10 @@
 // Licensed under the Apache License, Version 2.0 (see LICENSE file in the repository root).
 //
 // Cross-platform recovery engine for chat.z.ai (Windows / macOS / Linux).
-// Scans Chromium-family leveldb local storage AND Firefox webappsstore.sqlite
-// for the session JWT, then calls three read-only API endpoints and renders
-// Markdown transcripts + lossless JSON + direct chat URLs.
+// Scans Chromium-family leveldb local storage, Firefox webappsstore.sqlite
+// and Safari's WebKit store for the session JWT, then calls three read-only
+// API endpoints and renders Markdown transcripts + lossless JSON + direct
+// chat URLs.
 
 using System.Text;
 using System.Text.Json;
@@ -112,6 +113,152 @@ internal static class BrowserMatrix
             if (File.Exists(db))
                 yield return (db, $"Firefox/{Path.GetFileName(prof)}");
         }
+    }
+
+    /// <summary>Where a Mac keeps Safari's website data, newest layout first.
+    /// Only the macOS of this machine has a folder that exists; the others are
+    /// skipped without a word.</summary>
+    private static IEnumerable<string> SafariRoots()
+    {
+        if (!OperatingSystem.IsMacOS()) yield break;
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        // Safari is sandboxed since macOS 14: everything lives in its container
+        yield return Path.Combine(home, "Library", "Containers", "com.apple.Safari", "Data", "Library", "WebKit", "WebsiteData");
+        // before that
+        yield return Path.Combine(home, "Library", "WebKit", "com.apple.Safari", "WebsiteData");
+        // and before that: one https_chat.z.ai_0.localstorage file per site
+        yield return Path.Combine(home, "Library", "Safari", "LocalStorage");
+    }
+
+    /// <summary>The per-site file names of older WebKits ("https_chat.z.ai_0.localstorage"
+    /// and its "-wal"). Exact host: the underscore after it is part of the name,
+    /// so "chat.z.ai.example.com" is another site's file.</summary>
+    private static bool IsLegacyChatZaiStore(string name) =>
+        name.StartsWith("https_chat.z.ai_", StringComparison.Ordinal)
+        && (name.EndsWith(".localstorage", StringComparison.Ordinal) || name.EndsWith(".localstorage-wal", StringComparison.Ordinal));
+
+    /// <summary>One origin record at <paramref name="at"/> of an "origin"
+    /// file: protocol and host, each a byte count then a flag byte, then the
+    /// port - 00 for the default, 01 and two bytes for any other.</summary>
+    private static bool TryReadOrigin(ReadOnlySpan<byte> b, int at, out string site, out int next)
+    {
+        site = "";
+        next = at;
+        if (at + 5 > b.Length || b[at] is 0 or > 16 || b[at + 1] != 0 || b[at + 2] != 0 || b[at + 3] != 0) return false;
+        int p = at + 5, plen = b[at];
+        if (p + plen + 5 > b.Length) return false;
+        string protocol = Encoding.ASCII.GetString(b.Slice(p, plen));
+        int h = p + plen;
+        if (b[h] is 0 or > 255 || b[h + 1] != 0 || b[h + 2] != 0 || b[h + 3] != 0) return false;
+        int s = h + 5, hlen = b[h];
+        if (s + hlen + 1 > b.Length) return false;
+        string host = Encoding.ASCII.GetString(b.Slice(s, hlen));
+        int q = s + hlen;
+        next = q + 1 + (b[q] == 1 ? 2 : 0);
+        if (next > b.Length) return false;
+        site = b[q] == 0 ? protocol + "://" + host : protocol + "://" + host + ":port";
+        return true;
+    }
+
+    /// <summary>The "origin" file of a WebKit store folder names its site,
+    /// twice - the page's own origin and its top-level site:
+    /// 05 00 00 00 | 01 | https | 09 00 00 00 | 01 | chat.z.ai | 00
+    /// Both records read from stores WebKit wrote on macOS 27.3.1 (2026-12-25),
+    /// the second with a port. True only when BOTH are https://chat.z.ai on its
+    /// default port: every store seen had two equal records, so which is the
+    /// page's own is not known - and a store that names chat.z.ai only as
+    /// another page's top-level site belongs to that other page. Its sign-in
+    /// is not chat.z.ai's to send. (WebKit wrote no persistent store at all
+    /// for a page storing inside another site's frame.)</summary>
+    internal static bool NamesChatZai(ReadOnlySpan<byte> origin) =>
+        TryReadOrigin(origin, 0, out string page, out int next)
+        && TryReadOrigin(origin, next, out string top, out _)
+        && page == "https://chat.z.ai" && top == "https://chat.z.ai";
+
+    private static bool NamesChatZai(string originFile)
+    {
+        try
+        {
+            using var fs = new FileStream(originFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> buf = stackalloc byte[256];
+            return NamesChatZai(buf[..fs.Read(buf)]);
+        }
+        catch { return false; }   // gone or unreadable: not a store we can use
+    }
+
+    /// <summary>Safari's chat.z.ai store, file by file (macOS only). WebKit
+    /// keeps one SQLite file per site: since macOS 14 in a folder named by a
+    /// hash under WebsiteData/Default, with an "origin" file naming the site;
+    /// earlier systems named the file after the site itself. The newest rows
+    /// live in the "-wal" sidecar, not in the main file - on the store this
+    /// was read from, the main file held the empty table and the sidecar all
+    /// 20 rows - so both are returned.
+    /// Only chat.z.ai's store is ever opened: every other site's folder is a
+    /// hash, and of it nothing is read but the few bytes that say which site
+    /// it is. <paramref name="onBlocked"/> receives "Safari" when the OS
+    /// refused to let us look - reported, never thrown, exactly like
+    /// <see cref="FirefoxStorage"/>; macOS keeps Safari's data private to
+    /// Full Disk Access, so on most Macs that is what happens until the user
+    /// allows it. <paramref name="websiteDataRoot"/>: where to look - the real
+    /// ones, unless the self-test points at a folder of its own.</summary>
+    public static IEnumerable<(string path, string label)> SafariStorage(Action<string>? onBlocked = null, string? websiteDataRoot = null)
+    {
+        var stores = new List<(string path, string label)>();
+        foreach (string root in websiteDataRoot is null ? SafariRoots() : new[] { websiteDataRoot })
+        {
+            if (!Directory.Exists(root)) continue;
+            int seen = 0;
+            void AddStore(string dir)
+            {
+                foreach (string sub in new[] { dir, Path.Combine(dir, "LocalStorage") })
+                {
+                    if (!Directory.Exists(sub)) continue;
+                    foreach (string f in Directory.GetFiles(sub))
+                    {
+                        string n = Path.GetFileName(f);
+                        if (n is "localstorage.sqlite3" or "localstorage.sqlite3-wal" || IsLegacyChatZaiStore(n))
+                            stores.Add((f, "Safari/" + n));
+                    }
+                }
+            }
+            void Walk(string dir, int depth)
+            {
+                // a busy Safari holds thousands of site folders: bounded, and each one is asked only "is it chat.z.ai?"
+                if (depth > 5 || seen > 20_000) return;
+                string origin = Path.Combine(dir, "origin");
+                if (File.Exists(origin))
+                {
+                    if (NamesChatZai(origin)) AddStore(dir);
+                    return;   // a store folder: nothing of ours below it
+                }
+                string[] entries;
+                try { entries = Directory.GetFileSystemEntries(dir); }
+                catch (UnauthorizedAccessException) { onBlocked?.Invoke("Safari"); return; }   // installed, but off-limits
+                catch (Exception) { return; }
+                foreach (string entry in entries)
+                {
+                    if (++seen > 20_000) return;
+                    if (Path.GetFileName(entry) != "LocalStorage" && Directory.Exists(entry))
+                        Walk(entry, depth + 1);
+                }
+            }
+            try
+            {
+                // older WebKit: the site's file sits next to "Default", or right here
+                foreach (string dir in new[] { root, Path.Combine(root, "LocalStorage") })
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (string f in Directory.GetFiles(dir))
+                        if (IsLegacyChatZaiStore(Path.GetFileName(f)))
+                            stores.Add((f, "Safari/" + Path.GetFileName(f)));
+                }
+                string def = Path.Combine(root, "Default");
+                if (Directory.Exists(def)) Walk(def, 0);
+            }
+            catch (UnauthorizedAccessException) { onBlocked?.Invoke("Safari"); }
+            catch (Exception) { }
+        }
+        return stores;
     }
 }
 
@@ -396,12 +543,23 @@ internal static class Recovery
         return ms.ToArray();
     }
 
-    private static void ScanFile(byte[] data, string where, long mtime, int posBase, List<TokenCandidate> found)
+    /// <summary>Byte scan for sign-ins: plain text, and UTF-16 from byte 0 and
+    /// from byte 1. The second start is not a nicety: SQLite puts text wherever
+    /// a page has room, and in a Safari store WebKit wrote on 2026-12-25 the
+    /// sign-in sat on an odd byte - a scan that starts at byte 0 only read
+    /// garbage there and found nothing (verified on the real file).</summary>
+    internal static void ScanFile(byte[] data, string where, long mtime, int posBase, List<TokenCandidate> found)
     {
         var hits = new HashSet<(int, string)>();
-        foreach (var blob in new[] { Encoding.ASCII.GetString(data), Encoding.Unicode.GetString(data) })
-            foreach (Match m in JwtRe.Matches(blob))
-                hits.Add((posBase + m.Index, m.Value));
+        foreach (Match m in JwtRe.Matches(Encoding.ASCII.GetString(data)))
+            hits.Add((posBase + m.Index, m.Value));
+        foreach (int start in new[] { 0, 1 })
+        {
+            int length = (data.Length - start) & ~1;   // whole characters only
+            if (length <= 0) continue;
+            foreach (Match m in JwtRe.Matches(Encoding.Unicode.GetString(data, start, length)))
+                hits.Add((posBase + start + m.Index, m.Value));
+        }
         foreach (var (pos, tok) in hits)
         {
             var email = JwtEmail(tok) ?? "unknown";
@@ -455,6 +613,15 @@ internal static class Recovery
             // an off-limits store is UnauthorizedAccessException, which the old
             // IOException-only catch let escape into a whole-check failure
             catch (UnauthorizedAccessException) { Block(label.Split('/')[0]); }
+            catch (Exception) { }
+        }
+        // Safari: its chat.z.ai store, main file and "-wal" sidecar. Read as
+        // bytes and never opened with SQLite - a reader cannot checkpoint the
+        // sidecar or change anything in Safari's store.
+        foreach (var (path, label) in BrowserMatrix.SafariStorage(Block))
+        {
+            try { ScanFile(ReadAllSharing(path), label, new FileInfo(path).LastWriteTimeUtc.Ticks, 0, found); }
+            catch (UnauthorizedAccessException) { Block("Safari"); }
             catch (Exception) { }
         }
         // best first: real (non-guest) identities, newest file, highest offset

@@ -15,7 +15,7 @@ This free, open-source app checks that for you, saves every conversation to your
 ![Three steps](assets/steps.svg)
 
 1. **Download** the app for your computer from [Releases](../../releases) (see the table below).
-2. **Press "Recover my chats."** The app looks for the sign-in your browser already saved (Chrome, Edge, Brave, or Firefox) and tells you in plain words what it finds — like *"Your 23 chats are safe."*
+2. **Press "Recover my chats."** The app looks for the sign-in your browser already saved (Chrome, Edge, Brave, Firefox, or Safari on a Mac) and tells you in plain words what it finds — like *"Your 23 chats are safe."*
 3. **Press "Save all my chats."** Everything is copied into a dated folder on your computer: readable pages, the direct links to each chat, and a safe full-fidelity copy.
 
 That's it. One big button at a time.
@@ -141,10 +141,10 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 |---|---|
 | "Sign in first" / "Sign in again" | Press **Sign in**. A browser window opens at chat.z.ai — sign in there once and the app notices by itself. If the app names accounts it found, none of them still work. |
 | A browser window opened when I pressed Sign in | That is the sign-in window. Sign in to chat.z.ai there with the account whose chats you want; the app reads the sign-in itself and closes the window. It runs on a temporary browser profile that is deleted afterwards — your own browser is not touched. It opens in your default browser when that is Brave, Chrome, Edge or Firefox; for another, press **Use a different browser** in that dialog — the app remembers your pick. |
-| I only have Safari | The sign-in window needs Brave, Chrome, Edge, Chromium or Firefox. Press **Paste sign-in instead** — its steps are written for Safari — or **Run from Terminal instead**. |
+| I only have Safari | If you are signed in to chat.z.ai in Safari, the app can use that sign-in once macOS lets it read Safari's store: press **Allow access in Settings instead**, and add **ZaiChatRecovery** under Privacy & Security → **Full Disk Access** (the only switch that releases Safari's data), quit and reopen the app, then press Check again. The sign-in window itself needs Brave, Chrome, Edge, Chromium or Firefox; without one, press **Paste sign-in instead** — its steps are written for Safari — or **Run from Terminal instead**. |
 | "The browser window was closed before you signed in" | The sign-in window was closed (or 15 minutes passed). Press **Sign in** again and keep that window open until the app says it is signed in. |
 | "This account has no chats" / wrong account | Press **Use another account** and sign in with the other one. Google and email sign-ins can be different accounts, and the app uses your **newest** saved sign-in — check the email it shows. |
-| "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Sign in** (a browser window opens; sign in once, no settings to change). Or press **Allow access in Settings instead**: Privacy & Security → Files & Folders → switch on ZaiChatRecovery, quit and reopen the app. Allowed access before an update? Every update needs the switch again — or just press Sign in, which never does. |
+| "This Mac is keeping Brave's sign-in private" | Not a sign-in problem — macOS privacy protection. Press **Sign in** (a browser window opens; sign in once, no settings to change). Or press **Allow access in Settings instead**: Privacy & Security → Files & Folders → switch on ZaiChatRecovery, quit and reopen the app. If the message names **Safari**, add it under **Full Disk Access** instead — Files & Folders never releases Safari's data. Allowed access before an update? Every update needs the switch again — or just press Sign in, which never does. |
 | "I pressed Check and nothing seemed to happen" | The line under the button stamps every finished check — "checked 10:57 · still blocked by macOS" means it ran and macOS refused the read again (a grant given to an older build dies with that build). |
 | A chat shows only my own messages — no replies | The backup was made by an earlier version that could not save replies (fixed in v2026.12.23). Press **Save all my chats**, or in My chats **Update from website**. The app also tells you on its own: "N chats saved without their replies". |
 | "Run from Terminal instead" | The app shows one line. Press **Copy the line**, then **Open Terminal**, paste it, press Return. If a browser window opens, sign in to chat.z.ai there once — the save continues by itself. If macOS asks Terminal for permission instead, Allow. Reopen the app to read the chats under "My chats". |
@@ -160,6 +160,8 @@ Settings → **Text size** makes the whole app bigger — Normal, Large, or Larg
 Everything happens on your computer; the app only ever talks to chat.z.ai when you press a button, only ever reads (except the one restore button you explicitly approve), and your sign-in never leaves your machine.
 
 The **Sign in** window is a real browser window. Your password goes into chat.z.ai's own page there, never into this app; the app only reads the sign-in that page then holds, keeps it in memory for the session, and deletes the temporary browser profile it opened. It can be a Brave, Chrome, Edge, Chromium or Firefox window. Firefox opens it in its automation mode — the page can see that the browser is being driven; nothing of your own Firefox is read or changed.
+
+When the app looks for a saved sign-in, Safari is the one browser where it opens **chat.z.ai's store and no other**: every other site's store is a folder named by a hash, and of each the app reads only the few bytes that say which site it is.
 
 ## For developers and tinkerers
 

@@ -18,7 +18,10 @@ namespace ZaiChatRecovery.Desktop;
 
 internal sealed class AllowAccessDialog : Window
 {
-    private AllowAccessDialog(Func<Task> openSettings)
+    /// <param name="safariToo">Safari's saved sign-in is among the ones this
+    /// Mac is keeping private: its data is released by Full Disk Access alone,
+    /// so the steps point there from the start.</param>
+    private AllowAccessDialog(Func<Task> openSettings, bool safariToo)
     {
         Title = "Allow access in Settings";
         Width = Math.Round(700 * Ui.Scale);
@@ -36,7 +39,9 @@ internal sealed class AllowAccessDialog : Window
         sp.Children.Add(Ui.Txt("One-time, in System Settings. After that this app reads the sign-in your browser already has.", Ui.Body, Ui.Text));
         sp.Children.Add(Ui.Txt(mac
             ? "1. Move ZaiChatRecovery into the Applications folder (if it is still in Downloads).\n"
-              + "2. Press \"Open Privacy & Security\". Under Files & Folders, switch on ZaiChatRecovery. Not listed there? Add it under Full Disk Access instead.\n"
+              + (safariToo
+                  ? "2. Press \"Open Privacy & Security\". Under Full Disk Access, switch on ZaiChatRecovery - the only switch that releases Safari's data (and it covers the other browsers too).\n"
+                  : "2. Press \"Open Privacy & Security\". Under Files & Folders, switch on ZaiChatRecovery. Not listed there? Add it under Full Disk Access instead.\n")
               + "3. Quit and reopen this app, then press Check again."
             : "1. Press \"Open privacy settings\" and let ZaiChatRecovery read files from other apps.\n"
               + "2. Press Check again.", Ui.Msg, Ui.Text));
@@ -56,9 +61,9 @@ internal sealed class AllowAccessDialog : Window
 
     /// <summary><paramref name="openSettings"/> opens the OS privacy pane (the
     /// caller's existing helper, so there is exactly one place for the URL).</summary>
-    public static async Task ShowAsync(Window? owner, Func<Task> openSettings)
+    public static async Task ShowAsync(Window? owner, Func<Task> openSettings, bool safariToo = false)
     {
-        var dlg = new AllowAccessDialog(openSettings);
+        var dlg = new AllowAccessDialog(openSettings, safariToo);
         if (owner is null) dlg.Show(); else await dlg.ShowDialog(owner);
     }
 }

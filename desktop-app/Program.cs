@@ -1190,7 +1190,7 @@ internal sealed class MainWindow : Window
     private async Task AllowAccessInsteadAsync()
     {
         var owner = TopLevel.GetTopLevel(this) as Window;
-        await AllowAccessDialog.ShowAsync(owner, OpenPrivacySettingsAsync);
+        await AllowAccessDialog.ShowAsync(owner, OpenPrivacySettingsAsync, Recovery.BlockedBrowsers.Contains("Safari"));
     }
 
     /// <summary>Terminal often holds a permission this app does not. Rather
@@ -1316,7 +1316,10 @@ internal sealed class MainWindow : Window
         string title = Recovery.BlockedBrowsers.Count == 1
             ? $"{who} is keeping {browsers}'s sign-in private"
             : $"{who} is keeping your browsers' sign-ins private";
-        string log = $"The OS would not let the app read {browsers}'s saved sign-in (access blocked). On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch.";
+        // Safari is the one browser whose data Files & Folders never releases
+        string disk = Recovery.BlockedBrowsers.Contains("Safari")
+            ? " Safari's data is released by Full Disk Access alone." : "";
+        string log = $"The OS would not let the app read {browsers}'s saved sign-in (access blocked). On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch." + disk;
         var found = Recovery.LastFoundEmails;
         string also = found.Count > 0
             ? $"\n\nAlso saved on this computer: {string.Join(", ", found.Take(3))} (no longer working)."
@@ -1341,7 +1344,9 @@ internal sealed class MainWindow : Window
         }
         string how = mac
             ? "1. Move ZaiChatRecovery into the Applications folder (if it is still in Downloads).\n"
-              + "2. Press \"Open Privacy & Security\". Under Files & Folders, switch on ZaiChatRecovery. Not listed there? Add it under Full Disk Access instead.\n"
+              + (disk.Length > 0
+                  ? "2. Press \"Open Privacy & Security\". Under Full Disk Access, switch on ZaiChatRecovery - the only switch that releases Safari's data (and it covers the other browsers too).\n"
+                  : "2. Press \"Open Privacy & Security\". Under Files & Folders, switch on ZaiChatRecovery. Not listed there? Add it under Full Disk Access instead.\n")
               + "3. Quit and reopen this app, then press Check again."
             : "1. Press \"Open privacy settings\" and let ZaiChatRecovery read files from other apps.\n"
               + "2. Press Check again.";
@@ -1745,15 +1750,99 @@ internal static class SelfTest
                 Directory.CreateDirectory(dir);
                 if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(dir, UnixFileMode.None);
                 int found = BrowserMatrix.FirefoxStorage(blocked.Add, dir).Count();
+                found += BrowserMatrix.SafariStorage(blocked.Add, dir).Count();
                 // Windows has no file mode to remove here: there the check is only "nothing thrown"
-                bool ok = found == 0 && (OperatingSystem.IsWindows() || blocked.SequenceEqual(new[] { "Firefox" }));
+                bool ok = found == 0 && (OperatingSystem.IsWindows() || blocked.SequenceEqual(new[] { "Firefox", "Safari" }));
                 verdict = ok
                     ? "OK (a browser folder the OS keeps private is reported, not thrown)"
                     : $"FAILED (found {found}, reported blocked: [{string.Join(", ", blocked)}])";
+                // and one level down: Safari's root can be listed while a folder
+                // inside it cannot - that must be reported too, from the walk
+                if (ok && !OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    string locked = Path.Combine(dir, "Default", "locked");
+                    Directory.CreateDirectory(locked);
+                    File.SetUnixFileMode(locked, UnixFileMode.None);
+                    var inside = new List<string>();
+                    int foundInside = BrowserMatrix.SafariStorage(inside.Add, dir).Count();
+                    File.SetUnixFileMode(locked, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                    if (foundInside != 0 || !inside.SequenceEqual(new[] { "Safari" }))
+                        verdict = $"FAILED (a folder inside Safari's store that the OS keeps private: found {foundInside}, reported blocked: [{string.Join(", ", inside)}])";
+                    else
+                        verdict = "OK (a browser folder the OS keeps private is reported, not thrown - at the top and one level down)";
+                }
             }
             catch (Exception ex) { verdict = $"FAILED ({ex.GetType().Name}: {ex.Message})"; }
             finally { try { Directory.Delete(dir, true); } catch { } }
             sb.AppendLine("discovery guards: " + verdict);
+            if (!verdict.StartsWith("OK", StringComparison.Ordinal)) { Write(sb); return 4; }
+        }
+        // Safari's store, built the way WebKit built a real one on 2026-12-25
+        // (macOS 27.3.1): under WebsiteData/Default a folder named by a hash,
+        // an "origin" file naming the site, and every row in the "-wal" sidecar
+        // as UTF-16 text that starts on an ODD byte. The scan as it was (UTF-16
+        // from byte 0 only) found nothing in that real file; here that is a
+        // missing sign-in, so this fails. Three look-alike sites sit next to
+        // it: their stores must never be opened, decoy sign-ins included.
+        {
+            string verdict;
+            string dir = Path.Combine(Path.GetTempPath(), "zai-selftest-safari-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string def = Path.Combine(dir, "Default");
+                foreach (var (site, hash) in new[] { ("evil.example", "AAAA"), ("notchat.z.ai", "BBBB"), ("chat.z.ai.example.com", "CCCC") })
+                {
+                    string other = Path.Combine(def, hash, hash);
+                    Directory.CreateDirectory(Path.Combine(other, "LocalStorage"));
+                    File.WriteAllBytes(Path.Combine(other, "origin"), OriginFile("https", site));
+                    File.WriteAllBytes(Path.Combine(other, "LocalStorage", "localstorage.sqlite3-wal"), Utf16At(FixtureToken("decoy@" + site), 33));
+                }
+                string ours = Path.Combine(def, "HASH", "HASH");   // ours: an empty main file, the rows in the sidecar
+                Directory.CreateDirectory(Path.Combine(ours, "LocalStorage"));
+                File.WriteAllBytes(Path.Combine(def, "salt"), new byte[8]);
+                File.WriteAllBytes(Path.Combine(ours, "origin"), OriginFile("https", "chat.z.ai"));
+                File.WriteAllBytes(Path.Combine(ours, "LocalStorage", "localstorage.sqlite3"), new byte[4096]);
+                File.WriteAllBytes(Path.Combine(ours, "LocalStorage", "localstorage.sqlite3-wal"), Utf16At(FixtureToken("safari-wal@example.invalid"), 33));
+                // and the layout of older systems, where the file is named after the site
+                Directory.CreateDirectory(Path.Combine(dir, "LocalStorage"));
+                File.WriteAllBytes(Path.Combine(dir, "LocalStorage", "https_chat.z.ai_0.localstorage"),
+                    Encoding.ASCII.GetBytes("token" + FixtureToken("safari-old@example.invalid") + "\0next"));
+                File.WriteAllBytes(Path.Combine(dir, "LocalStorage", "https_chat.z.ai.example.com_0.localstorage"),
+                    Encoding.ASCII.GetBytes(FixtureToken("decoy@legacy")));
+
+                var blocked = new List<string>();
+                var emails = new List<string>();
+                var names = new List<string>();
+                foreach (var (path, label) in BrowserMatrix.SafariStorage(blocked.Add, dir))
+                {
+                    names.Add(label);
+                    var found = new List<TokenCandidate>();
+                    Recovery.ScanFile(File.ReadAllBytes(path), label, 0, 0, found);
+                    emails.AddRange(found.Select(c => c.Email));
+                }
+                string[] wantNames = { "Safari/https_chat.z.ai_0.localstorage", "Safari/localstorage.sqlite3", "Safari/localstorage.sqlite3-wal" };
+                string[] wantMails = { "safari-old@example.invalid", "safari-wal@example.invalid" };
+                if (blocked.Count > 0) throw new InvalidOperationException("reported blocked on a folder of our own: " + string.Join(", ", blocked));
+                if (!names.OrderBy(n => n, StringComparer.Ordinal).SequenceEqual(wantNames))
+                    throw new InvalidOperationException("wrong store files: [" + string.Join(", ", names) + "]");
+                if (!emails.OrderBy(e => e, StringComparer.Ordinal).SequenceEqual(wantMails))
+                    throw new InvalidOperationException("wrong sign-ins found: [" + string.Join(", ", emails) + "]");
+                // the origin check on its own, for names this machine will never have
+                if (!BrowserMatrix.NamesChatZai(OriginFile("https", "chat.z.ai"))) throw new InvalidOperationException("chat.z.ai's origin file not recognised");
+                if (BrowserMatrix.NamesChatZai(OriginFile("https", "chat.z.ai", 8765))) throw new InvalidOperationException("a non-default port passed");
+                if (BrowserMatrix.NamesChatZai(OriginFile("https", "sub.chat.z.ai"))) throw new InvalidOperationException("a subdomain passed");
+                if (BrowserMatrix.NamesChatZai(OriginFile("http", "chat.z.ai"))) throw new InvalidOperationException("a plain-http origin passed");
+                if (BrowserMatrix.NamesChatZai(OriginFile("http", "chat.z.ai", 0, "chat.z.ai", "https"))) throw new InvalidOperationException("a plain-http page under an https top-level site passed");
+                if (BrowserMatrix.NamesChatZai(OriginFile("https", "chat.z.ai", 0, "chat.z.ai", "http"))) throw new InvalidOperationException("an https page under a plain-http top-level site passed");
+                if (BrowserMatrix.NamesChatZai(OriginFile("https", "evil.example", 0, "chat.z.ai"))) throw new InvalidOperationException("chat.z.ai as ANOTHER site's top-level site passed");
+                if (BrowserMatrix.NamesChatZai(OriginFile("https", "chat.z.ai", 0, "other.example"))) throw new InvalidOperationException("chat.z.ai under another site's top-level site passed (not scanned until a store like that is seen on disk)");
+                if (BrowserMatrix.NamesChatZai(new byte[] { 5, 0, 0, 0, 1, 9, 0, 0, 0, 1 })) throw new InvalidOperationException("a truncated origin file passed");
+                verdict = "OK (Safari's chat.z.ai store found by its origin file, sidecar rows on an odd byte included; look-alike sites never opened)";
+            }
+            catch (Exception ex) { verdict = $"FAILED ({ex.GetType().Name}: {ex.Message})"; }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+            sb.AppendLine("safari store: " + verdict);
             if (!verdict.StartsWith("OK", StringComparison.Ordinal)) { Write(sb); return 4; }
         }
         try
@@ -1762,7 +1851,8 @@ internal static class SelfTest
             sb.AppendLine($"token candidates: {cands.Count}");
             if (Recovery.BlockedBrowsers.Count > 0)
                 sb.AppendLine($"ACCESS BLOCKED by the OS for: {string.Join(", ", Recovery.BlockedBrowsers)}. "
-                    + "On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch.");
+                    + "On macOS: System Settings > Privacy & Security > Files & Folders (or Full Disk Access) > switch on ZaiChatRecovery, then relaunch."
+                    + (Recovery.BlockedBrowsers.Contains("Safari") ? " Safari's data: Full Disk Access alone." : ""));
             string? working = null;
             foreach (var c in cands.Take(8))
             {
@@ -1796,6 +1886,36 @@ internal static class SelfTest
         string dir = Path.GetTempPath();
         File.WriteAllText(Path.Combine(dir, "zai-selftest.txt"), sb.ToString());
         try { Console.Out.Write(sb.ToString()); } catch { /* WinExe may have no console */ }
+    }
+
+    /// <summary>An "origin" file as WebKit writes it: length, a flag byte, the
+    /// protocol, length, the flag, the host, the port (0 = the default) - once
+    /// for the page's own origin and once for its top-level site.</summary>
+    private static byte[] OriginFile(string protocol, string host, int port = 0, string? topHost = null, string? topProtocol = null)
+    {
+        static byte[] Part(string s) => new[] { (byte)s.Length, (byte)0, (byte)0, (byte)0, (byte)1 }.Concat(Encoding.ASCII.GetBytes(s)).ToArray();
+        // the port as WebKit writes it: 00 for the default, 01 and two bytes for any other
+        byte[] Port = port == 0 ? new byte[] { 0 } : new byte[] { 1, (byte)port, (byte)(port >> 8) };
+        byte[] one = Part(protocol).Concat(Part(host)).Concat(Port).ToArray();
+        return one.Concat(topHost is null ? one : Part(topProtocol ?? protocol).Concat(Part(topHost)).Concat(new byte[] { 0 })).ToArray();
+    }
+
+    /// <summary><paramref name="text"/> as UTF-16LE, starting at byte
+    /// <paramref name="at"/> of an otherwise empty file.</summary>
+    private static byte[] Utf16At(string text, int at)
+    {
+        var b = new byte[at + Encoding.Unicode.GetByteCount(text)];
+        Encoding.Unicode.GetBytes(text, 0, text.Length, b, at);
+        return b;
+    }
+
+    /// <summary>A sign-in shaped like a real one, for files of our own: the
+    /// pattern the scan looks for, with an email claim, and valid nowhere.</summary>
+    private static string FixtureToken(string email)
+    {
+        static string Part(string json) => Convert.ToBase64String(Encoding.UTF8.GetBytes(json)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        return Part("{\"alg\":\"HS256\",\"typ\":\"JWT\"}") + "."
+             + Part("{\"email\":\"" + email + "\",\"id\":\"0\"}") + ".c2VsZnRlc3Qtc2lnbmF0dXJlLW5vdC1yZWFs";
     }
 }
 
