@@ -868,6 +868,14 @@ enum ClipSortOrder: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum ClipGroupByMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case byChat = "By Chat"
+    case byZCodeProject = "By ZCode Project"
+    case flat = "Flat List"
+
+    var id: String { rawValue }
+}
+
 enum ClipItemFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "All (Kept + Pruned)"
     case includedOnly = "Included"
@@ -1139,10 +1147,13 @@ struct SavedClip: Identifiable, Codable, Hashable, Sendable {
     var runCount: Int = 0
     var showChatTitles: Bool = true
     var showZCodeProjectNames: Bool = true
+    var hiddenChatKeys: [String] = []
+    var hiddenZCodeProjects: [String] = []
 
     enum CodingKeys: String, CodingKey {
         case id, title, notes, mode, queryRecipe, defaultPrompt, tags, isPinned
         case createdAtMs, updatedAtMs, items, runCount, showChatTitles, showZCodeProjectNames
+        case hiddenChatKeys, hiddenZCodeProjects
     }
 
     init(
@@ -1159,7 +1170,9 @@ struct SavedClip: Identifiable, Codable, Hashable, Sendable {
         items: [ClipItem] = [],
         runCount: Int = 0,
         showChatTitles: Bool = true,
-        showZCodeProjectNames: Bool = true
+        showZCodeProjectNames: Bool = true,
+        hiddenChatKeys: [String] = [],
+        hiddenZCodeProjects: [String] = []
     ) {
         self.id = id
         self.title = title
@@ -1175,6 +1188,8 @@ struct SavedClip: Identifiable, Codable, Hashable, Sendable {
         self.runCount = runCount
         self.showChatTitles = showChatTitles
         self.showZCodeProjectNames = showZCodeProjectNames
+        self.hiddenChatKeys = hiddenChatKeys
+        self.hiddenZCodeProjects = hiddenZCodeProjects
     }
 
     init(from decoder: Decoder) throws {
@@ -1193,6 +1208,8 @@ struct SavedClip: Identifiable, Codable, Hashable, Sendable {
         runCount = try c.decodeIfPresent(Int.self, forKey: .runCount) ?? 0
         showChatTitles = try c.decodeIfPresent(Bool.self, forKey: .showChatTitles) ?? true
         showZCodeProjectNames = try c.decodeIfPresent(Bool.self, forKey: .showZCodeProjectNames) ?? true
+        hiddenChatKeys = try c.decodeIfPresent([String].self, forKey: .hiddenChatKeys) ?? []
+        hiddenZCodeProjects = try c.decodeIfPresent([String].self, forKey: .hiddenZCodeProjects) ?? []
     }
 
     var includedItems: [ClipItem] { items.filter(\.isIncluded) }

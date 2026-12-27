@@ -419,7 +419,9 @@ final class VaultStore: @unchecked Sendable {
                 created_at_ms INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL DEFAULT 0,
                 show_chat_titles INTEGER NOT NULL DEFAULT 1,
-                show_zcode_project_names INTEGER NOT NULL DEFAULT 1
+                show_zcode_project_names INTEGER NOT NULL DEFAULT 1,
+                hidden_chat_keys_json TEXT NOT NULL DEFAULT '[]',
+                hidden_zcode_projects_json TEXT NOT NULL DEFAULT '[]'
             );
             CREATE INDEX IF NOT EXISTS idx_saved_clips_updated ON saved_clips(is_pinned DESC, updated_at_ms DESC);
 
@@ -483,6 +485,8 @@ final class VaultStore: @unchecked Sendable {
             try? exec("ALTER TABLE clip_items ADD COLUMN project_name TEXT;")
             try? exec("ALTER TABLE saved_clips ADD COLUMN show_chat_titles INTEGER NOT NULL DEFAULT 1;")
             try? exec("ALTER TABLE saved_clips ADD COLUMN show_zcode_project_names INTEGER NOT NULL DEFAULT 1;")
+            try? exec("ALTER TABLE saved_clips ADD COLUMN hidden_chat_keys_json TEXT NOT NULL DEFAULT '[]';")
+            try? exec("ALTER TABLE saved_clips ADD COLUMN hidden_zcode_projects_json TEXT NOT NULL DEFAULT '[]';")
         }
     }
 
@@ -1954,6 +1958,8 @@ final class VaultStore: @unchecked Sendable {
                     .flatMap { try? JSONEncoder().encode($0) }
                     .flatMap { String(data: $0, encoding: .utf8) }
                 let tagsJSON = (try? String(data: JSONEncoder().encode(clip.tags), encoding: .utf8)) ?? "[]"
+                let hiddenChatsJSON = (try? String(data: JSONEncoder().encode(clip.hiddenChatKeys), encoding: .utf8)) ?? "[]"
+                let hiddenProjectsJSON = (try? String(data: JSONEncoder().encode(clip.hiddenZCodeProjects), encoding: .utf8)) ?? "[]"
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                 let created = clip.createdAtMs > 0 ? clip.createdAtMs : nowMs
                 let updated = clip.updatedAtMs > 0 ? clip.updatedAtMs : nowMs
@@ -1962,8 +1968,9 @@ final class VaultStore: @unchecked Sendable {
                     INSERT INTO saved_clips(
                         id, title, notes, clip_mode, query_recipe_json, default_prompt,
                         tags_json, is_pinned, created_at_ms, updated_at_ms,
-                        show_chat_titles, show_zcode_project_names
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        show_chat_titles, show_zcode_project_names,
+                        hidden_chat_keys_json, hidden_zcode_projects_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         notes = excluded.notes,
@@ -1974,11 +1981,14 @@ final class VaultStore: @unchecked Sendable {
                         is_pinned = excluded.is_pinned,
                         updated_at_ms = excluded.updated_at_ms,
                         show_chat_titles = excluded.show_chat_titles,
-                        show_zcode_project_names = excluded.show_zcode_project_names;
+                        show_zcode_project_names = excluded.show_zcode_project_names,
+                        hidden_chat_keys_json = excluded.hidden_chat_keys_json,
+                        hidden_zcode_projects_json = excluded.hidden_zcode_projects_json;
                     """, binds: [
                         clip.id, clip.title, clip.notes, clip.mode.rawValue, recipeJSON,
                         clip.defaultPrompt, tagsJSON, clip.isPinned ? 1 : 0, created, updated,
-                        clip.showChatTitles ? 1 : 0, clip.showZCodeProjectNames ? 1 : 0
+                        clip.showChatTitles ? 1 : 0, clip.showZCodeProjectNames ? 1 : 0,
+                        hiddenChatsJSON, hiddenProjectsJSON
                     ])
 
                 try run("DELETE FROM clip_items WHERE clip_id = ?;", binds: [clip.id])
@@ -2143,7 +2153,8 @@ final class VaultStore: @unchecked Sendable {
         let sql = """
             SELECT id, title, notes, clip_mode, query_recipe_json, default_prompt,
                    tags_json, is_pinned, created_at_ms, updated_at_ms,
-                   show_chat_titles, show_zcode_project_names
+                   show_chat_titles, show_zcode_project_names,
+                   hidden_chat_keys_json, hidden_zcode_projects_json
             FROM saved_clips
             ORDER BY is_pinned DESC, updated_at_ms DESC;
             """
@@ -2164,7 +2175,8 @@ final class VaultStore: @unchecked Sendable {
         let sql = """
             SELECT id, title, notes, clip_mode, query_recipe_json, default_prompt,
                    tags_json, is_pinned, created_at_ms, updated_at_ms,
-                   show_chat_titles, show_zcode_project_names
+                   show_chat_titles, show_zcode_project_names,
+                   hidden_chat_keys_json, hidden_zcode_projects_json
             FROM saved_clips WHERE id = ? LIMIT 1;
             """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
@@ -2180,6 +2192,8 @@ final class VaultStore: @unchecked Sendable {
     private func readClipRow(_ stmt: OpaquePointer?) -> SavedClip {
         let recipe = colOptString(stmt, 4).flatMap { try? JSONDecoder().decode(ClipQueryRecipe.self, from: Data($0.utf8)) }
         let tags = (try? JSONDecoder().decode([String].self, from: Data(colString(stmt, 6).utf8))) ?? []
+        let hiddenChats = (try? JSONDecoder().decode([String].self, from: Data(colString(stmt, 12).utf8))) ?? []
+        let hiddenProjects = (try? JSONDecoder().decode([String].self, from: Data(colString(stmt, 13).utf8))) ?? []
         return SavedClip(
             id: colString(stmt, 0),
             title: colString(stmt, 1),
@@ -2194,7 +2208,9 @@ final class VaultStore: @unchecked Sendable {
             items: [],
             runCount: 0,
             showChatTitles: sqlite3_column_int(stmt, 10) != 0,
-            showZCodeProjectNames: sqlite3_column_int(stmt, 11) != 0
+            showZCodeProjectNames: sqlite3_column_int(stmt, 11) != 0,
+            hiddenChatKeys: hiddenChats,
+            hiddenZCodeProjects: hiddenProjects
         )
     }
 

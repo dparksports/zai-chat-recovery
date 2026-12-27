@@ -3712,6 +3712,11 @@ struct SavedClipDetailView: View {
     @ViewState private var selectedItemId: String? = nil
     @ViewState private var itemFilter: ClipItemFilter = .all
     @ViewState private var sortOrder: ClipSortOrder = .conversationOrder
+    @ViewState private var groupByMode: ClipGroupByMode = {
+        let raw = UserDefaults.standard.string(forKey: "clipGroupByMode_v1") ?? ""
+        return ClipGroupByMode(rawValue: raw) ?? .byChat
+    }()
+    @ViewState private var collapsedGroupKeys: Set<String> = []
     @ViewState private var isRunningSmartPrune: Bool = false
     @ViewState private var clipSplitFitTrigger: Int = 0
     @ViewState private var excerptEditorHeight: CGFloat = {
@@ -3750,10 +3755,58 @@ struct SavedClipDetailView: View {
     @ViewState private var smartRefreshHits: [SearchHit]? = nil
     @ViewState private var isTranscribingItem: Bool = false
 
+    private func chatGroupKey(for item: ClipItem) -> String {
+        item.chatId ?? item.chatTitle
+    }
+
+    private func zcodeProjectName(for item: ClipItem) -> String? {
+        guard item.sourceKind == .zcode else { return nil }
+        let trimmed = item.projectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "Uncategorized ZCode" : trimmed
+    }
+
+    private func isGroupHidden(_ item: ClipItem, in currentClip: SavedClip) -> Bool {
+        if currentClip.hiddenChatKeys.contains(chatGroupKey(for: item)) { return true }
+        if let proj = zcodeProjectName(for: item), currentClip.hiddenZCodeProjects.contains(proj) { return true }
+        return false
+    }
+
+    private func toggleHideChatGroup(_ key: String) {
+        guard var c = clip else { return }
+        if let idx = c.hiddenChatKeys.firstIndex(of: key) {
+            c.hiddenChatKeys.remove(at: idx)
+        } else {
+            c.hiddenChatKeys.append(key)
+        }
+        clip = c
+        persistClip()
+    }
+
+    private func toggleHideZCodeProjectGroup(_ projectName: String) {
+        guard var c = clip else { return }
+        if let idx = c.hiddenZCodeProjects.firstIndex(of: projectName) {
+            c.hiddenZCodeProjects.remove(at: idx)
+        } else {
+            c.hiddenZCodeProjects.append(projectName)
+        }
+        clip = c
+        persistClip()
+    }
+
+    private func showAllHiddenGroups() {
+        guard var c = clip else { return }
+        c.hiddenChatKeys.removeAll()
+        c.hiddenZCodeProjects.removeAll()
+        clip = c
+        persistClip()
+        statusBanner = "Showing all Chat Conversation and ZCode Project groups."
+    }
+
     private var visibleItemIndices: [Int] {
         guard let clip else { return [] }
         return clip.items.indices.filter { idx in
             let item = clip.items[idx]
+            guard !isGroupHidden(item, in: clip) else { return false }
             switch itemFilter {
             case .all: return true
             case .includedOnly: return item.isIncluded
@@ -4048,6 +4101,57 @@ struct SavedClipDetailView: View {
             .menuStyle(.borderedButton)
             .controlSize(.small)
 
+            Picker("Group", selection: $groupByMode) {
+                ForEach(ClipGroupByMode.allCases) { g in
+                    Text(g.rawValue).tag(g)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 140)
+            .controlSize(.small)
+            .onChange(of: groupByMode) { _, mode in
+                UserDefaults.standard.set(mode.rawValue, forKey: "clipGroupByMode_v1")
+            }
+
+            let hiddenCount = currentClip.hiddenChatKeys.count + currentClip.hiddenZCodeProjects.count
+            if hiddenCount > 0 {
+                Menu {
+                    Button("Show All Hidden Groups (\(hiddenCount))") {
+                        showAllHiddenGroups()
+                    }
+                    if !currentClip.hiddenZCodeProjects.isEmpty {
+                        Divider()
+                        Section("Hidden ZCode Project Groups") {
+                            ForEach(currentClip.hiddenZCodeProjects, id: \.self) { proj in
+                                Button("Show ZCode · \(proj)") {
+                                    toggleHideZCodeProjectGroup(proj)
+                                }
+                            }
+                        }
+                    }
+                    if !currentClip.hiddenChatKeys.isEmpty {
+                        Divider()
+                        Section("Hidden Chat Conversation Groups") {
+                            let titleMap = Dictionary(
+                                currentClip.items.map { (chatGroupKey(for: $0), $0.chatTitle.isEmpty ? "Untitled Chat" : $0.chatTitle) },
+                                uniquingKeysWith: { first, _ in first }
+                            )
+                            ForEach(currentClip.hiddenChatKeys, id: \.self) { key in
+                                Button("Show \(titleMap[key] ?? key)") {
+                                    toggleHideChatGroup(key)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Hidden (\(hiddenCount))", systemImage: "eye.slash")
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .tint(.orange)
+                .help("One or more Chat Conversation or ZCode Project groups are hidden in this Clip window")
+            }
+
             Menu {
                 Section("Title Visibility (UI & AI Exports)") {
                     Button {
@@ -4101,6 +4205,20 @@ struct SavedClipDetailView: View {
                             }
                         }
                     }
+                    Divider()
+                    Section("Hide / Show ZCode Project Groups in Window") {
+                        ForEach(zcodeProjects, id: \.projectName) { proj in
+                            let isHidden = currentClip.hiddenZCodeProjects.contains(proj.projectName)
+                            Button {
+                                toggleHideZCodeProjectGroup(proj.projectName)
+                            } label: {
+                                HStack {
+                                    Text(isHidden ? "Show \(proj.projectName)" : "Hide \(proj.projectName)")
+                                    Image(systemName: isHidden ? "eye.slash" : "eye")
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let chatSources = ConversationChatterPruner.distinctChatSources(in: currentClip.items)
@@ -4121,6 +4239,20 @@ struct SavedClipDetailView: View {
                                 HStack {
                                     Text("\(ch.title) (\(ch.includedCount)/\(ch.totalCount))")
                                     if hasIncluded { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Section("Hide / Show Chat Conversation Groups in Window") {
+                        ForEach(chatSources, id: \.chatKey) { ch in
+                            let isHidden = currentClip.hiddenChatKeys.contains(ch.chatKey)
+                            Button {
+                                toggleHideChatGroup(ch.chatKey)
+                            } label: {
+                                HStack {
+                                    Text(isHidden ? "Show \(ch.title)" : "Hide \(ch.title)")
+                                    Image(systemName: isHidden ? "eye.slash" : "eye")
                                 }
                             }
                         }
@@ -4191,152 +4323,314 @@ struct SavedClipDetailView: View {
         .background(.quaternary.opacity(0.25))
     }
 
+    private struct ClipSectionGroup: Identifiable {
+        let id: String
+        let title: String
+        let isZCodeProject: Bool
+        let indices: [Int]
+    }
+
+    private func buildClipGroups(from indices: [Int], in currentClip: SavedClip) -> [ClipSectionGroup] {
+        var order: [String] = []
+        var indicesByGroup: [String: [Int]] = [:]
+        var metaByGroup: [String: (title: String, isZCode: Bool)] = [:]
+
+        for idx in indices {
+            let item = currentClip.items[idx]
+            let key: String
+            let title: String
+            let isZCode: Bool
+
+            if groupByMode == .byZCodeProject {
+                if let proj = zcodeProjectName(for: item) {
+                    key = "proj|\(proj)"
+                    title = currentClip.showZCodeProjectNames ? "ZCode · \(proj)" : "ZCode Project"
+                    isZCode = true
+                } else {
+                    let src = item.sourceKind == .gemini ? "Google Gemini" : "Z.ai Conversations"
+                    key = "src|\(src)"
+                    title = src
+                    isZCode = false
+                }
+            } else {
+                let cKey = chatGroupKey(for: item)
+                key = "chat|\(cKey)"
+                if currentClip.showChatTitles {
+                    let baseTitle = item.chatTitle.isEmpty ? "Untitled Conversation" : item.chatTitle
+                    if let proj = zcodeProjectName(for: item), currentClip.showZCodeProjectNames {
+                        title = "ZCode · \(proj) — \(baseTitle)"
+                    } else {
+                        title = baseTitle
+                    }
+                } else {
+                    if let proj = zcodeProjectName(for: item), currentClip.showZCodeProjectNames {
+                        title = "ZCode · \(proj)"
+                    } else {
+                        title = item.sourceKind == .zcode ? "ZCode Task" : "Conversation"
+                    }
+                }
+                isZCode = (item.sourceKind == .zcode)
+            }
+
+            if indicesByGroup[key] == nil {
+                order.append(key)
+                metaByGroup[key] = (title, isZCode)
+            }
+            indicesByGroup[key, default: []].append(idx)
+        }
+
+        return order.compactMap { k in
+            guard let idxs = indicesByGroup[k], let meta = metaByGroup[k] else { return nil }
+            return ClipSectionGroup(id: k, title: meta.title, isZCodeProject: meta.isZCode, indices: idxs)
+        }
+    }
+
     @ViewBuilder
     private func clipItemsPane(_ currentClip: SavedClip) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if visibleItemIndices.isEmpty {
-                ContentUnavailableView(
-                    "No Items in This Filter",
-                    systemImage: "line.3.horizontal.decrease",
-                    description: Text("Switch the filter above or add photos, PDFs, or search results to this Clip.")
-                )
-            } else {
+                let hasHiddenGroups = !currentClip.hiddenChatKeys.isEmpty || !currentClip.hiddenZCodeProjects.isEmpty
+                ContentUnavailableView {
+                    Label(hasHiddenGroups ? "All Matching Groups Hidden" : "No Items in This Filter",
+                          systemImage: hasHiddenGroups ? "eye.slash" : "line.3.horizontal.decrease")
+                } description: {
+                    Text(hasHiddenGroups
+                         ? "One or more Chat Conversation or ZCode Project groups are hidden in this Clip window."
+                         : "Switch the filter above or add photos, PDFs, or search results to this Clip.")
+                } actions: {
+                    if hasHiddenGroups {
+                        Button("Show All Hidden Groups") {
+                            showAllHiddenGroups()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            } else if groupByMode == .flat {
                 List(selection: $selectedItemId) {
                     ForEach(visibleItemIndices, id: \.self) { idx in
-                        let item = currentClip.items[idx]
-                        HStack(spacing: 7) {
-                            Toggle("", isOn: Binding(
-                                get: { clip?.items[idx].isIncluded ?? true },
-                                set: { newVal in
-                                    clip?.items[idx].isIncluded = newVal
-                                    if newVal {
-                                        clip?.items[idx].pruneReason = nil
-                                    } else if clip?.items[idx].pruneReason == nil {
-                                        clip?.items[idx].pruneReason = "Manually unchecked"
-                                    }
-                                    persistClip()
-                                }
-                            ))
-                            .labelsHidden()
+                        clipItemRow(currentClip.items[idx], at: idx, in: currentClip)
+                            .tag(currentClip.items[idx].id)
+                    }
+                }
+                .listStyle(.inset)
+            } else {
+                let groups = buildClipGroups(from: visibleItemIndices, in: currentClip)
+                List(selection: $selectedItemId) {
+                    ForEach(groups) { group in
+                        let isCollapsed = collapsedGroupKeys.contains(group.id)
+                        let includedInGroup = group.indices.filter { currentClip.items[$0].isIncluded }.count
+                        let anyIncluded = includedInGroup > 0
 
-                            Image(systemName: iconForClipItem(item))
-                                .foregroundStyle(item.isIncluded ? (item.isAttachment ? .orange : (item.role == "ZCODE_META" ? .teal : Color.accentColor)) : .secondary)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 4) {
-                                    if item.turnIndex >= 0 {
-                                        Text("T\(item.turnIndex + 1)")
-                                            .font(.caption2.monospaced().weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if item.sourceKind == .zcode && currentClip.showZCodeProjectNames {
-                                        Text(item.projectName.map { "ZCode · \($0)" } ?? "ZCode")
-                                            .font(.caption2.weight(.semibold))
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.teal.opacity(0.15))
-                                            .foregroundStyle(.teal)
-                                            .clipShape(Capsule())
-                                            .lineLimit(1)
-                                    }
-                                    Text(item.formattedDisplayTitle(showChatTitles: currentClip.showChatTitles, showZCodeProjectNames: currentClip.showZCodeProjectNames))
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                    if item.isDirectHit {
-                                        Text("★")
-                                            .font(.caption2)
-                                            .foregroundStyle(.orange)
-                                            .help("Direct keyword or semantic match")
-                                    }
-                                }
-                                HStack(spacing: 4) {
-                                    if !item.isIncluded {
-                                        Text("Pruned · \(item.pruneReason ?? "Excluded")")
-                                            .font(.caption2)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.orange.opacity(0.14))
-                                            .foregroundStyle(.orange)
-                                            .clipShape(Capsule())
-                                            .lineLimit(1)
-                                    } else {
-                                        Text(item.formattedDisplaySubtitle(showChatTitles: currentClip.showChatTitles, showZCodeProjectNames: currentClip.showZCodeProjectNames))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    if item.isAttachment && item.hasTranscribedText {
-                                        Image(systemName: "text.viewfinder")
-                                            .font(.caption2)
-                                            .foregroundStyle(.green)
-                                            .help("Contains transcribed text")
-                                    }
+                        Section {
+                            if !isCollapsed {
+                                ForEach(group.indices, id: \.self) { idx in
+                                    clipItemRow(currentClip.items[idx], at: idx, in: currentClip)
+                                        .tag(currentClip.items[idx].id)
                                 }
                             }
-                            .opacity(item.isIncluded ? 1.0 : 0.62)
-
-                            Spacer()
-
-                            if let url = item.fileURL {
+                        } header: {
+                            HStack(spacing: 6) {
                                 Button {
-                                    state.quickLookURL = url
+                                    if isCollapsed {
+                                        collapsedGroupKeys.remove(group.id)
+                                    } else {
+                                        collapsedGroupKeys.insert(group.id)
+                                    }
                                 } label: {
-                                    Image(systemName: "eye")
+                                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.borderless)
-                                .help("Preview in Quick Look")
-                            }
+                                .buttonStyle(.plain)
 
-                            Menu {
-                                if idx > 0 {
-                                    Button("Move Up") {
-                                        clip?.items.swapAt(idx, idx - 1)
-                                        persistClip()
-                                    }
-                                }
-                                if idx + 1 < currentClip.items.count {
-                                    Button("Move Down") {
-                                        clip?.items.swapAt(idx, idx + 1)
-                                        persistClip()
-                                    }
-                                }
-                                if let cid = item.chatId, !cid.isEmpty {
-                                    Button("Jump to Original Chat") {
-                                        let anchor = ClipBuilder.anchorPhraseForJump(item: item)
-                                        state.jumpToChat(
-                                            chatId: cid,
-                                            nodeId: item.nodeId,
-                                            autoSearchPhrase: anchor.phrase,
-                                            matchMode: anchor.mode,
-                                            highlightAttachmentId: item.attachmentId,
-                                            originLabel: "From Clip"
-                                        )
-                                        if isStandaloneWindow {
-                                            NSApp.windows.first(where: { $0.title == "Z.ai Chat Vault" })?.makeKeyAndOrderFront(nil)
+                                Toggle("", isOn: Binding(
+                                    get: { anyIncluded },
+                                    set: { newVal in
+                                        guard var c = clip else { return }
+                                        if group.id.hasPrefix("proj|") {
+                                            let proj = String(group.id.dropFirst(5))
+                                            c.items = ConversationChatterPruner.setZCodeProjectIncluded(newVal, projectName: proj, in: c.items)
+                                        } else if group.id.hasPrefix("chat|") {
+                                            let cKey = String(group.id.dropFirst(5))
+                                            c.items = ConversationChatterPruner.setChatSourceIncluded(newVal, forChatKey: cKey, in: c.items)
+                                        } else {
+                                            for idx in group.indices {
+                                                c.items[idx].isIncluded = newVal
+                                                c.items[idx].pruneReason = newVal ? nil : "Pruned group"
+                                            }
                                         }
+                                        clip = c
+                                        persistClip()
                                     }
-                                }
-                                Divider()
-                                Button("Remove from Clip", role: .destructive) {
-                                    let removedId = item.id
-                                    clip?.items.remove(at: idx)
-                                    if selectedItemId == removedId {
-                                        selectedItemId = clip?.items.first?.id
-                                    }
-                                    persistClip()
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
+                                ))
+                                .labelsHidden()
+                                .help("Include or exclude all items in this group")
+
+                                Text(group.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(group.isZCodeProject ? .teal : .primary)
+                                    .lineLimit(1)
+
+                                Text("(\(includedInGroup)/\(group.indices.count))")
+                                    .font(.caption2)
                                     .foregroundStyle(.secondary)
+
+                                Spacer()
+
+                                if group.id.hasPrefix("proj|") || group.id.hasPrefix("chat|") {
+                                    Button {
+                                        if group.id.hasPrefix("proj|") {
+                                            toggleHideZCodeProjectGroup(String(group.id.dropFirst(5)))
+                                        } else {
+                                            toggleHideChatGroup(String(group.id.dropFirst(5)))
+                                        }
+                                    } label: {
+                                        Image(systemName: "eye.slash")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Hide this \(group.id.hasPrefix("proj|") ? "ZCode project" : "chat conversation") group in this Clip window")
+                                }
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
+                            .padding(.vertical, 2)
                         }
-                        .tag(item.id)
                     }
                 }
                 .listStyle(.inset)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func clipItemRow(_ item: ClipItem, at idx: Int, in currentClip: SavedClip) -> some View {
+        HStack(spacing: 7) {
+            Toggle("", isOn: Binding(
+                get: { clip?.items[idx].isIncluded ?? true },
+                set: { newVal in
+                    clip?.items[idx].isIncluded = newVal
+                    if newVal {
+                        clip?.items[idx].pruneReason = nil
+                    } else if clip?.items[idx].pruneReason == nil {
+                        clip?.items[idx].pruneReason = "Manually unchecked"
+                    }
+                    persistClip()
+                }
+            ))
+            .labelsHidden()
+
+            Image(systemName: iconForClipItem(item))
+                .foregroundStyle(item.isIncluded ? (item.isAttachment ? .orange : (item.role == "ZCODE_META" ? .teal : Color.accentColor)) : .secondary)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    if item.turnIndex >= 0 {
+                        Text("T\(item.turnIndex + 1)")
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    if item.sourceKind == .zcode && currentClip.showZCodeProjectNames {
+                        Text(item.projectName.map { "ZCode · \($0)" } ?? "ZCode")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.teal.opacity(0.15))
+                            .foregroundStyle(.teal)
+                            .clipShape(Capsule())
+                            .lineLimit(1)
+                    }
+                    Text(item.formattedDisplayTitle(showChatTitles: currentClip.showChatTitles, showZCodeProjectNames: currentClip.showZCodeProjectNames))
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                    if item.isDirectHit {
+                        Text("★")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .help("Direct keyword or semantic match")
+                    }
+                }
+                HStack(spacing: 4) {
+                    if !item.isIncluded {
+                        Text("Pruned · \(item.pruneReason ?? "Excluded")")
+                            .font(.caption2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.14))
+                            .foregroundStyle(.orange)
+                            .clipShape(Capsule())
+                            .lineLimit(1)
+                    } else {
+                        Text(item.formattedDisplaySubtitle(showChatTitles: currentClip.showChatTitles, showZCodeProjectNames: currentClip.showZCodeProjectNames))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if item.isAttachment && item.hasTranscribedText {
+                        Image(systemName: "text.viewfinder")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                            .help("Contains transcribed text")
+                    }
+                }
+            }
+            .opacity(item.isIncluded ? 1.0 : 0.62)
+
+            Spacer()
+
+            if let url = item.fileURL {
+                Button {
+                    state.quickLookURL = url
+                } label: {
+                    Image(systemName: "eye")
+                }
+                .buttonStyle(.borderless)
+                .help("Preview in Quick Look")
+            }
+
+            Menu {
+                if idx > 0 {
+                    Button("Move Up") {
+                        clip?.items.swapAt(idx, idx - 1)
+                        persistClip()
+                    }
+                }
+                if idx + 1 < currentClip.items.count {
+                    Button("Move Down") {
+                        clip?.items.swapAt(idx, idx + 1)
+                        persistClip()
+                    }
+                }
+                if let cid = item.chatId, !cid.isEmpty {
+                    Button("Jump to Original Chat") {
+                        let anchor = ClipBuilder.anchorPhraseForJump(item: item)
+                        state.jumpToChat(
+                            chatId: cid,
+                            nodeId: item.nodeId,
+                            autoSearchPhrase: anchor.phrase,
+                            matchMode: anchor.mode,
+                            highlightAttachmentId: item.attachmentId,
+                            originLabel: "From Clip"
+                        )
+                        if isStandaloneWindow {
+                            NSApp.windows.first(where: { $0.title == "Z.ai Chat Vault" })?.makeKeyAndOrderFront(nil)
+                        }
+                    }
+                }
+                Divider()
+                Button("Remove from Clip", role: .destructive) {
+                    let removedId = item.id
+                    clip?.items.remove(at: idx)
+                    if selectedItemId == removedId {
+                        selectedItemId = clip?.items.first?.id
+                    }
+                    persistClip()
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
         }
     }
 

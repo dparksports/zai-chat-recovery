@@ -1903,6 +1903,39 @@ enum MacVaultSelfTest {
                     }
                     report.append("23. Standalone macOS window per Saved Clip (SavedClipWindowView): OK")
                 }
+
+                // 24. Clip Window Hide Toggles for Chat Conversation Title Groups & ZCode Project Title Groups
+                do {
+                    if var grpClip = vault.fetchClip(id: "clip-title-prune-test") {
+                        grpClip.hiddenZCodeProjects = ["mobile-ios"]
+                        grpClip.hiddenChatKeys = ["zcode:sess_t3"]
+                        try vault.saveClip(grpClip)
+
+                        let reloadedGrp = vault.fetchClip(id: "clip-title-prune-test")
+                        check(reloadedGrp?.hiddenZCodeProjects == ["mobile-ios"]
+                              && reloadedGrp?.hiddenChatKeys == ["zcode:sess_t3"],
+                              "SQLite round-trip lost hiddenZCodeProjects / hiddenChatKeys")
+
+                        // Verify SwiftUI layout of SavedClipWindowView with hidden groups in both By Chat & By ZCode Project modes
+                        MainActor.assumeIsolated {
+                            let stGrp = WorkspaceAppState(vault: vault)
+                            UserDefaults.standard.set(ClipGroupByMode.byZCodeProject.rawValue, forKey: "clipGroupByMode_v1")
+                            let projHost = NSHostingView(rootView: SavedClipWindowView(state: stGrp, clipId: "clip-title-prune-test"))
+                            projHost.frame = NSRect(x: 0, y: 0, width: 1080, height: 740)
+                            projHost.layoutSubtreeIfNeeded()
+                            check(projHost.bounds.width == 1080, "SavedClipWindowView (byZCodeProject + hidden groups) failed layout")
+
+                            UserDefaults.standard.set(ClipGroupByMode.byChat.rawValue, forKey: "clipGroupByMode_v1")
+                            let chatHost = NSHostingView(rootView: SavedClipWindowView(state: stGrp, clipId: "clip-title-prune-test"))
+                            chatHost.frame = NSRect(x: 0, y: 0, width: 1080, height: 740)
+                            chatHost.layoutSubtreeIfNeeded()
+                            check(chatHost.bounds.width == 1080, "SavedClipWindowView (byChat + hidden groups) failed layout")
+                        }
+                    } else {
+                        problems.append("Suite 24 expected clip-title-prune-test in Vault")
+                    }
+                    report.append("24. Clip window hide toggles for Chat Conversation & ZCode Project title groups: OK")
+                }
             }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")
