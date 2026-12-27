@@ -1553,19 +1553,18 @@ enum ClipBuilder {
         return sorted
     }
 
-    static func trimLongExcerpts(_ items: [ClipItem], maxChars: Int = 1200) -> [ClipItem] {
-        items.map { item in
+    /// Restores full verbatim `originalText` on all non-attachment items that were edited or previously trimmed.
+    static func restoreOriginalTexts(_ items: [ClipItem]) -> (items: [ClipItem], restoredCount: Int) {
+        var restored = 0
+        let updated = items.map { item -> ClipItem in
             var copy = item
-            if !copy.isAttachment && copy.editedText.count > maxChars {
-                let kept = String(copy.editedText.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
-                copy.editedText = "\(kept)\n\n_(…trimmed \(copy.editedText.count - maxChars) characters — original kept in Vault)_"
-            } else if copy.isAttachment && copy.transcribedText.count > maxChars * 2 {
-                let limit = maxChars * 2
-                let kept = String(copy.transcribedText.prefix(limit)).trimmingCharacters(in: .whitespacesAndNewlines)
-                copy.transcribedText = "\(kept)\n\n_(…trimmed \(copy.transcribedText.count - limit) chars of file transcript)_"
+            if !copy.isAttachment && !copy.originalText.isEmpty && copy.editedText != copy.originalText {
+                copy.editedText = copy.originalText
+                restored += 1
             }
             return copy
         }
+        return (updated, restored)
     }
 
     static func estimateSize(items: [ClipItem], includeTranscribedFileText: Bool) -> (characters: Int, pages: Int, tokens: Int) {
@@ -3699,6 +3698,10 @@ struct SavedClipDetailView: View {
     @ViewState private var sortOrder: ClipSortOrder = .conversationOrder
     @ViewState private var isRunningSmartPrune: Bool = false
     @ViewState private var clipSplitFitTrigger: Int = 0
+    @ViewState private var excerptEditorHeight: CGFloat = {
+        let saved = UserDefaults.standard.double(forKey: "clipExcerptEditorHeight_v1")
+        return saved >= 100 && saved <= 760 ? CGFloat(saved) : 200
+    }()
 
     // Query & Provider Runner
     @ViewState private var queryPrompt: String = ""
@@ -4104,15 +4107,22 @@ struct SavedClipDetailView: View {
             .controlSize(.small)
             .help("Toggle chat/project title visibility or prune items by Chat Title or ZCode Project Title")
 
-            Button("Trim Long Text") {
-                guard var c = clip else { return }
-                c.items = ClipBuilder.trimLongExcerpts(c.items, maxChars: 1200)
-                clip = c
-                persistClip()
-                statusBanner = "Trimmed long excerpts while keeping originals safely in your Vault."
+            let editedItemCount = currentClip.items.filter { !$0.isAttachment && !$0.originalText.isEmpty && $0.editedText != $0.originalText }.count
+            if editedItemCount > 0 {
+                Button {
+                    guard var c = clip else { return }
+                    let res = ClipBuilder.restoreOriginalTexts(c.items)
+                    c.items = res.items
+                    clip = c
+                    persistClip()
+                    statusBanner = "Restored full original text on \(res.restoredCount) item\(res.restoredCount == 1 ? "" : "s")."
+                } label: {
+                    Label("Restore Originals (\(editedItemCount))", systemImage: "arrow.uturn.backward")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Restore full untrimmed original text from Vault for all edited or previously trimmed items")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
 
             Button {
                 clipSplitFitTrigger += 1
@@ -4326,6 +4336,28 @@ struct SavedClipDetailView: View {
                                 Text(item.formattedDisplayTitle(showChatTitles: currentClip.showChatTitles, showZCodeProjectNames: currentClip.showZCodeProjectNames))
                                     .font(.callout.weight(.semibold))
                                 Spacer()
+                                Button {
+                                    let sample = item.isAttachment ? item.transcribedText : item.editedText
+                                    let font = item.isAttachment
+                                        ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+                                        : NSFont.systemFont(ofSize: 12.5, weight: .regular)
+                                    let fitted = ResizableTextEditorBox.idealHeight(
+                                        for: sample,
+                                        width: 520,
+                                        font: font,
+                                        minHeight: 120,
+                                        maxHeight: 680
+                                    )
+                                    excerptEditorHeight = fitted
+                                    UserDefaults.standard.set(Double(fitted), forKey: "clipExcerptEditorHeight_v1")
+                                } label: {
+                                    Label("Fit Text", systemImage: "arrow.up.and.down")
+                                }
+                                .font(.caption)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("Resize text box to fit full excerpt (or drag / double-click the bottom handle)")
+
                                 if let cid = item.chatId, !cid.isEmpty {
                                     Button("Open Source Chat") {
                                         let anchor = ClipBuilder.anchorPhraseForJump(item: item)
@@ -4378,13 +4410,16 @@ struct SavedClipDetailView: View {
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
 
-                                TextEditor(text: Binding(
-                                    get: { clip?.items[selIdx].transcribedText ?? "" },
-                                    set: { clip?.items[selIdx].transcribedText = $0; persistClip() }
-                                ))
-                                .font(.system(size: 12, design: .monospaced))
-                                .frame(height: 125)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                                ResizableTextEditorBox(
+                                    text: Binding(
+                                        get: { clip?.items[selIdx].transcribedText ?? "" },
+                                        set: { clip?.items[selIdx].transcribedText = $0; persistClip() }
+                                    ),
+                                    height: $excerptEditorHeight,
+                                    font: .system(size: 12, design: .monospaced),
+                                    nsFont: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+                                    defaultsKey: "clipExcerptEditorHeight_v1"
+                                )
 
                                 TextField(
                                     "Optional note about this file (e.g. 'Contractor #2 quote, ignore line 4')",
@@ -4396,13 +4431,16 @@ struct SavedClipDetailView: View {
                                 .textFieldStyle(.roundedBorder)
                                 .font(.caption)
                             } else {
-                                TextEditor(text: Binding(
-                                    get: { clip?.items[selIdx].editedText ?? "" },
-                                    set: { clip?.items[selIdx].editedText = $0; persistClip() }
-                                ))
-                                .font(.system(size: 12.5))
-                                .frame(height: 120)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                                ResizableTextEditorBox(
+                                    text: Binding(
+                                        get: { clip?.items[selIdx].editedText ?? "" },
+                                        set: { clip?.items[selIdx].editedText = $0; persistClip() }
+                                    ),
+                                    height: $excerptEditorHeight,
+                                    font: .system(size: 12.5),
+                                    nsFont: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+                                    defaultsKey: "clipExcerptEditorHeight_v1"
+                                )
 
                                 if item.editedText != item.originalText && !item.originalText.isEmpty {
                                     Button("Reset to Original Text") {
@@ -5132,5 +5170,100 @@ struct SmartRefreshClipSheet: View {
             selectedIds = Set(newHits.map(\.id))
             includeTurnAttachments = clip.queryRecipe?.includeUserAttachments ?? true
         }
+    }
+}
+
+// MARK: - Resizable Multi-Line Text Editor (Drag Bottom Handle or Double-Click to Auto-Fit Full Text)
+
+struct ResizableTextEditorBox: View {
+    @Binding var text: String
+    @Binding var height: CGFloat
+    let font: Font
+    let nsFont: NSFont
+    var minHeight: CGFloat = 100
+    var maxHeight: CGFloat = 760
+    let defaultsKey: String
+
+    @ViewState private var dragStartHeight: CGFloat? = nil
+    @ViewState private var isHoveringHandle: Bool = false
+    @ViewState private var measuredWidth: CGFloat = 520
+
+    static func idealHeight(
+        for text: String,
+        width: CGFloat,
+        font: NSFont,
+        minHeight: CGFloat = 100,
+        maxHeight: CGFloat = 760
+    ) -> CGFloat {
+        let usableWidth = max(200, width - 24)
+        let rect = (text as NSString).boundingRect(
+            with: NSSize(width: usableWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
+        return min(maxHeight, max(minHeight, ceil(rect.height) + 28))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TextEditor(text: $text)
+                .font(font)
+                .frame(height: height)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear { measuredWidth = geo.size.width }
+                            .onChange(of: geo.size.width) { _, w in
+                                if w > 100 { measuredWidth = w }
+                            }
+                    }
+                )
+
+            // Bottom Drag-to-Resize Handle (Double-Click to Fit Full Text)
+            ZStack {
+                Rectangle()
+                    .fill(isHoveringHandle ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
+                    .frame(height: 12)
+                Capsule()
+                    .fill(isHoveringHandle ? Color.accentColor : Color.secondary.opacity(0.45))
+                    .frame(width: 44, height: 3)
+            }
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                isHoveringHandle = hovering
+                if hovering {
+                    NSCursor.resizeUpDown.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+            .onTapGesture(count: 2) {
+                let fitted = Self.idealHeight(
+                    for: text,
+                    width: measuredWidth,
+                    font: nsFont,
+                    minHeight: minHeight,
+                    maxHeight: maxHeight
+                )
+                height = fitted
+                UserDefaults.standard.set(Double(fitted), forKey: defaultsKey)
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        if dragStartHeight == nil { dragStartHeight = height }
+                        let base = dragStartHeight ?? height
+                        let next = min(maxHeight, max(minHeight, base + value.translation.height))
+                        height = next
+                    }
+                    .onEnded { _ in
+                        dragStartHeight = nil
+                        UserDefaults.standard.set(Double(height), forKey: defaultsKey)
+                    }
+            )
+            .help("Drag up or down to resize text box (double-click to fit full text)")
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
     }
 }

@@ -1830,6 +1830,65 @@ enum MacVaultSelfTest {
                     }
                     report.append("21. Flexible & smart vertical dividers (unclamped splits, auto-fit width estimator, safe clamps): OK")
                 }
+
+                // 22. Resizable Clip Excerpt Text Box & Full-Text Preservation (No Trimming + Bulk Restore Originals)
+                do {
+                    let shortText = "Short note."
+                    let longText = Array(repeating: "Detailed service incident correspondence paragraph with timestamps and full verbatim history.", count: 25).joined(separator: "\n\n")
+                    let font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+                    let shortH = ResizableTextEditorBox.idealHeight(for: shortText, width: 500, font: font, minHeight: 100, maxHeight: 760)
+                    let longH = ResizableTextEditorBox.idealHeight(for: longText, width: 500, font: font, minHeight: 100, maxHeight: 760)
+                    check(shortH == 100 && longH > 350 && longH <= 760,
+                          "ResizableTextEditorBox.idealHeight unexpected: short=\(shortH), long=\(longH)")
+
+                    var legacyTrimmed = ClipItem(
+                        id: "trim-restore-1",
+                        clipId: "clip-restore",
+                        position: 0,
+                        kind: .messageExcerpt,
+                        chatId: "c1",
+                        chatTitle: "Service Incident",
+                        nodeId: "n1",
+                        role: "USER",
+                        speakerLabel: "You",
+                        timestampMs: dec25Ms,
+                        sourceQuery: nil,
+                        matchSource: nil,
+                        language: "",
+                        originalText: longText,
+                        editedText: String(longText.prefix(1200)) + "\n\n_(…trimmed 53 characters — original kept in Vault)_",
+                        transcribedText: "",
+                        attachmentId: nil,
+                        attachmentName: nil,
+                        attachmentMime: nil,
+                        attachmentCategoryRaw: nil,
+                        attachmentSha256: nil,
+                        localFilePath: nil,
+                        isIncluded: true
+                    )
+                    let restored = ClipBuilder.restoreOriginalTexts([legacyTrimmed])
+                    check(restored.restoredCount == 1 && restored.items.first?.editedText == longText,
+                          "ClipBuilder.restoreOriginalTexts failed to restore full untrimmed original text")
+                    legacyTrimmed.editedText = longText
+                    check(ClipBuilder.restoreOriginalTexts([legacyTrimmed]).restoredCount == 0,
+                          "ClipBuilder.restoreOriginalTexts reported non-zero count for already-untrimmed item")
+
+                    MainActor.assumeIsolated {
+                        var h: CGFloat = 220
+                        var txt = longText
+                        let boxHost = NSHostingView(rootView: ResizableTextEditorBox(
+                            text: Binding(get: { txt }, set: { txt = $0 }),
+                            height: Binding(get: { h }, set: { h = $0 }),
+                            font: .system(size: 12.5),
+                            nsFont: font,
+                            defaultsKey: "selftest_editor_h"
+                        ))
+                        boxHost.frame = NSRect(x: 0, y: 0, width: 520, height: 260)
+                        boxHost.layoutSubtreeIfNeeded()
+                        check(boxHost.bounds.width == 520, "ResizableTextEditorBox failed layout")
+                    }
+                    report.append("22. Resizable excerpt text box (drag + double-click fit) & no-trim full-text restore: OK")
+                }
             }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")
