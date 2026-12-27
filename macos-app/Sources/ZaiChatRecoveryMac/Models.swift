@@ -1041,31 +1041,51 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     var displayTitle: String {
+        formattedDisplayTitle(showChatTitles: true, showZCodeProjectNames: true)
+    }
+
+    var displaySubtitle: String {
+        formattedDisplaySubtitle(showChatTitles: true, showZCodeProjectNames: true)
+    }
+
+    func formattedDisplayTitle(showChatTitles: Bool, showZCodeProjectNames: Bool) -> String {
         let projPrefix: String = {
-            if sourceKind == .zcode {
-                if let p = projectName, !p.isEmpty { return "ZCode/\(p) · " }
-                return "ZCode · "
-            }
-            return ""
+            guard sourceKind == .zcode, showZCodeProjectNames else { return "" }
+            if let p = projectName, !p.isEmpty { return "ZCode/\(p) · " }
+            return "ZCode · "
         }()
+        let cleanChatTitle = showChatTitles ? (chatTitle.isEmpty ? "Conversation" : chatTitle) : ""
         switch kind {
         case .messageExcerpt:
             let who = role.uppercased().contains("USER") ? "You" : (speakerLabel.isEmpty ? "AI" : speakerLabel)
-            return "\(who) · \(projPrefix)\(chatTitle.isEmpty ? "Conversation" : chatTitle)"
+            if cleanChatTitle.isEmpty {
+                return projPrefix.isEmpty ? who : "\(who) · \(projPrefix.trimmingCharacters(in: CharacterSet(charactersIn: " ·")))"
+            }
+            return "\(who) · \(projPrefix)\(cleanChatTitle)"
         case .codeSnippet:
-            return "\(language.isEmpty ? "Code" : language.uppercased()) snippet · \(projPrefix)\(chatTitle)"
+            let langLabel = "\(language.isEmpty ? "Code" : language.uppercased()) snippet"
+            if cleanChatTitle.isEmpty {
+                return projPrefix.isEmpty ? langLabel : "\(langLabel) · \(projPrefix.trimmingCharacters(in: CharacterSet(charactersIn: " ·")))"
+            }
+            return "\(langLabel) · \(projPrefix)\(cleanChatTitle)"
         case .vaultAttachment, .localFile:
             return attachmentName ?? (localFilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Attached File")
         case .note:
+            if !showChatTitles {
+                if role == "ZCODE_META" {
+                    return showZCodeProjectNames ? (projectName.map { "ZCode/\($0) Context" } ?? "ZCode Task Context") : "Task Context"
+                }
+                return "Note"
+            }
             return chatTitle.isEmpty ? "Note" : "\(projPrefix)\(chatTitle)"
         }
     }
 
-    var displaySubtitle: String {
+    func formattedDisplaySubtitle(showChatTitles: Bool, showZCodeProjectNames: Bool) -> String {
         switch kind {
         case .messageExcerpt, .note:
             var parts: [String] = []
-            if sourceKind == .zcode {
+            if sourceKind == .zcode && showZCodeProjectNames {
                 parts.append(projectName.map { "ZCode · \($0)" } ?? "ZCode Task")
             }
             if timestampMs > 0 {
@@ -1076,13 +1096,13 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
             }
             return parts.isEmpty ? "Saved excerpt" : parts.joined(separator: " · ")
         case .codeSnippet:
-            return chatTitle.isEmpty ? "Saved code block" : "From \(chatTitle)"
+            return (!showChatTitles || chatTitle.isEmpty) ? "Saved code block" : "From \(chatTitle)"
         case .vaultAttachment, .localFile:
             var parts: [String] = [category.rawValue]
-            if sourceKind == .zcode {
+            if sourceKind == .zcode && showZCodeProjectNames {
                 parts.append(projectName.map { "ZCode/\($0)" } ?? "ZCode Artifact")
             }
-            if !chatTitle.isEmpty { parts.append("from \"\(chatTitle)\"") }
+            if showChatTitles && !chatTitle.isEmpty { parts.append("from \"\(chatTitle)\"") }
             parts.append(fileURL != nil ? "Saved on Mac" : "File unlinked")
             if hasTranscribedText { parts.append("Text transcribed") }
             return parts.joined(separator: " · ")
@@ -1117,6 +1137,63 @@ struct SavedClip: Identifiable, Codable, Hashable, Sendable {
     var updatedAtMs: Int64
     var items: [ClipItem] = []
     var runCount: Int = 0
+    var showChatTitles: Bool = true
+    var showZCodeProjectNames: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, notes, mode, queryRecipe, defaultPrompt, tags, isPinned
+        case createdAtMs, updatedAtMs, items, runCount, showChatTitles, showZCodeProjectNames
+    }
+
+    init(
+        id: String,
+        title: String,
+        notes: String = "",
+        mode: ClipMode = .staticSnapshot,
+        queryRecipe: ClipQueryRecipe? = nil,
+        defaultPrompt: String = "",
+        tags: [String] = [],
+        isPinned: Bool = false,
+        createdAtMs: Int64,
+        updatedAtMs: Int64,
+        items: [ClipItem] = [],
+        runCount: Int = 0,
+        showChatTitles: Bool = true,
+        showZCodeProjectNames: Bool = true
+    ) {
+        self.id = id
+        self.title = title
+        self.notes = notes
+        self.mode = mode
+        self.queryRecipe = queryRecipe
+        self.defaultPrompt = defaultPrompt
+        self.tags = tags
+        self.isPinned = isPinned
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+        self.items = items
+        self.runCount = runCount
+        self.showChatTitles = showChatTitles
+        self.showZCodeProjectNames = showZCodeProjectNames
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        mode = try c.decodeIfPresent(ClipMode.self, forKey: .mode) ?? .staticSnapshot
+        queryRecipe = try c.decodeIfPresent(ClipQueryRecipe.self, forKey: .queryRecipe)
+        defaultPrompt = try c.decodeIfPresent(String.self, forKey: .defaultPrompt) ?? ""
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
+        updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
+        items = try c.decodeIfPresent([ClipItem].self, forKey: .items) ?? []
+        runCount = try c.decodeIfPresent(Int.self, forKey: .runCount) ?? 0
+        showChatTitles = try c.decodeIfPresent(Bool.self, forKey: .showChatTitles) ?? true
+        showZCodeProjectNames = try c.decodeIfPresent(Bool.self, forKey: .showZCodeProjectNames) ?? true
+    }
 
     var includedItems: [ClipItem] { items.filter(\.isIncluded) }
     var prunedItemCount: Int { items.filter { !$0.isIncluded }.count }

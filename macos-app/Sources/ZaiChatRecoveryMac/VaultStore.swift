@@ -417,7 +417,9 @@ final class VaultStore: @unchecked Sendable {
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 is_pinned INTEGER NOT NULL DEFAULT 0,
                 created_at_ms INTEGER NOT NULL DEFAULT 0,
-                updated_at_ms INTEGER NOT NULL DEFAULT 0
+                updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                show_chat_titles INTEGER NOT NULL DEFAULT 1,
+                show_zcode_project_names INTEGER NOT NULL DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS idx_saved_clips_updated ON saved_clips(is_pinned DESC, updated_at_ms DESC);
 
@@ -479,6 +481,8 @@ final class VaultStore: @unchecked Sendable {
             try? exec("ALTER TABLE clip_items ADD COLUMN prune_reason TEXT;")
             try? exec("ALTER TABLE clip_items ADD COLUMN source_kind TEXT;")
             try? exec("ALTER TABLE clip_items ADD COLUMN project_name TEXT;")
+            try? exec("ALTER TABLE saved_clips ADD COLUMN show_chat_titles INTEGER NOT NULL DEFAULT 1;")
+            try? exec("ALTER TABLE saved_clips ADD COLUMN show_zcode_project_names INTEGER NOT NULL DEFAULT 1;")
         }
     }
 
@@ -1957,8 +1961,9 @@ final class VaultStore: @unchecked Sendable {
                 try run("""
                     INSERT INTO saved_clips(
                         id, title, notes, clip_mode, query_recipe_json, default_prompt,
-                        tags_json, is_pinned, created_at_ms, updated_at_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        tags_json, is_pinned, created_at_ms, updated_at_ms,
+                        show_chat_titles, show_zcode_project_names
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         title = excluded.title,
                         notes = excluded.notes,
@@ -1967,10 +1972,13 @@ final class VaultStore: @unchecked Sendable {
                         default_prompt = excluded.default_prompt,
                         tags_json = excluded.tags_json,
                         is_pinned = excluded.is_pinned,
-                        updated_at_ms = excluded.updated_at_ms;
+                        updated_at_ms = excluded.updated_at_ms,
+                        show_chat_titles = excluded.show_chat_titles,
+                        show_zcode_project_names = excluded.show_zcode_project_names;
                     """, binds: [
                         clip.id, clip.title, clip.notes, clip.mode.rawValue, recipeJSON,
-                        clip.defaultPrompt, tagsJSON, clip.isPinned ? 1 : 0, created, updated
+                        clip.defaultPrompt, tagsJSON, clip.isPinned ? 1 : 0, created, updated,
+                        clip.showChatTitles ? 1 : 0, clip.showZCodeProjectNames ? 1 : 0
                     ])
 
                 try run("DELETE FROM clip_items WHERE clip_id = ?;", binds: [clip.id])
@@ -2134,7 +2142,8 @@ final class VaultStore: @unchecked Sendable {
         var stmt: OpaquePointer?
         let sql = """
             SELECT id, title, notes, clip_mode, query_recipe_json, default_prompt,
-                   tags_json, is_pinned, created_at_ms, updated_at_ms
+                   tags_json, is_pinned, created_at_ms, updated_at_ms,
+                   show_chat_titles, show_zcode_project_names
             FROM saved_clips
             ORDER BY is_pinned DESC, updated_at_ms DESC;
             """
@@ -2154,7 +2163,8 @@ final class VaultStore: @unchecked Sendable {
         var stmt: OpaquePointer?
         let sql = """
             SELECT id, title, notes, clip_mode, query_recipe_json, default_prompt,
-                   tags_json, is_pinned, created_at_ms, updated_at_ms
+                   tags_json, is_pinned, created_at_ms, updated_at_ms,
+                   show_chat_titles, show_zcode_project_names
             FROM saved_clips WHERE id = ? LIMIT 1;
             """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
@@ -2182,7 +2192,9 @@ final class VaultStore: @unchecked Sendable {
             createdAtMs: sqlite3_column_int64(stmt, 8),
             updatedAtMs: sqlite3_column_int64(stmt, 9),
             items: [],
-            runCount: 0
+            runCount: 0,
+            showChatTitles: sqlite3_column_int(stmt, 10) != 0,
+            showZCodeProjectNames: sqlite3_column_int(stmt, 11) != 0
         )
     }
 

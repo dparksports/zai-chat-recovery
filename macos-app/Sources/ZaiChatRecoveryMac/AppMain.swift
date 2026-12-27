@@ -145,6 +145,11 @@ struct ZaiChatRecoveryMacApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
 
+                Button("Fit Columns to Titles (Unclip All Dividers)") {
+                    appState.requestFitMainColumns(.allMainColumns)
+                }
+                .keyboardShortcut("0", modifiers: [.command, .option])
+
                 Button("Find in Current Chat…") {
                     appState.openInChatSearch()
                 }

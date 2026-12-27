@@ -23,13 +23,25 @@ struct RightInspectorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Inspector", selection: $state.inspectorTab) {
-                ForEach(InspectorPaneTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
+            HStack(spacing: 8) {
+                Picker("Inspector", selection: $state.inspectorTab) {
+                    ForEach(InspectorPaneTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Button {
+                    state.requestFitMainColumns(.inspector)
+                } label: {
+                    Image(systemName: "arrow.left.and.right")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Auto-fit inspector width to attachment filenames & filter tabs (or double-click divider)")
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .padding(12)
 
             Divider()
@@ -1080,6 +1092,7 @@ struct CherryPickWorkbenchSheet: View {
     @ViewState private var clipStatusBanner: String? = nil
     @ViewState private var showSaveClipInlinePopover: Bool = false
     @ViewState private var quickClipTitle: String = ""
+    @ViewState private var workbenchSplitFitTrigger: Int = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1089,10 +1102,26 @@ struct CherryPickWorkbenchSheet: View {
 
             HSplitView {
                 basketColumn
-                    .frame(minWidth: 300, idealWidth: 340, maxWidth: 420)
+                    .frame(minWidth: 280, idealWidth: 350, maxWidth: .infinity)
+                    .background(
+                        SmartHSplitDividerHelper(
+                            autosaveKey: "smartWorkbenchLeftWidth_v1",
+                            minLeftWidth: 280,
+                            minRightWidth: 380,
+                            fitTrigger: workbenchSplitFitTrigger,
+                            idealLeftWidthProvider: {
+                                SmartColumnWidthEstimator.idealBasketWidth(
+                                    itemTitles: state.cherryPickBasket.map(\.title),
+                                    scale: state.textScaleMultiplier
+                                )
+                            }
+                        )
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                    )
 
                 askAndReviewColumn
-                    .frame(minWidth: 420, maxWidth: .infinity)
+                    .frame(minWidth: 380, maxWidth: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -1101,7 +1130,7 @@ struct CherryPickWorkbenchSheet: View {
             footerBar
         }
         .padding(18)
-        .frame(width: 920, height: 640)
+        .frame(minWidth: 920, idealWidth: 1020, minHeight: 640, idealHeight: 680)
         .onAppear {
             if selectedItemID == nil {
                 selectedItemID = state.cherryPickBasket.first?.id
@@ -1156,6 +1185,15 @@ struct CherryPickWorkbenchSheet: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+
+            Button {
+                workbenchSplitFitTrigger += 1
+            } label: {
+                Label("Fit Basket", systemImage: "arrow.left.and.right")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Resize basket divider until no title is clipped (or double-click the vertical divider)")
 
             Menu {
                 Button {
@@ -2404,6 +2442,15 @@ struct MacSettingsView: View {
                                 .foregroundStyle(.teal)
                         }
                     }
+
+                    Toggle("Show chat session titles in new Clips", isOn: Binding(
+                        get: { (UserDefaults.standard.object(forKey: "clipDefaultShowChatTitles") as? Bool) ?? true },
+                        set: { UserDefaults.standard.set($0, forKey: "clipDefaultShowChatTitles") }
+                    ))
+                    Toggle("Show ZCode project titles in new Clips", isOn: Binding(
+                        get: { (UserDefaults.standard.object(forKey: "clipDefaultShowZCodeProjectNames") as? Bool) ?? true },
+                        set: { UserDefaults.standard.set($0, forKey: "clipDefaultShowZCodeProjectNames") }
+                    ))
                 }
             }
             .formStyle(.grouped)

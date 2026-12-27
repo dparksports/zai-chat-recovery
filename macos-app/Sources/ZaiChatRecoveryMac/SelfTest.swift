@@ -1658,6 +1658,178 @@ enum MacVaultSelfTest {
                     }
                     report.append("19. Expandable search list, unwrapped full titles & Saved Clip title pills (O(1) lookup + sheet): OK")
                 }
+
+                // 20. Clip Title Visibility Toggles (Chat Titles & ZCode Project Titles) + User Pruning by Chat Session Title or ZCode Project Title
+                do {
+                    // Build a mixed Clip spanning Z.ai + two ZCode projects (`shop-api` and `mobile-ios`)
+                    let mixedHits = vault.searchHits(
+                        query: "webhook",
+                        filter: SearchFilter(speaker: .all, mode: .keywordOnly)
+                    )
+                    let mixedItems = ConversationChatterPruner.buildWholeConversationClipItems(
+                        from: mixedHits,
+                        clipId: "clip-title-prune-test",
+                        query: "webhook",
+                        preset: .keepEverything,
+                        userSaidOnly: false,
+                        includeTurnAttachments: true,
+                        includeZCodeContext: true,
+                        vault: vault
+                    )
+                    check(mixedItems.contains(where: { $0.projectName == "shop-api" })
+                          && mixedItems.contains(where: { $0.projectName == "mobile-ios" }),
+                          "Suite 20 expected mixed Clip items from both shop-api and mobile-ios ZCode projects")
+
+                    // 1. Toggle visibility OFF for both chat titles and ZCode project names & verify SQLite round-trip
+                    var titleToggleClip = SavedClip(
+                        id: "clip-title-prune-test",
+                        title: "Webhook Cross-Project Review",
+                        notes: "",
+                        mode: .staticSnapshot,
+                        queryRecipe: nil,
+                        defaultPrompt: "Summarize the webhook architecture.",
+                        tags: [],
+                        isPinned: false,
+                        createdAtMs: dec25Ms + 50_000,
+                        updatedAtMs: dec25Ms + 50_000,
+                        items: mixedItems,
+                        runCount: 0,
+                        showChatTitles: false,
+                        showZCodeProjectNames: false
+                    )
+                    try vault.saveClip(titleToggleClip)
+                    let fetchedHidden = vault.fetchClip(id: "clip-title-prune-test")
+                    check(fetchedHidden?.showChatTitles == false && fetchedHidden?.showZCodeProjectNames == false,
+                          "SQLite round-trip lost showChatTitles / showZCodeProjectNames flags")
+
+                    if let fh = fetchedHidden {
+                        // 2. Verify formattedDisplayTitle / Subtitle hide chat & project titles when flags are false
+                        if let zItem = fh.items.first(where: { $0.sourceKind == .zcode && $0.kind == .messageExcerpt }) {
+                            let hiddenTitle = zItem.formattedDisplayTitle(showChatTitles: false, showZCodeProjectNames: false)
+                            check(!hiddenTitle.contains(zItem.chatTitle) && !hiddenTitle.contains("shop-api") && !hiddenTitle.contains("mobile-ios"),
+                                  "formattedDisplayTitle leaked hidden chat/project title: \(hiddenTitle)")
+                        }
+
+                        // 3. Verify Markdown, Plain Text, and JSON exports omit chat titles & ZCode project names
+                        let hiddenMD = ClipQueryFormatter.formatExportText(clip: fh, format: .promptMarkdown)
+                        check(!hiddenMD.contains("Webhook Idempotency Task")
+                              && !hiddenMD.contains("iOS Webhook Push Task")
+                              && !hiddenMD.contains("[shop-api]")
+                              && !hiddenMD.contains("ZCode Project: shop-api"),
+                              "Prompt Markdown export leaked hidden chat or ZCode project titles")
+                        let hiddenPlain = ClipQueryFormatter.formatExportText(clip: fh, format: .myWordsAndFileText)
+                        check(!hiddenPlain.contains("Webhook Idempotency Task") && !hiddenPlain.contains("[shop-api]"),
+                              "Plain text export leaked hidden chat or ZCode project titles")
+                        let hiddenJSON = ClipQueryFormatter.formatExportText(clip: fh, format: .structuredJSON)
+                        check(!hiddenJSON.contains("\"chat_title\"") && !hiddenJSON.contains("\"project_name\""),
+                              "Structured JSON export leaked hidden chat_title or project_name keys")
+                    }
+
+                    // 4. Verify user pruning by ZCode Project Title (`mobile-ios`) & by Chat Session Title (`Webhook Dead-Letter Queue`)
+                    let distinctProjects = ConversationChatterPruner.distinctZCodeProjects(in: titleToggleClip.items)
+                    check(distinctProjects.map(\.projectName).contains("mobile-ios") && distinctProjects.map(\.projectName).contains("shop-api"),
+                          "distinctZCodeProjects missing expected projects: \(distinctProjects)")
+
+                    titleToggleClip.items = ConversationChatterPruner.setZCodeProjectIncluded(false, projectName: "mobile-ios", in: titleToggleClip.items)
+                    check(titleToggleClip.items.filter { $0.projectName == "mobile-ios" }.allSatisfy { !$0.isIncluded && ($0.pruneReason?.contains("mobile-ios") ?? false) },
+                          "setZCodeProjectIncluded(false, mobile-ios) failed to prune mobile-ios items")
+                    check(titleToggleClip.items.contains { $0.projectName == "shop-api" && $0.isIncluded },
+                          "Pruning mobile-ios unexpectedly pruned shop-api items")
+
+                    // Re-include mobile-ios cleanly
+                    titleToggleClip.items = ConversationChatterPruner.setZCodeProjectIncluded(true, projectName: "mobile-ios", in: titleToggleClip.items)
+                    check(titleToggleClip.items.filter { $0.projectName == "mobile-ios" }.allSatisfy { $0.isIncluded && $0.pruneReason == nil },
+                          "setZCodeProjectIncluded(true, mobile-ios) failed to restore mobile-ios items")
+
+                    // Prune by specific Chat Session Title (`Webhook Dead-Letter Queue`)
+                    let distinctChats = ConversationChatterPruner.distinctChatSources(in: titleToggleClip.items)
+                    if let dlq = distinctChats.first(where: { $0.title == "Webhook Dead-Letter Queue" }) {
+                        titleToggleClip.items = ConversationChatterPruner.setChatSourceIncluded(false, forChatKey: dlq.chatKey, in: titleToggleClip.items)
+                        check(titleToggleClip.items.filter { ($0.chatId ?? $0.chatTitle) == dlq.chatKey }.allSatisfy { !$0.isIncluded },
+                              "setChatSourceIncluded(false) failed to prune Webhook Dead-Letter Queue")
+                    } else {
+                        problems.append("Suite 20 expected Webhook Dead-Letter Queue in distinctChatSources")
+                    }
+
+                    try vault.saveClip(titleToggleClip)
+
+                    // 5. SwiftUI layout smoke test for SavedClipDetailView with hidden titles + source pruning
+                    MainActor.assumeIsolated {
+                        let stTitle = WorkspaceAppState(vault: vault)
+                        let detailHost = NSHostingView(rootView: SavedClipDetailView(state: stTitle, clipId: "clip-title-prune-test"))
+                        detailHost.frame = NSRect(x: 0, y: 0, width: 880, height: 700)
+                        detailHost.layoutSubtreeIfNeeded()
+                        check(detailHost.bounds.width == 880, "SavedClipDetailView with hidden titles/pruned sources failed layout")
+                    }
+                    report.append("20. Clip title visibility toggles (chat & ZCode project titles) + pruning by chat/project title: OK")
+                }
+
+                // 21. Flexible & Smart Vertical Dividers (Unclamped Column Width Estimator, Safe Clamping & Auto-Fit Requests)
+                do {
+                    let shortW = SmartColumnWidthEstimator.idealMiddleColumnWidth(
+                        sessionTitles: ["Hi"],
+                        hitTitles: [],
+                        showingHits: false,
+                        scale: 1.0
+                    )
+                    let longZCodeTitle = "ZCode Task sess_03667580-50f9-489b-980b-061bd9442dd4"
+                    let longW = SmartColumnWidthEstimator.idealMiddleColumnWidth(
+                        sessionTitles: [longZCodeTitle],
+                        hitTitles: [],
+                        showingHits: false,
+                        scale: 1.0
+                    )
+                    let scaledW = SmartColumnWidthEstimator.idealMiddleColumnWidth(
+                        sessionTitles: [longZCodeTitle],
+                        hitTitles: [],
+                        showingHits: false,
+                        scale: 1.35
+                    )
+                    check(longW > shortW && longW >= 460 && longW <= 960,
+                          "idealMiddleColumnWidth did not expand adequately for UUID ZCode title: short=\(shortW), long=\(longW)")
+                    check(scaledW > longW,
+                          "idealMiddleColumnWidth failed to scale with textScaleMultiplier: 1.0x=\(longW), 1.35x=\(scaledW)")
+
+                    let sbW = SmartColumnWidthEstimator.idealSidebarWidth(
+                        projectNames: ["very-long-zcode-microservice-project-name"],
+                        clipTitles: ["Q4 Architecture & Webhook Idempotency Review"],
+                        accountNames: [],
+                        folderNames: [],
+                        scale: 1.0
+                    )
+                    check(sbW >= 320 && sbW <= 620, "idealSidebarWidth out of expected range: \(sbW)")
+
+                    let inspW = SmartColumnWidthEstimator.idealInspectorWidth(
+                        attachmentNames: ["annual_tax_statement_and_solar_contract_2026_signed_copy.pdf"],
+                        scale: 1.0
+                    )
+                    check(inspW >= 420 && inspW <= 760, "idealInspectorWidth out of expected range: \(inspW)")
+
+                    let clipW = SmartColumnWidthEstimator.idealClipItemsWidth(
+                        itemTitles: ["You · ZCode/shop-api · Webhook Idempotency Task"],
+                        scale: 1.0
+                    )
+                    check(clipW >= 400 && clipW <= 860, "idealClipItemsWidth out of expected range: \(clipW)")
+
+                    let clamped = SmartColumnWidthEstimator.clampedDividerPosition(
+                        desiredPosition: 1200,
+                        minPosition: 240,
+                        maxPosition: 680
+                    )
+                    check(clamped == 680, "clampedDividerPosition failed to protect neighboring pane minimum: \(clamped)")
+
+                    MainActor.assumeIsolated {
+                        let stDiv = WorkspaceAppState(vault: vault)
+                        stDiv.requestFitMainColumns(.allMainColumns)
+                        check(stDiv.dividerFitRequest?.target == .allMainColumns,
+                              "requestFitMainColumns did not publish SmartDividerFitRequest")
+                        let hostDiv = NSHostingView(rootView: RootWorkspaceView(state: stDiv))
+                        hostDiv.frame = NSRect(x: 0, y: 0, width: 1440, height: 860)
+                        hostDiv.layoutSubtreeIfNeeded()
+                        check(hostDiv.bounds.width == 1440, "RootWorkspaceView with MainSplitViewSmartController failed layout")
+                    }
+                    report.append("21. Flexible & smart vertical dividers (unclamped splits, auto-fit width estimator, safe clamps): OK")
+                }
             }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")

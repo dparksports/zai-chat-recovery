@@ -872,6 +872,66 @@ enum ConversationChatterPruner {
         }
         return (updated, keptCount, prunedCount)
     }
+
+    // MARK: - User Pruning by Chat Session Title or ZCode Project Title
+
+    static func distinctChatSources(in items: [ClipItem]) -> [(chatKey: String, title: String, totalCount: Int, includedCount: Int)] {
+        var order: [String] = []
+        var titleByKey: [String: String] = [:]
+        var totalByKey: [String: Int] = [:]
+        var incByKey: [String: Int] = [:]
+        for item in items {
+            let key = item.chatId ?? item.chatTitle
+            guard !key.isEmpty else { continue }
+            if titleByKey[key] == nil {
+                order.append(key)
+                titleByKey[key] = item.chatTitle.isEmpty ? "Untitled Chat" : item.chatTitle
+            }
+            totalByKey[key, default: 0] += 1
+            if item.isIncluded { incByKey[key, default: 0] += 1 }
+        }
+        return order.map { k in
+            (k, titleByKey[k] ?? "Untitled Chat", totalByKey[k] ?? 0, incByKey[k] ?? 0)
+        }
+    }
+
+    static func distinctZCodeProjects(in items: [ClipItem]) -> [(projectName: String, totalCount: Int, includedCount: Int)] {
+        var order: [String] = []
+        var totalByProj: [String: Int] = [:]
+        var incByProj: [String: Int] = [:]
+        for item in items where item.sourceKind == .zcode {
+            let p = (item.projectName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Uncategorized ZCode"
+            if totalByProj[p] == nil { order.append(p) }
+            totalByProj[p, default: 0] += 1
+            if item.isIncluded { incByProj[p, default: 0] += 1 }
+        }
+        return order.map { p in
+            (p, totalByProj[p] ?? 0, incByProj[p] ?? 0)
+        }
+    }
+
+    static func setChatSourceIncluded(_ included: Bool, forChatKey chatKey: String, in items: [ClipItem]) -> [ClipItem] {
+        items.map { item in
+            let key = item.chatId ?? item.chatTitle
+            guard key == chatKey else { return item }
+            var copy = item
+            copy.isIncluded = included
+            copy.pruneReason = included ? nil : "Pruned chat: \(item.chatTitle.isEmpty ? "Untitled" : item.chatTitle)"
+            return copy
+        }
+    }
+
+    static func setZCodeProjectIncluded(_ included: Bool, projectName: String, in items: [ClipItem]) -> [ClipItem] {
+        items.map { item in
+            guard item.sourceKind == .zcode else { return item }
+            let p = (item.projectName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "Uncategorized ZCode"
+            guard p == projectName else { return item }
+            var copy = item
+            copy.isIncluded = included
+            copy.pruneReason = included ? nil : "Pruned ZCode project: \(projectName)"
+            return copy
+        }
+    }
 }
 
 // MARK: - Clip Builder, File Preservation/Transcription & Smart Refresh
@@ -1873,7 +1933,9 @@ enum ClipQueryFormatter {
         items: [ClipItem],
         vault: VaultStore,
         scrubPrivacy: Bool = false,
-        includeTranscribedFileText: Bool = true
+        includeTranscribedFileText: Bool = true,
+        showChatTitles: Bool = true,
+        showZCodeProjectNames: Bool = true
     ) -> (
         contextMarkdown: String,
         preparedFiles: [PreparedMultimodalAttachment],
@@ -1890,17 +1952,19 @@ enum ClipQueryFormatter {
             includeTranscribedFileText: includeTranscribedFileText
         )
 
-        // If items carry canonical turnIndex / pruned chatter metadata, render conversation-grouped
+        // If items carry canonical turnIndex / pruned chatter metadata (or title-hiding flags), render conversation-grouped
         // markdown with explicit gap markers so downstream LLMs preserve exact causal context!
         let hasCanonicalTurns = orderedAll.contains { $0.turnIndex >= 0 }
-        guard hasCanonicalTurns else { return base }
+        guard hasCanonicalTurns || !showChatTitles || !showZCodeProjectNames else { return base }
 
         let syntheticClip = SavedClip(
             id: "assemble",
             title: "Conversation Context",
             createdAtMs: 0,
             updatedAtMs: 0,
-            items: orderedAll
+            items: orderedAll,
+            showChatTitles: showChatTitles,
+            showZCodeProjectNames: showZCodeProjectNames
         )
         let structuredMD = formatExportText(
             clip: syntheticClip,
@@ -1923,6 +1987,19 @@ enum ClipQueryFormatter {
     ) -> String {
         func maybeScrub(_ s: String) -> String {
             scrubPrivacy ? ClipPrivacyScrubber.scrub(s) : s
+        }
+
+        func filterZCodeMetaLines(_ raw: String) -> String {
+            guard !clip.showChatTitles || !clip.showZCodeProjectNames else { return raw }
+            return raw
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { line in
+                    if !clip.showZCodeProjectNames && line.hasPrefix("ZCode Project: ") { return false }
+                    if !clip.showChatTitles && line.hasPrefix("Task: ") { return false }
+                    return true
+                }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         let orderedAll = ClipBuilder.sortItems(clip.items, by: .conversationOrder)
@@ -1970,11 +2047,12 @@ enum ClipQueryFormatter {
                     " (" + Date(timeIntervalSince1970: Double($0) / 1000.0).formatted(date: .abbreviated, time: .omitted) + ")"
                 } ?? ""
                 let isZCode = chatActive.contains { $0.sourceKind == .zcode }
-                let zcodeProj = chatActive.compactMap(\.projectName).first { !$0.isEmpty }
+                let zcodeProj = clip.showZCodeProjectNames ? chatActive.compactMap(\.projectName).first { !$0.isEmpty } : nil
                 let headerPrefix = isZCode
                     ? (zcodeProj.map { "ZCode Task \(convNum) [\($0)]" } ?? "ZCode Task \(convNum)")
                     : "Conversation \(convNum)"
-                md += "## \(headerPrefix): \"\(title)\"\(dateNote) — \(keptTurns) of \(max(totalTurns, keptTurns)) turns kept\n\n"
+                let titleSegment = clip.showChatTitles ? ": \"\(title)\"" : ""
+                md += "## \(headerPrefix)\(titleSegment)\(dateNote) — \(keptTurns) of \(max(totalTurns, keptTurns)) turns kept\n\n"
 
                 var lastRenderedTurnIdx: Int? = nil
                 let allChatTurnIndices = Set(orderedAll.filter { ($0.chatId ?? $0.chatTitle) == chatKey && !$0.isAttachment && $0.turnIndex >= 0 }.map(\.turnIndex))
@@ -2010,7 +2088,8 @@ enum ClipQueryFormatter {
                         md += "\n"
                     } else if item.kind == .codeSnippet {
                         sIdx += 1
-                        md += "### [S\(sIdx)] Code (\(item.language.isEmpty ? "code" : item.language)) — \(title)\n"
+                        let codeTitleSuffix = clip.showChatTitles ? " — \(title)" : ""
+                        md += "### [S\(sIdx)] Code (\(item.language.isEmpty ? "code" : item.language))\(codeTitleSuffix)\n"
                         md += "```\(item.language)\n\(maybeScrub(item.editedText))\n```\n\n"
                     } else {
                         sIdx += 1
@@ -2020,8 +2099,11 @@ enum ClipQueryFormatter {
                         let dateStr = item.timestampMs > 0
                             ? " · " + Date(timeIntervalSince1970: Double(item.timestampMs) / 1000.0).formatted(date: .abbreviated, time: .omitted)
                             : ""
+                        let bodyText = (item.kind == .note && item.role == "ZCODE_META")
+                            ? filterZCodeMetaLines(item.editedText)
+                            : item.editedText
                         md += "### [S\(sIdx)] \(turnTag)\(who)\(hitTag)\(dateStr)\n"
-                        md += "\(maybeScrub(item.editedText.trimmingCharacters(in: .whitespacesAndNewlines)))\n\n"
+                        md += "\(maybeScrub(bodyText.trimmingCharacters(in: .whitespacesAndNewlines)))\n\n"
                     }
                 }
 
@@ -2047,16 +2129,24 @@ enum ClipQueryFormatter {
             }
             lines.append("Context from my saved notes & files (\(maybeScrub(clip.title))):")
             var currentChatKey = ""
+            var plainConvNum = 0
             for item in activeItems {
                 let cKey = item.chatId ?? item.chatTitle
                 if cKey != currentChatKey && !item.chatTitle.isEmpty {
                     currentChatKey = cKey
+                    plainConvNum += 1
                     lines.append("")
-                    if item.sourceKind == .zcode {
-                        let proj = item.projectName.flatMap { $0.isEmpty ? nil : " [\($0)]" } ?? ""
-                        lines.append("=== ZCode\(proj): \(maybeScrub(item.chatTitle)) ===")
+                    let proj = clip.showZCodeProjectNames
+                        ? (item.projectName.flatMap { $0.isEmpty ? nil : " [\($0)]" } ?? "")
+                        : ""
+                    if clip.showChatTitles {
+                        if item.sourceKind == .zcode {
+                            lines.append("=== ZCode\(proj): \(maybeScrub(item.chatTitle)) ===")
+                        } else {
+                            lines.append("=== \(maybeScrub(item.chatTitle)) ===")
+                        }
                     } else {
-                        lines.append("=== \(maybeScrub(item.chatTitle)) ===")
+                        lines.append("=== \(item.sourceKind == .zcode ? "ZCode Task" : "Conversation") \(plainConvNum)\(proj) ===")
                     }
                 }
                 if item.isAttachment {
@@ -2068,7 +2158,10 @@ enum ClipQueryFormatter {
                         lines.append(transcript)
                     }
                 } else {
-                    let body = maybeScrub(item.editedText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let rawBody = (item.kind == .note && item.role == "ZCODE_META")
+                        ? filterZCodeMetaLines(item.editedText)
+                        : item.editedText
+                    let body = maybeScrub(rawBody.trimmingCharacters(in: .whitespacesAndNewlines))
                     if !body.isEmpty {
                         let turnPrefix = item.turnIndex >= 0 ? "[Turn \(item.turnIndex + 1)] " : ""
                         lines.append("- \(turnPrefix)\(body)")
@@ -2079,23 +2172,26 @@ enum ClipQueryFormatter {
 
         case .structuredJSON:
             let itemDicts: [[String: Any]] = activeItems.map { item in
+                let rawBody = (item.kind == .note && item.role == "ZCODE_META")
+                    ? filterZCodeMetaLines(item.editedText)
+                    : item.editedText
                 var d: [String: Any] = [
                     "id": item.id,
                     "kind": item.kind.rawValue,
                     "role": item.role,
                     "speaker": item.speakerLabel,
-                    "chat_title": maybeScrub(item.chatTitle),
                     "timestamp_ms": item.timestampMs,
                     "turn_index": item.turnIndex,
                     "is_direct_hit": item.isDirectHit,
                     "topic_segment_id": item.topicSegmentId,
-                    "text": maybeScrub(item.editedText),
+                    "text": maybeScrub(rawBody),
                     "is_included": item.isIncluded
                 ]
+                if clip.showChatTitles { d["chat_title"] = maybeScrub(item.chatTitle) }
                 if let q = item.sourceQuery { d["source_query"] = q }
                 if let pr = item.pruneReason { d["prune_reason"] = pr }
                 if let sk = item.sourceKind { d["source_kind"] = sk.rawValue }
-                if let pn = item.projectName, !pn.isEmpty { d["project_name"] = pn }
+                if clip.showZCodeProjectNames, let pn = item.projectName, !pn.isEmpty { d["project_name"] = pn }
                 if let name = item.attachmentName { d["attachment_name"] = name }
                 if let mime = item.attachmentMime { d["attachment_mime"] = mime }
                 if let sha = item.attachmentSha256 { d["attachment_sha256"] = sha }
@@ -2350,6 +2446,16 @@ struct SearchHitsColumnView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.small)
+
+                    Button {
+                        state.requestFitMainColumns(.middle)
+                    } label: {
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Auto-fit search column width to longest title (or double-click the vertical divider)")
 
                     Button {
                         state.isSearchListExpanded.toggle()
@@ -3180,6 +3286,8 @@ struct SaveClipSheet: View {
     @ViewState private var prunePreset: ClipPrunePreset = .topicFocused
     @ViewState private var includeTurnAttachments: Bool = true
     @ViewState private var includeZCodeChecklistContext: Bool = true
+    @ViewState private var showChatTitles: Bool = (UserDefaults.standard.object(forKey: "clipDefaultShowChatTitles") as? Bool) ?? true
+    @ViewState private var showZCodeProjectNames: Bool = (UserDefaults.standard.object(forKey: "clipDefaultShowZCodeProjectNames") as? Bool) ?? true
     @ViewState private var onlyKeepUserSaid: Bool = false
     @ViewState private var previewItems: [ClipItem] = []
     @ViewState private var previewFilter: Int = 0 // 0 = All, 1 = Included, 2 = Pruned (Off)
@@ -3187,6 +3295,7 @@ struct SaveClipSheet: View {
     @ViewState private var errorMessage: String? = nil
 
     private var hasZCodeHits: Bool {
+        if previewItems.contains(where: { $0.sourceKind == .zcode }) { return true }
         if case .searchHits(let hits, _, _) = source {
             return hits.contains { $0.sourceKind == .zcode }
         }
@@ -3255,9 +3364,13 @@ struct SaveClipSheet: View {
                 }
 
                 Toggle("Filter to only what I said (+ attached files)", isOn: $onlyKeepUserSaid)
+                Toggle("Show chat session titles in this Clip", isOn: $showChatTitles)
+                if hasZCodeHits {
+                    Toggle("Show ZCode project titles in this Clip", isOn: $showZCodeProjectNames)
+                }
             }
             .formStyle(.grouped)
-            .frame(maxHeight: 295)
+            .frame(maxHeight: 330)
 
             // Live Reviewable List of Kept (Checked) vs Pruned (Unchecked) Turns
             VStack(alignment: .leading, spacing: 6) {
@@ -3273,7 +3386,48 @@ struct SaveClipSheet: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.small)
-                    .frame(maxWidth: 320)
+                    .frame(maxWidth: 300)
+
+                    Menu {
+                        let projects = ConversationChatterPruner.distinctZCodeProjects(in: previewItems)
+                        if !projects.isEmpty {
+                            Section("Prune / Include by ZCode Project Title") {
+                                ForEach(projects, id: \.projectName) { proj in
+                                    let allIn = proj.includedCount > 0
+                                    Button {
+                                        previewItems = ConversationChatterPruner.setZCodeProjectIncluded(!allIn, projectName: proj.projectName, in: previewItems)
+                                    } label: {
+                                        HStack {
+                                            Text("\(proj.projectName) (\(proj.includedCount)/\(proj.totalCount))")
+                                            if allIn { Image(systemName: "checkmark") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let chats = ConversationChatterPruner.distinctChatSources(in: previewItems)
+                        if !chats.isEmpty {
+                            Section("Prune / Include by Chat Session Title") {
+                                ForEach(chats, id: \.chatKey) { ch in
+                                    let allIn = ch.includedCount > 0
+                                    Button {
+                                        previewItems = ConversationChatterPruner.setChatSourceIncluded(!allIn, forChatKey: ch.chatKey, in: previewItems)
+                                    } label: {
+                                        HStack {
+                                            Text("\(ch.title) (\(ch.includedCount)/\(ch.totalCount))")
+                                            if allIn { Image(systemName: "checkmark") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("By Source", systemImage: "line.3.horizontal.decrease.circle")
+                            .font(.caption2)
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                    .help("Toggle items in or out by Chat Session Title or ZCode Project Title")
 
                     Spacer()
 
@@ -3319,7 +3473,7 @@ struct SaveClipSheet: View {
                                             Text(item.isAttachment ? (item.attachmentName ?? "File") : (item.isUserSaid ? "You" : item.speakerLabel))
                                                 .font(.caption2.weight(.semibold))
                                                 .foregroundStyle(item.isAttachment ? .orange : (item.role == "ZCODE_META" ? .teal : (item.isUserSaid ? Color.accentColor : .secondary)))
-                                            if item.sourceKind == .zcode {
+                                            if item.sourceKind == .zcode && showZCodeProjectNames {
                                                 Text(item.projectName.map { "ZCode · \($0)" } ?? "ZCode")
                                                     .font(.caption2.weight(.medium))
                                                     .padding(.horizontal, 5)
@@ -3347,10 +3501,12 @@ struct SaveClipSheet: View {
                                                     .clipShape(Capsule())
                                             }
                                             Spacer()
-                                            Text(item.chatTitle)
-                                                .font(.caption2)
-                                                .foregroundStyle(.tertiary)
-                                                .lineLimit(1)
+                                            if showChatTitles {
+                                                Text(item.chatTitle)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.tertiary)
+                                                    .lineLimit(1)
+                                            }
                                         }
 
                                         let bodyPreview = item.isAttachment
@@ -3500,6 +3656,8 @@ struct SaveClipSheet: View {
                 includeTurnAttachments: includeTurnAttachments,
                 captureScope: captureScope,
                 prunePreset: prunePreset,
+                showChatTitles: showChatTitles,
+                showZCodeProjectNames: showZCodeProjectNames,
                 precomputedItems: previewItems
             ) {
                 state.selectSavedClip(saved.id)
@@ -3514,6 +3672,8 @@ struct SaveClipSheet: View {
                 title: cleanTitle,
                 notes: cleanNotes,
                 defaultPrompt: cleanPrompt,
+                showChatTitles: showChatTitles,
+                showZCodeProjectNames: showZCodeProjectNames,
                 precomputedItems: previewItems
             ) {
                 state.selectSavedClip(saved.id)
@@ -3538,6 +3698,7 @@ struct SavedClipDetailView: View {
     @ViewState private var itemFilter: ClipItemFilter = .all
     @ViewState private var sortOrder: ClipSortOrder = .conversationOrder
     @ViewState private var isRunningSmartPrune: Bool = false
+    @ViewState private var clipSplitFitTrigger: Int = 0
 
     // Query & Provider Runner
     @ViewState private var queryPrompt: String = ""
@@ -3601,10 +3762,31 @@ struct SavedClipDetailView: View {
 
                     HSplitView {
                         clipItemsPane(currentClip)
-                            .frame(minWidth: 280, idealWidth: 330, maxWidth: 420)
+                            .frame(minWidth: 260, idealWidth: 350, maxWidth: .infinity)
+                            .background(
+                                SmartHSplitDividerHelper(
+                                    autosaveKey: "smartClipStudioLeftWidth_v1",
+                                    minLeftWidth: 260,
+                                    minRightWidth: 380,
+                                    fitTrigger: clipSplitFitTrigger,
+                                    idealLeftWidthProvider: {
+                                        SmartColumnWidthEstimator.idealClipItemsWidth(
+                                            itemTitles: currentClip.items.map {
+                                                $0.formattedDisplayTitle(
+                                                    showChatTitles: currentClip.showChatTitles,
+                                                    showZCodeProjectNames: currentClip.showZCodeProjectNames
+                                                )
+                                            },
+                                            scale: state.textScaleMultiplier
+                                        )
+                                    }
+                                )
+                                .frame(width: 0, height: 0)
+                                .allowsHitTesting(false)
+                            )
 
                         rightEditorAndQueryPane(currentClip)
-                            .frame(minWidth: 420, maxWidth: .infinity)
+                            .frame(minWidth: 380, maxWidth: .infinity)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -3836,6 +4018,92 @@ struct SavedClipDetailView: View {
             .menuStyle(.borderedButton)
             .controlSize(.small)
 
+            Menu {
+                Section("Title Visibility (UI & AI Exports)") {
+                    Button {
+                        guard var c = clip else { return }
+                        c.showChatTitles.toggle()
+                        clip = c
+                        persistClip()
+                        statusBanner = c.showChatTitles ? "Showing chat session titles in this Clip." : "Hid chat session titles from this Clip list & exports."
+                    } label: {
+                        HStack {
+                            Text("Show Chat Session Titles")
+                            if currentClip.showChatTitles { Image(systemName: "checkmark") }
+                        }
+                    }
+
+                    if currentClip.items.contains(where: { $0.sourceKind == .zcode }) {
+                        Button {
+                            guard var c = clip else { return }
+                            c.showZCodeProjectNames.toggle()
+                            clip = c
+                            persistClip()
+                            statusBanner = c.showZCodeProjectNames ? "Showing ZCode project titles in this Clip." : "Hid ZCode project titles from this Clip list & exports."
+                        } label: {
+                            HStack {
+                                Text("Show ZCode Project Titles")
+                                if currentClip.showZCodeProjectNames { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                }
+
+                let zcodeProjects = ConversationChatterPruner.distinctZCodeProjects(in: currentClip.items)
+                if !zcodeProjects.isEmpty {
+                    Divider()
+                    Section("Prune / Include by ZCode Project Title") {
+                        ForEach(zcodeProjects, id: \.projectName) { proj in
+                            let hasIncluded = proj.includedCount > 0
+                            Button {
+                                guard var c = clip else { return }
+                                c.items = ConversationChatterPruner.setZCodeProjectIncluded(!hasIncluded, projectName: proj.projectName, in: c.items)
+                                clip = c
+                                persistClip()
+                                statusBanner = hasIncluded
+                                    ? "Pruned ZCode project \"\(proj.projectName)\" (\(proj.totalCount) item(s) unchecked)."
+                                    : "Re-included ZCode project \"\(proj.projectName)\"."
+                            } label: {
+                                HStack {
+                                    Text("\(proj.projectName) (\(proj.includedCount)/\(proj.totalCount))")
+                                    if hasIncluded { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let chatSources = ConversationChatterPruner.distinctChatSources(in: currentClip.items)
+                if !chatSources.isEmpty {
+                    Divider()
+                    Section("Prune / Include by Chat Session Title") {
+                        ForEach(chatSources, id: \.chatKey) { ch in
+                            let hasIncluded = ch.includedCount > 0
+                            Button {
+                                guard var c = clip else { return }
+                                c.items = ConversationChatterPruner.setChatSourceIncluded(!hasIncluded, forChatKey: ch.chatKey, in: c.items)
+                                clip = c
+                                persistClip()
+                                statusBanner = hasIncluded
+                                    ? "Pruned chat \"\(ch.title)\" (\(ch.totalCount) item(s) unchecked)."
+                                    : "Re-included chat \"\(ch.title)\"."
+                            } label: {
+                                HStack {
+                                    Text("\(ch.title) (\(ch.includedCount)/\(ch.totalCount))")
+                                    if hasIncluded { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                let anyTitleHidden = !currentClip.showChatTitles || !currentClip.showZCodeProjectNames
+                Label("Titles & Sources", systemImage: anyTitleHidden ? "eye.slash" : "text.badge.checkmark")
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .help("Toggle chat/project title visibility or prune items by Chat Title or ZCode Project Title")
+
             Button("Trim Long Text") {
                 guard var c = clip else { return }
                 c.items = ClipBuilder.trimLongExcerpts(c.items, maxChars: 1200)
@@ -3845,6 +4113,15 @@ struct SavedClipDetailView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+
+            Button {
+                clipSplitFitTrigger += 1
+            } label: {
+                Label("Fit List", systemImage: "arrow.left.and.right")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Resize the Clip item list divider until no title is clipped (or double-click the vertical divider)")
 
             Spacer()
 
@@ -3915,7 +4192,7 @@ struct SavedClipDetailView: View {
                                             .font(.caption2.monospaced().weight(.semibold))
                                             .foregroundStyle(.secondary)
                                     }
-                                    if item.sourceKind == .zcode {
+                                    if item.sourceKind == .zcode && currentClip.showZCodeProjectNames {
                                         Text(item.projectName.map { "ZCode · \($0)" } ?? "ZCode")
                                             .font(.caption2.weight(.semibold))
                                             .padding(.horizontal, 5)
@@ -3925,7 +4202,7 @@ struct SavedClipDetailView: View {
                                             .clipShape(Capsule())
                                             .lineLimit(1)
                                     }
-                                    Text(item.displayTitle)
+                                    Text(item.formattedDisplayTitle(showChatTitles: currentClip.showChatTitles, showZCodeProjectNames: currentClip.showZCodeProjectNames))
                                         .font(.caption.weight(.medium))
                                         .lineLimit(1)
                                     if item.isDirectHit {
@@ -3946,7 +4223,7 @@ struct SavedClipDetailView: View {
                                             .clipShape(Capsule())
                                             .lineLimit(1)
                                     } else {
-                                        Text(item.displaySubtitle)
+                                        Text(item.formattedDisplaySubtitle(showChatTitles: currentClip.showChatTitles, showZCodeProjectNames: currentClip.showZCodeProjectNames))
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
@@ -4046,7 +4323,7 @@ struct SavedClipDetailView: View {
                     GroupBox(item.isAttachment ? "Selected Attached File & Transcribed Text" : "Selected Excerpt (Editable)") {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text(item.displayTitle)
+                                Text(item.formattedDisplayTitle(showChatTitles: currentClip.showChatTitles, showZCodeProjectNames: currentClip.showZCodeProjectNames))
                                     .font(.callout.weight(.semibold))
                                 Spacer()
                                 if let cid = item.chatId, !cid.isEmpty {
@@ -4572,7 +4849,9 @@ struct SavedClipDetailView: View {
             items: active,
             vault: state.vault,
             scrubPrivacy: scrubPrivacyBeforeSend,
-            includeTranscribedFileText: includeTranscribedFileText
+            includeTranscribedFileText: includeTranscribedFileText,
+            showChatTitles: currentClip.showChatTitles,
+            showZCodeProjectNames: currentClip.showZCodeProjectNames
         )
         let promptToSend = scrubPrivacyBeforeSend ? ClipPrivacyScrubber.scrub(queryPrompt) : queryPrompt
         let selectedProj = state.zcodeProjects.first(where: { $0.projectId == targetZCodeProjectId })
@@ -4636,7 +4915,9 @@ struct SavedClipDetailView: View {
             items: currentClip.includedItems,
             vault: state.vault,
             scrubPrivacy: scrubPrivacyBeforeSend,
-            includeTranscribedFileText: includeTranscribedFileText
+            includeTranscribedFileText: includeTranscribedFileText,
+            showChatTitles: currentClip.showChatTitles,
+            showZCodeProjectNames: currentClip.showZCodeProjectNames
         )
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let syntheticQ = MessageNode(
@@ -4707,7 +4988,9 @@ struct SavedClipDetailView: View {
             items: currentClip.includedItems,
             vault: state.vault,
             scrubPrivacy: scrubPrivacyBeforeSend,
-            includeTranscribedFileText: includeTranscribedFileText
+            includeTranscribedFileText: includeTranscribedFileText,
+            showChatTitles: currentClip.showChatTitles,
+            showZCodeProjectNames: currentClip.showZCodeProjectNames
         )
         do {
             let newChatId = try state.vault.createCherryPickedSession(

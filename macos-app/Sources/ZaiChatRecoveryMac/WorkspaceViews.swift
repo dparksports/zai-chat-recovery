@@ -130,6 +130,38 @@ final class WorkspaceAppState {
     var showFullTitlesInSearchList: Bool = UserDefaults.standard.bool(forKey: "showFullTitlesInSearchList") {
         didSet { UserDefaults.standard.set(showFullTitlesInSearchList, forKey: "showFullTitlesInSearchList") }
     }
+    var dividerFitRequest: SmartDividerFitRequest? = nil
+
+    func requestFitMainColumns(_ target: SmartSplitColumnTarget = .allMainColumns) {
+        dividerFitRequest = SmartDividerFitRequest(target: target)
+    }
+
+    var idealSidebarWidth: CGFloat {
+        SmartColumnWidthEstimator.idealSidebarWidth(
+            projectNames: zcodeProjects.map(\.name),
+            clipTitles: savedClips.map(\.title),
+            accountNames: accounts,
+            folderNames: folders,
+            scale: textScaleMultiplier
+        )
+    }
+
+    var idealMiddleColumnWidth: CGFloat {
+        let isSearching = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return SmartColumnWidthEstimator.idealMiddleColumnWidth(
+            sessionTitles: displayedSessions.map(\.title),
+            hitTitles: searchHits.map(\.chatTitle),
+            showingHits: isSearching && searchResultsShowFoundItems,
+            scale: textScaleMultiplier
+        )
+    }
+
+    var idealInspectorWidth: CGFloat {
+        SmartColumnWidthEstimator.idealInspectorWidth(
+            attachmentNames: currentAttachments.map(\.name),
+            scale: textScaleMultiplier
+        )
+    }
 
     // Saved Clips & O(1) Clipped-Title Lookup Maps (zero SQLite work during search scrolling)
     var savedClips: [SavedClip] = []
@@ -1291,6 +1323,8 @@ final class WorkspaceAppState {
         includeTurnAttachments: Bool,
         captureScope: ClipCaptureScope = .wholeConversationAutoPruned,
         prunePreset: ClipPrunePreset = .topicFocused,
+        showChatTitles: Bool = true,
+        showZCodeProjectNames: Bool = true,
         precomputedItems: [ClipItem]? = nil
     ) -> SavedClip? {
         let clipId = "clip|\(UUID().uuidString.lowercased())"
@@ -1344,7 +1378,9 @@ final class WorkspaceAppState {
             createdAtMs: nowMs,
             updatedAtMs: nowMs,
             items: rawItems,
-            runCount: 0
+            runCount: 0,
+            showChatTitles: showChatTitles,
+            showZCodeProjectNames: showZCodeProjectNames
         )
         do {
             try vault.saveClip(clip)
@@ -1360,6 +1396,8 @@ final class WorkspaceAppState {
         title: String,
         notes: String = "",
         defaultPrompt: String = "",
+        showChatTitles: Bool = true,
+        showZCodeProjectNames: Bool = true,
         overrideBasket: [CherryPickItem]? = nil,
         precomputedItems: [ClipItem]? = nil
     ) -> SavedClip? {
@@ -1390,7 +1428,9 @@ final class WorkspaceAppState {
             createdAtMs: nowMs,
             updatedAtMs: nowMs,
             items: items,
-            runCount: 0
+            runCount: 0,
+            showChatTitles: showChatTitles,
+            showZCodeProjectNames: showZCodeProjectNames
         )
         do {
             try vault.saveClip(clip)
@@ -1480,21 +1520,27 @@ struct RootWorkspaceView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarColumn
-                .navigationSplitViewColumnWidth(min: 242, ideal: 266, max: 320)
+                .navigationSplitViewColumnWidth(min: 200, ideal: 266, max: 900)
         } content: {
             middleColumn
                 .navigationSplitViewColumnWidth(
-                    min: state.isSearchListExpanded ? 440 : 280,
-                    ideal: state.isSearchListExpanded ? 580 : 330,
-                    max: state.isSearchListExpanded ? 780 : 440
+                    min: state.isSearchListExpanded ? 440 : 240,
+                    ideal: state.isSearchListExpanded ? 580 : 340,
+                    max: 1400
                 )
         } detail: {
             detailColumn
+                .frame(minWidth: 320)
         }
         .inspector(isPresented: $state.showInspector) {
             RightInspectorView(state: state)
-                .inspectorColumnWidth(min: 270, ideal: 315, max: 420)
+                .inspectorColumnWidth(min: 250, ideal: 320, max: 900)
         }
+        .background(
+            MainSplitViewSmartController(state: state)
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+        )
         .searchable(text: $state.searchQuery, placement: .sidebar, prompt: "Search keywords or meaning…")
         .onChange(of: state.searchQuery) { _, _ in
             state.performHybridSearch()
@@ -1826,6 +1872,16 @@ struct RootWorkspaceView: View {
                     Text("\(state.displayedSessions.count) chat\(state.displayedSessions.count == 1 ? "" : "s")")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    Button {
+                        state.requestFitMainColumns(.middle)
+                    } label: {
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Auto-fit column width until no chat title is clipped (or double-click any vertical divider)")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -2080,9 +2136,10 @@ private struct SessionRowView: View {
                     .help(session.title)
                 Spacer(minLength: 4)
                 if session.updatedAtMs > 0 {
-                    Text(session.updatedDate, style: .date)
+                    Text(session.updatedDate.formatted(date: .abbreviated, time: .omitted))
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
+                        .fixedSize()
                 }
             }
 
@@ -2185,6 +2242,590 @@ private struct SessionRowView: View {
             .foregroundStyle(.secondary)
         }
         .padding(.vertical, 3)
+        .padding(.trailing, 8)
+    }
+}
+
+// MARK: - Smart Resizable Vertical Dividers (Unclamped Drag, Double-Click Auto-Fit & Width Persistence)
+
+enum SmartSplitColumnTarget: Equatable, Sendable {
+    case sidebar
+    case middle
+    case inspector
+    case allMainColumns
+}
+
+struct SmartDividerFitRequest: Equatable {
+    let id = UUID()
+    let target: SmartSplitColumnTarget
+}
+
+enum SmartColumnWidthEstimator {
+    static func measuredMaxTextWidth(_ strings: [String], font: NSFont) -> CGFloat {
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        var widest: CGFloat = 0
+        for raw in strings.prefix(350) {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !s.isEmpty else { continue }
+            let w = (s as NSString).size(withAttributes: attrs).width
+            if w > widest { widest = w }
+        }
+        return ceil(widest)
+    }
+
+    static func idealSidebarWidth(
+        projectNames: [String],
+        clipTitles: [String],
+        accountNames: [String],
+        folderNames: [String],
+        scale: Double
+    ) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: CGFloat(13.0 * scale), weight: .regular)
+        let widest = measuredMaxTextWidth(projectNames + clipTitles + accountNames + folderNames, font: font)
+        return min(620, max(240, widest + 110))
+    }
+
+    static func idealMiddleColumnWidth(
+        sessionTitles: [String],
+        hitTitles: [String],
+        showingHits: Bool,
+        scale: Double
+    ) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: CGFloat(13.5 * scale), weight: .semibold)
+        let pool = showingHits && !hitTitles.isEmpty ? hitTitles : sessionTitles
+        let widest = measuredMaxTextWidth(pool, font: font)
+        // Account for compact date ("Dec 26, 2026" ~82pt), leading star/checkbox, row padding, and overlay scrollbar
+        return min(960, max(300, widest + 150))
+    }
+
+    static func idealInspectorWidth(attachmentNames: [String], scale: Double) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: CGFloat(13.0 * scale), weight: .medium)
+        let widest = measuredMaxTextWidth(attachmentNames, font: font)
+        return min(760, max(380, widest + 148))
+    }
+
+    static func idealClipItemsWidth(itemTitles: [String], scale: Double) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: CGFloat(12.0 * scale), weight: .medium)
+        let widest = measuredMaxTextWidth(itemTitles, font: font)
+        return min(860, max(330, widest + 185))
+    }
+
+    static func idealBasketWidth(itemTitles: [String], scale: Double) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: CGFloat(12.5 * scale), weight: .medium)
+        let widest = measuredMaxTextWidth(itemTitles, font: font)
+        return min(760, max(320, widest + 155))
+    }
+
+    /// Computes a clamped divider position so neither the resized column nor its neighbor can crush below minimums.
+    static func clampedDividerPosition(
+        desiredPosition: CGFloat,
+        minPosition: CGFloat,
+        maxPosition: CGFloat
+    ) -> CGFloat {
+        guard maxPosition >= minPosition else { return minPosition }
+        return min(maxPosition, max(minPosition, desiredPosition))
+    }
+}
+
+/// Transparent AppKit coordinator for `RootWorkspaceView` that unlocks macOS `NSSplitViewItem.maximumThickness`,
+/// persists user-dragged column widths across launches, supports Finder-style double-clicking any vertical divider
+/// to auto-fit unclipped titles, and responds to programmatic `Fit Columns to Titles` requests (`⌥⌘0`).
+struct MainSplitViewSmartController: NSViewRepresentable {
+    var state: WorkspaceAppState
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(state: state)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            context.coordinator.attachIfNeeded(from: view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.state = state
+        context.coordinator.attachIfNeeded(from: nsView)
+        if let req = state.dividerFitRequest, req.id != context.coordinator.lastHandledFitId {
+            context.coordinator.lastHandledFitId = req.id
+            DispatchQueue.main.async {
+                context.coordinator.performFit(req.target)
+            }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    @MainActor
+    final class Coordinator {
+        var state: WorkspaceAppState
+        weak var window: NSWindow?
+        var lastHandledFitId: UUID?
+        private var clickMonitor: Any?
+        private var resizeObserver: NSObjectProtocol?
+        private var hasRestoredSavedWidths = false
+        private var isApplyingProgrammaticResize = false
+        private static let defaultsKey = "smartMainSplitWidths_v1"
+
+        init(state: WorkspaceAppState) {
+            self.state = state
+        }
+
+        deinit {
+            if let m = clickMonitor { NSEvent.removeMonitor(m) }
+            if let o = resizeObserver { NotificationCenter.default.removeObserver(o) }
+        }
+
+        func teardown() {
+            if let m = clickMonitor {
+                NSEvent.removeMonitor(m)
+                clickMonitor = nil
+            }
+            if let o = resizeObserver {
+                NotificationCenter.default.removeObserver(o)
+                resizeObserver = nil
+            }
+        }
+
+        func attachIfNeeded(from view: NSView) {
+            guard let win = view.window else { return }
+            let changedWindow = (window !== win)
+            window = win
+            unlockAllVerticalSplitViews(in: win)
+
+            if changedWindow {
+                teardown()
+                clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                    guard let self, self.handlePotentialDividerDoubleClick(event) else { return event }
+                    return nil
+                }
+                resizeObserver = NotificationCenter.default.addObserver(
+                    forName: NSSplitView.didResizeSubviewsNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] note in
+                    guard let sv = note.object as? NSSplitView else { return }
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              sv.window === self.window,
+                              sv.isVertical else { return }
+                        self.unlockSplitViewController(for: sv)
+                        self.persistMainWidthsIfAppropriate(from: sv)
+                    }
+                }
+                if !hasRestoredSavedWidths {
+                    hasRestoredSavedWidths = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        self?.restoreSavedMainWidths()
+                    }
+                }
+            }
+        }
+
+        private func allVerticalSplitViews(in window: NSWindow) -> [NSSplitView] {
+            guard let root = window.contentView else { return [] }
+            var found: [NSSplitView] = []
+            func walk(_ v: NSView) {
+                if let sv = v as? NSSplitView, sv.isVertical {
+                    found.append(sv)
+                }
+                for child in v.subviews { walk(child) }
+            }
+            walk(root)
+            return found
+        }
+
+        private func unlockSplitViewController(for sv: NSSplitView) {
+            guard let svc = sv.delegate as? NSSplitViewController else { return }
+            for item in svc.splitViewItems {
+                if item.maximumThickness != NSSplitViewItem.unspecifiedDimension && item.maximumThickness < 1800 {
+                    item.maximumThickness = NSSplitViewItem.unspecifiedDimension
+                }
+            }
+        }
+
+        private func unlockAllVerticalSplitViews(in window: NSWindow) {
+            for sv in allVerticalSplitViews(in: window) {
+                unlockSplitViewController(for: sv)
+            }
+        }
+
+        /// Identifies the main 3-column (or 4-column with inspector) `NSSplitView` and optional separate outer inspector `NSSplitView`.
+        private func locateMainSplitViews() -> (primary: NSSplitView?, inspectorHost: NSSplitView?) {
+            guard let win = window else { return (nil, nil) }
+            let splits = allVerticalSplitViews(in: win).filter { !$0.isHidden && $0.bounds.width > 200 }
+            // Primary split view is the NavigationSplitView's NSSplitViewController split with >= 3 arranged subviews
+            let primary = splits.first(where: { ($0.delegate as? NSSplitViewController) != nil && $0.arrangedSubviews.count >= 3 })
+                ?? splits.first(where: { ($0.delegate as? NSSplitViewController) != nil && $0.arrangedSubviews.count >= 2 })
+            let inspectorHost: NSSplitView? = {
+                if let primary, primary.arrangedSubviews.count >= 4 { return primary }
+                // macOS `.inspector` often wraps the primary split view inside an outer 2-pane NSSplitViewController
+                return splits.first(where: { sv in
+                    sv !== primary
+                        && (sv.delegate as? NSSplitViewController) != nil
+                        && sv.arrangedSubviews.count == 2
+                        && primary.map { sv.arrangedSubviews.first?.isDescendant(of: sv) == true && $0.isDescendant(of: sv) } ?? false
+                })
+            }()
+            return (primary, inspectorHost)
+        }
+
+        private func visibleArrangedSubviews(of sv: NSSplitView) -> [NSView] {
+            sv.arrangedSubviews.filter { !$0.isHidden && !sv.isSubviewCollapsed($0) && $0.frame.width > 1 }
+        }
+
+        private func handlePotentialDividerDoubleClick(_ event: NSEvent) -> Bool {
+            guard event.clickCount == 2,
+                  let win = window,
+                  event.window === win else { return false }
+
+            let (primary, inspectorHost) = locateMainSplitViews()
+            let candidates = [primary, inspectorHost].compactMap { $0 }
+            for sv in candidates {
+                let pt = sv.convert(event.locationInWindow, from: nil)
+                guard sv.bounds.insetBy(dx: -4, dy: 0).contains(pt) else { continue }
+                let visible = visibleArrangedSubviews(of: sv)
+                guard visible.count >= 2 else { continue }
+
+                // Find if click landed within ±6pt of divider `i` (at right edge of visible[i])
+                let allArranged = sv.arrangedSubviews
+                for i in 0..<(visible.count - 1) {
+                    let dividerX = visible[i].frame.maxX
+                    if abs(pt.x - dividerX) <= 6.5 {
+                        guard let realIdx = allArranged.firstIndex(where: { $0 === visible[i] }) else { continue }
+                        unlockSplitViewController(for: sv)
+                        if sv === inspectorHost && sv !== primary {
+                            // Outer 2-pane inspector divider
+                            fitInspectorDivider(in: sv, dividerIndex: realIdx)
+                            return true
+                        }
+                        if visible.count >= 4 && i == visible.count - 2 {
+                            fitInspectorDivider(in: sv, dividerIndex: realIdx)
+                            return true
+                        }
+                        if i == 0 && visible.count >= 3 {
+                            fitSidebarDivider(in: sv, dividerIndex: realIdx)
+                            return true
+                        }
+                        fitMiddleDivider(in: sv, dividerIndex: realIdx, leftEdge: visible[i].frame.minX)
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        func performFit(_ target: SmartSplitColumnTarget) {
+            guard let win = window else { return }
+            unlockAllVerticalSplitViews(in: win)
+            let (primary, inspectorHost) = locateMainSplitViews()
+
+            isApplyingProgrammaticResize = true
+            defer {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    self?.isApplyingProgrammaticResize = false
+                    if let primary { self?.persistMainWidthsIfAppropriate(from: primary) }
+                }
+            }
+
+            if let primary {
+                let visible = visibleArrangedSubviews(of: primary)
+                let all = primary.arrangedSubviews
+                if (target == .sidebar || target == .allMainColumns),
+                   visible.count >= 3,
+                   let idx0 = all.firstIndex(where: { $0 === visible[0] }) {
+                    fitSidebarDivider(in: primary, dividerIndex: idx0)
+                }
+                if target == .middle || target == .allMainColumns {
+                    let updatedVisible = visibleArrangedSubviews(of: primary)
+                    let midVisIdx = updatedVisible.count >= 3 ? 1 : 0
+                    if updatedVisible.count >= 2,
+                       midVisIdx < updatedVisible.count - 1,
+                       let realMidIdx = all.firstIndex(where: { $0 === updatedVisible[midVisIdx] }) {
+                        fitMiddleDivider(in: primary, dividerIndex: realMidIdx, leftEdge: updatedVisible[midVisIdx].frame.minX)
+                    }
+                }
+            }
+
+            if (target == .inspector || target == .allMainColumns),
+               state.showInspector,
+               let inspSV = inspectorHost {
+                let vis = visibleArrangedSubviews(of: inspSV)
+                let all = inspSV.arrangedSubviews
+                if vis.count >= 2,
+                   let realIdx = all.firstIndex(where: { $0 === vis[vis.count - 2] }) {
+                    fitInspectorDivider(in: inspSV, dividerIndex: realIdx)
+                }
+            }
+        }
+
+        private func fitSidebarDivider(in sv: NSSplitView, dividerIndex: Int) {
+            let desired = state.idealSidebarWidth
+            let maxPos = max(240, sv.bounds.width - 580)
+            let pos = SmartColumnWidthEstimator.clampedDividerPosition(desiredPosition: desired, minPosition: 200, maxPosition: maxPos)
+            sv.setPosition(pos, ofDividerAt: dividerIndex)
+        }
+
+        private func fitMiddleDivider(in sv: NSSplitView, dividerIndex: Int, leftEdge: CGFloat) {
+            let desiredWidth = state.idealMiddleColumnWidth
+            let desiredPos = leftEdge + desiredWidth
+            let minPos = leftEdge + 260
+            let reserveRight: CGFloat = (sv.arrangedSubviews.count >= 4 && state.showInspector) ? 580 : 320
+            let maxPos = max(minPos, sv.bounds.width - reserveRight)
+            let pos = SmartColumnWidthEstimator.clampedDividerPosition(desiredPosition: desiredPos, minPosition: minPos, maxPosition: maxPos)
+            sv.setPosition(pos, ofDividerAt: dividerIndex)
+        }
+
+        private func fitInspectorDivider(in sv: NSSplitView, dividerIndex: Int) {
+            let desiredInspWidth = state.idealInspectorWidth
+            let desiredPos = sv.bounds.width - desiredInspWidth
+            let minPos = max(320, sv.bounds.width - 760)
+            let maxPos = max(minPos, sv.bounds.width - 250)
+            let pos = SmartColumnWidthEstimator.clampedDividerPosition(desiredPosition: desiredPos, minPosition: minPos, maxPosition: maxPos)
+            sv.setPosition(pos, ofDividerAt: dividerIndex)
+        }
+
+        private func persistMainWidthsIfAppropriate(from sv: NSSplitView) {
+            guard !isApplyingProgrammaticResize,
+                  let win = window, win.isVisible,
+                  sv.bounds.width > 400 else { return }
+            let (primary, inspectorHost) = locateMainSplitViews()
+            var saved = (UserDefaults.standard.dictionary(forKey: Self.defaultsKey) as? [String: Double]) ?? [:]
+            if sv === primary {
+                let vis = visibleArrangedSubviews(of: sv)
+                if vis.count >= 3 {
+                    let w0 = vis[0].frame.width
+                    let w1 = vis[1].frame.width
+                    if w0 >= 190 && w0 <= 900 { saved["sidebar"] = Double(w0) }
+                    if w1 >= 230 && w1 <= 1400 { saved["middle"] = Double(w1) }
+                }
+                if vis.count >= 4 {
+                    let wInsp = vis[vis.count - 1].frame.width
+                    if wInsp >= 240 && wInsp <= 900 { saved["inspector"] = Double(wInsp) }
+                }
+                UserDefaults.standard.set(saved, forKey: Self.defaultsKey)
+            } else if sv === inspectorHost {
+                let vis = visibleArrangedSubviews(of: sv)
+                if vis.count >= 2 {
+                    let wInsp = vis[vis.count - 1].frame.width
+                    if wInsp >= 240 && wInsp <= 900 {
+                        saved["inspector"] = Double(wInsp)
+                        UserDefaults.standard.set(saved, forKey: Self.defaultsKey)
+                    }
+                }
+            }
+        }
+
+        private func restoreSavedMainWidths() {
+            guard let win = window, win.isVisible,
+                  let saved = UserDefaults.standard.dictionary(forKey: Self.defaultsKey) as? [String: Double],
+                  !saved.isEmpty else { return }
+            unlockAllVerticalSplitViews(in: win)
+            let (primary, inspectorHost) = locateMainSplitViews()
+            isApplyingProgrammaticResize = true
+            defer {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.isApplyingProgrammaticResize = false
+                }
+            }
+            if let primary {
+                let vis = visibleArrangedSubviews(of: primary)
+                let all = primary.arrangedSubviews
+                if let sbW = saved["sidebar"], vis.count >= 3,
+                   let idx0 = all.firstIndex(where: { $0 === vis[0] }) {
+                    let pos = SmartColumnWidthEstimator.clampedDividerPosition(
+                        desiredPosition: CGFloat(sbW), minPosition: 200, maxPosition: max(240, primary.bounds.width - 580)
+                    )
+                    primary.setPosition(pos, ofDividerAt: idx0)
+                }
+                if let midW = saved["middle"] {
+                    let vis2 = visibleArrangedSubviews(of: primary)
+                    if vis2.count >= 3, let idx1 = all.firstIndex(where: { $0 === vis2[1] }) {
+                        let leftEdge = vis2[1].frame.minX
+                        let pos = SmartColumnWidthEstimator.clampedDividerPosition(
+                            desiredPosition: leftEdge + CGFloat(midW),
+                            minPosition: leftEdge + 240,
+                            maxPosition: max(leftEdge + 260, primary.bounds.width - 320)
+                        )
+                        primary.setPosition(pos, ofDividerAt: idx1)
+                    }
+                }
+            }
+            if let inspW = saved["inspector"], state.showInspector, let inspSV = inspectorHost {
+                let vis = visibleArrangedSubviews(of: inspSV)
+                let all = inspSV.arrangedSubviews
+                if vis.count >= 2, let idx = all.firstIndex(where: { $0 === vis[vis.count - 2] }) {
+                    let pos = SmartColumnWidthEstimator.clampedDividerPosition(
+                        desiredPosition: inspSV.bounds.width - CGFloat(inspW),
+                        minPosition: max(320, inspSV.bounds.width - 900),
+                        maxPosition: max(320, inspSV.bounds.width - 250)
+                    )
+                    inspSV.setPosition(pos, ofDividerAt: idx)
+                }
+            }
+        }
+    }
+}
+
+/// Reusable AppKit divider helper for inner `HSplitView` panes (Saved Clip Studio & Cherry-Pick Workbench):
+/// persists dragged left-column width, snaps on double-clicking the divider, and responds to 1-click "Fit Width".
+struct SmartHSplitDividerHelper: NSViewRepresentable {
+    let autosaveKey: String
+    let minLeftWidth: CGFloat
+    let minRightWidth: CGFloat
+    let fitTrigger: Int
+    let idealLeftWidthProvider: () -> CGFloat
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            autosaveKey: autosaveKey,
+            minLeftWidth: minLeftWidth,
+            minRightWidth: minRightWidth,
+            idealLeftWidthProvider: idealLeftWidthProvider
+        )
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            context.coordinator.attachIfNeeded(from: v)
+        }
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.idealLeftWidthProvider = idealLeftWidthProvider
+        context.coordinator.attachIfNeeded(from: nsView)
+        if fitTrigger != context.coordinator.lastFitTrigger {
+            context.coordinator.lastFitTrigger = fitTrigger
+            DispatchQueue.main.async {
+                context.coordinator.snapToIdealWidth()
+            }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    @MainActor
+    final class Coordinator {
+        let autosaveKey: String
+        let minLeftWidth: CGFloat
+        let minRightWidth: CGFloat
+        var idealLeftWidthProvider: () -> CGFloat
+        var lastFitTrigger: Int = 0
+        weak var splitView: NSSplitView?
+        private var clickMonitor: Any?
+        private var resizeObserver: NSObjectProtocol?
+        private var hasRestored = false
+
+        init(
+            autosaveKey: String,
+            minLeftWidth: CGFloat,
+            minRightWidth: CGFloat,
+            idealLeftWidthProvider: @escaping () -> CGFloat
+        ) {
+            self.autosaveKey = autosaveKey
+            self.minLeftWidth = minLeftWidth
+            self.minRightWidth = minRightWidth
+            self.idealLeftWidthProvider = idealLeftWidthProvider
+        }
+
+        deinit {
+            if let m = clickMonitor { NSEvent.removeMonitor(m) }
+            if let o = resizeObserver { NotificationCenter.default.removeObserver(o) }
+        }
+
+        func teardown() {
+            if let m = clickMonitor {
+                NSEvent.removeMonitor(m)
+                clickMonitor = nil
+            }
+            if let o = resizeObserver {
+                NotificationCenter.default.removeObserver(o)
+                resizeObserver = nil
+            }
+        }
+
+        func attachIfNeeded(from view: NSView) {
+            guard view.window != nil else { return }
+            var cursor: NSView? = view.superview
+            var found: NSSplitView? = nil
+            while let cur = cursor {
+                if let sv = cur as? NSSplitView, sv.isVertical {
+                    found = sv
+                    break
+                }
+                cursor = cur.superview
+            }
+            guard let sv = found, sv !== splitView else { return }
+            teardown()
+            splitView = sv
+
+            clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self,
+                      event.clickCount == 2,
+                      let sv = self.splitView,
+                      let win = sv.window,
+                      event.window === win,
+                      sv.arrangedSubviews.count >= 2 else { return event }
+                let pt = sv.convert(event.locationInWindow, from: nil)
+                guard sv.bounds.insetBy(dx: -4, dy: 0).contains(pt) else { return event }
+                let dividerX = sv.arrangedSubviews[0].frame.maxX
+                if abs(pt.x - dividerX) <= 6.5 {
+                    self.snapToIdealWidth()
+                    return nil
+                }
+                return event
+            }
+
+            resizeObserver = NotificationCenter.default.addObserver(
+                forName: NSSplitView.didResizeSubviewsNotification,
+                object: sv,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, let sv = self.splitView,
+                          sv.window?.isVisible == true,
+                          let first = sv.arrangedSubviews.first,
+                          first.frame.width >= self.minLeftWidth else { return }
+                    UserDefaults.standard.set(Double(first.frame.width), forKey: self.autosaveKey)
+                }
+            }
+
+            if !hasRestored {
+                hasRestored = true
+                let saved = UserDefaults.standard.double(forKey: autosaveKey)
+                if saved >= Double(minLeftWidth) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                        guard let self, let sv = self.splitView, sv.bounds.width > (self.minLeftWidth + self.minRightWidth) else { return }
+                        let pos = SmartColumnWidthEstimator.clampedDividerPosition(
+                            desiredPosition: CGFloat(saved),
+                            minPosition: self.minLeftWidth,
+                            maxPosition: sv.bounds.width - self.minRightWidth
+                        )
+                        sv.setPosition(pos, ofDividerAt: 0)
+                    }
+                }
+            }
+        }
+
+        func snapToIdealWidth() {
+            guard let sv = splitView, sv.arrangedSubviews.count >= 2, sv.bounds.width > (minLeftWidth + minRightWidth) else { return }
+            let desired = idealLeftWidthProvider()
+            let pos = SmartColumnWidthEstimator.clampedDividerPosition(
+                desiredPosition: desired,
+                minPosition: minLeftWidth,
+                maxPosition: sv.bounds.width - minRightWidth
+            )
+            sv.setPosition(pos, ofDividerAt: 0)
+            UserDefaults.standard.set(Double(pos), forKey: autosaveKey)
+        }
     }
 }
 
