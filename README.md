@@ -279,6 +279,6 @@ Click **Concierge** in the toolbar whenever you want help or hands-free navigati
 
 ---
 
-Copyright © 2026 Dan Park & contributors.
+Copyright © 2026 Dan Park.
 Released under the [Apache License 2.0](LICENSE).
 Made with ❤️ in California.
