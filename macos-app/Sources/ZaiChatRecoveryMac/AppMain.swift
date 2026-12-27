@@ -213,5 +213,21 @@ struct ZaiChatRecoveryMacApp: App {
         Settings {
             MacSettingsView(state: appState)
         }
+
+        WindowGroup("Saved Clip", id: SavedClipWindowView.windowID, for: String.self) { $clipId in
+            if let clipId {
+                SavedClipWindowView(state: appState, clipId: clipId)
+                    .frame(minWidth: 820, minHeight: 560)
+            } else {
+                ContentUnavailableView(
+                    "No Saved Clip Selected",
+                    systemImage: "bookmark",
+                    description: Text("Open any Saved Clip from the sidebar or Clip Studio to view it in its own window.")
+                )
+                .frame(minWidth: 520, minHeight: 360)
+            }
+        }
+        .defaultSize(width: 1080, height: 740)
+        .windowToolbarStyle(.unified)
     }
 }

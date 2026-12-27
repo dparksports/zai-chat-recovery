@@ -3687,10 +3687,26 @@ struct SaveClipSheet: View {
 
 // MARK: - Saved Clip Studio & Universal Local/Online Query Runner (Detail Column)
 
-struct SavedClipDetailView: View {
+/// Dedicated standalone macOS window hosting a single `SavedClip` so users can open
+/// multiple Saved Clips side-by-side in independent windows alongside the main Vault.
+struct SavedClipWindowView: View {
+    static let windowID = "saved-clip-window"
+
     @Bindable var state: WorkspaceAppState
     let clipId: String
 
+    var body: some View {
+        SavedClipDetailView(state: state, clipId: clipId, isStandaloneWindow: true)
+            .quickLookPreview($state.quickLookURL)
+    }
+}
+
+struct SavedClipDetailView: View {
+    @Bindable var state: WorkspaceAppState
+    let clipId: String
+    var isStandaloneWindow: Bool = false
+
+    @Environment(\.openWindow) private var openWindow
     @ViewState private var clip: SavedClip? = nil
     @ViewState private var runs: [ClipRunRecord] = []
     @ViewState private var selectedItemId: String? = nil
@@ -3925,6 +3941,17 @@ struct SavedClipDetailView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .help(currentClip.isPinned ? "Unpin Clip" : "Pin Clip")
+
+            if !isStandaloneWindow {
+                Button {
+                    openWindow(id: SavedClipWindowView.windowID, value: currentClip.id)
+                } label: {
+                    Label("New Window", systemImage: "macwindow.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Open \"\(currentClip.title)\" in its own dedicated window (you can open multiple Clips side-by-side)")
+            }
 
             Button {
                 state.openClipInWorkbench(currentClip)
@@ -4284,6 +4311,9 @@ struct SavedClipDetailView: View {
                                             highlightAttachmentId: item.attachmentId,
                                             originLabel: "From Clip"
                                         )
+                                        if isStandaloneWindow {
+                                            NSApp.windows.first(where: { $0.title == "Z.ai Chat Vault" })?.makeKeyAndOrderFront(nil)
+                                        }
                                     }
                                 }
                                 Divider()
@@ -4369,6 +4399,9 @@ struct SavedClipDetailView: View {
                                             highlightAttachmentId: item.attachmentId,
                                             originLabel: "From Clip"
                                         )
+                                        if isStandaloneWindow {
+                                            NSApp.windows.first(where: { $0.title == "Z.ai Chat Vault" })?.makeKeyAndOrderFront(nil)
+                                        }
                                     }
                                     .font(.caption)
                                     .buttonStyle(.bordered)

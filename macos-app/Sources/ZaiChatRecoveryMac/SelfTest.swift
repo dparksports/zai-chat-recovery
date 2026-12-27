@@ -1889,6 +1889,20 @@ enum MacVaultSelfTest {
                     }
                     report.append("22. Resizable excerpt text box (drag + double-click fit) & no-trim full-text restore: OK")
                 }
+
+                // 23. Standalone Per-Clip Window (`SavedClipWindowView` + WindowGroup ID)
+                do {
+                    check(SavedClipWindowView.windowID == "saved-clip-window", "Unexpected SavedClipWindowView.windowID")
+                    MainActor.assumeIsolated {
+                        let stWin = WorkspaceAppState(vault: vault)
+                        let winHost = NSHostingView(rootView: SavedClipWindowView(state: stWin, clipId: "clip-title-prune-test"))
+                        winHost.frame = NSRect(x: 0, y: 0, width: 1080, height: 740)
+                        winHost.layoutSubtreeIfNeeded()
+                        check(winHost.bounds.width == 1080 && winHost.bounds.height == 740,
+                              "SavedClipWindowView failed standalone window layout")
+                    }
+                    report.append("23. Standalone macOS window per Saved Clip (SavedClipWindowView): OK")
+                }
             }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")

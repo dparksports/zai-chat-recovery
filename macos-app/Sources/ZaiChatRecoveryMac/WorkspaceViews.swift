@@ -1498,6 +1498,7 @@ final class WorkspaceAppState {
 
 struct RootWorkspaceView: View {
     @Bindable var state: WorkspaceAppState
+    @Environment(\.openWindow) private var openWindow
     @ViewState private var columnVisibility: NavigationSplitViewVisibility = .all
 
     private var needsrepairCount: Int {
@@ -1635,14 +1636,32 @@ struct RootWorkspaceView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(state.savedClips) { clip in
-                            Label(clip.title, systemImage: clip.isPinned ? "bookmark.fill" : "bookmark")
-                                .badge(clip.items.count)
-                                .tag(SidebarDestination.savedClip(clip.id))
-                                .help("\(clip.userExcerptCount) user excerpt(s) · \(clip.fileCount) attached file(s) (\(clip.transcribedFileCount) transcribed)")
-                                .contextMenu {
-                                    Button("Open in Cherry-Pick Workbench") {
-                                        state.openClipInWorkbench(clip)
-                                    }
+                            HStack(spacing: 4) {
+                                Label(clip.title, systemImage: clip.isPinned ? "bookmark.fill" : "bookmark")
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                Button {
+                                    openWindow(id: SavedClipWindowView.windowID, value: clip.id)
+                                } label: {
+                                    Image(systemName: "macwindow.badge.plus")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Open \"\(clip.title)\" in its own window")
+                            }
+                            .badge(clip.items.count)
+                            .tag(SidebarDestination.savedClip(clip.id))
+                            .help("\(clip.userExcerptCount) user excerpt(s) · \(clip.fileCount) attached file(s) (\(clip.transcribedFileCount) transcribed)")
+                            .contextMenu {
+                                Button {
+                                    openWindow(id: SavedClipWindowView.windowID, value: clip.id)
+                                } label: {
+                                    Label("Open in New Window", systemImage: "macwindow.badge.plus")
+                                }
+                                Button("Open in Cherry-Pick Workbench") {
+                                    state.openClipInWorkbench(clip)
+                                }
                                     Button(clip.isPinned ? "Unpin Clip" : "Pin Clip") {
                                         try? state.vault.updateClipMetadata(clipId: clip.id, isPinned: !clip.isPinned)
                                         state.reloadSavedClips()
