@@ -1936,6 +1936,80 @@ enum MacVaultSelfTest {
                     }
                     report.append("24. Clip window hide toggles for Chat Conversation & ZCode Project title groups: OK")
                 }
+
+                // 25. Synthetic Agent-Harness Reminder Filter ("Only What I Said", Chatter Pruner, Search & ZCode Import)
+                do {
+                    let harnessNudge = "The user hasn't heard from you in a while. As you continue, keep them updated when there's something to tell — a finding, a change of plan, The TodoWrite tool hasn't been used recently. If you're working on tasks that would benefit from tracking progress, consider using the TodoWrite tool to track progress. Also consider cleaning up the todo list if has become stale and no longer matches what you are working on. Only use it if it's relevant to the current work. This is just a gentle reminder - ignore if not applicable"
+                    check(AgentHarnessFilter.isPureHarnessReminder(harnessNudge),
+                          "AgentHarnessFilter failed to classify ZCode harness reminder as pure harness reminder")
+
+                    let realUserPrompt = "Please inspect our Tesla service invoice and compare the labor rate."
+                    check(!AgentHarnessFilter.isPureHarnessReminder(realUserPrompt),
+                          "AgentHarnessFilter falsely flagged a normal user prompt")
+
+                    let mixedPrompt = "\(realUserPrompt)\n<system-reminder>The TodoWrite tool hasn't been used recently.</system-reminder>"
+                    check(!AgentHarnessFilter.isPureHarnessReminder(mixedPrompt),
+                          "AgentHarnessFilter falsely classified mixed real prompt + reminder as pure reminder")
+                    check(AgentHarnessFilter.stripHarnessReminders(mixedPrompt) == realUserPrompt,
+                          "AgentHarnessFilter.stripHarnessReminders did not cleanly preserve user prompt: \(AgentHarnessFilter.stripHarnessReminders(mixedPrompt))")
+
+                    // ClipItem.isUserSaid immediately excludes harness reminders from "Only What I Said"
+                    let nudgeItem = ClipItem(
+                        id: "ci-nudge", clipId: "c-nudge", position: 0, kind: .messageExcerpt,
+                        chatId: "chat-nudge", chatTitle: "ZCode Task", nodeId: "n1",
+                        role: "USER", speakerLabel: "You", timestampMs: dec25Ms,
+                        sourceQuery: nil, matchSource: nil, language: "",
+                        originalText: harnessNudge, editedText: harnessNudge, transcribedText: "",
+                        attachmentId: nil, attachmentName: nil, attachmentMime: nil,
+                        attachmentCategoryRaw: nil, attachmentSha256: nil, localFilePath: nil,
+                        isIncluded: true, turnIndex: 0
+                    )
+                    let realItem = ClipItem(
+                        id: "ci-real", clipId: "c-nudge", position: 1, kind: .messageExcerpt,
+                        chatId: "chat-nudge", chatTitle: "ZCode Task", nodeId: "n2",
+                        role: "USER", speakerLabel: "You", timestampMs: dec25Ms + 1000,
+                        sourceQuery: nil, matchSource: nil, language: "",
+                        originalText: realUserPrompt, editedText: realUserPrompt, transcribedText: "",
+                        attachmentId: nil, attachmentName: nil, attachmentMime: nil,
+                        attachmentCategoryRaw: nil, attachmentSha256: nil, localFilePath: nil,
+                        isIncluded: true, turnIndex: 1
+                    )
+                    check(!nudgeItem.isUserSaid && realItem.isUserSaid,
+                          "ClipItem.isUserSaid failed to filter out harness reminder while keeping real user turn")
+
+                    // Chatter pruner automatically unchecks harness reminders with "Agent system reminder"
+                    let prunedNudge = ConversationChatterPruner.reapplyPrunePreset(.topicFocused, userSaidOnly: true, to: [nudgeItem, realItem])
+                    check(!prunedNudge[0].isIncluded && prunedNudge[0].pruneReason == "Agent system reminder",
+                          "ConversationChatterPruner failed to prune harness reminder: included=\(prunedNudge[0].isIncluded), reason=\(prunedNudge[0].pruneReason ?? "nil")")
+
+                    // VaultStore search with speaker == .userOnly excludes harness reminders stored with role=USER
+                    let nudgeNode = MessageNode(
+                        chatId: "chat-harness-filter", nodeId: "hn1", parentId: nil, childrenIds: ["hn2"],
+                        role: "USER", timestampMs: dec25Ms + 60_000,
+                        text: harnessNudge, thinking: "", toolsSummary: "", toolCalls: [],
+                        modelOrProvider: "You", origin: .zcodeImport, contentHash: VaultStore.sha256Hex("hn1"), attachments: []
+                    )
+                    let realNode = MessageNode(
+                        chatId: "chat-harness-filter", nodeId: "hn2", parentId: "hn1", childrenIds: [],
+                        role: "USER", timestampMs: dec25Ms + 61_000,
+                        text: "TodoWrite tracking question: can we export our task checklist?",
+                        thinking: "", toolsSummary: "", toolCalls: [],
+                        modelOrProvider: "You", origin: .zcodeImport, contentHash: VaultStore.sha256Hex("hn2"), attachments: []
+                    )
+                    try vault.upsertSessionGraph(
+                        chatId: "chat-harness-filter", accountEmail: "ZCode Local", title: "Harness Filter Test",
+                        createdAtMs: dec25Ms + 60_000, updatedAtMs: dec25Ms + 61_000, capturedAtMs: dec25Ms + 61_000,
+                        activeLeafId: "hn2", nodes: [nudgeNode, realNode], snapshotFolder: nil, sourceKind: .zcode
+                    )
+                    let userOnlyHits = vault.searchHits(
+                        query: "TodoWrite",
+                        filter: SearchFilter(speaker: .userOnly, mode: .keywordOnly)
+                    ).filter { $0.chatId == "chat-harness-filter" }
+                    check(userOnlyHits.map(\.nodeId) == ["hn2"],
+                          "SearchSpeakerFilter.userOnly leaked harness reminder hn1: \(userOnlyHits.map(\.nodeId))")
+
+                    report.append("25. Agent-harness reminder filter (Only What I Said, pruner, search & ZCode import): OK")
+                }
             }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")

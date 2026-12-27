@@ -999,17 +999,23 @@ enum ZCodeVaultManager {
             let modelBadge = (mData["model"] as? String) ?? (mData["provider"] as? String) ?? (role == "USER" ? "You" : fallbackModel)
 
             var proseSegments: [String] = []
+            var syntheticReminderSegments: [String] = []
             var thinkingSegments: [String] = []
             var toolCalls: [ToolCallRecord] = []
             var inlineAttachments: [AttachmentRecord] = []
 
             if let directText = mData["content"] as? String, !directText.isEmpty {
-                proseSegments.append(directText)
+                if role == "USER" && AgentHarnessFilter.isPureHarnessReminder(directText) {
+                    syntheticReminderSegments.append(directText)
+                } else {
+                    proseSegments.append(role == "USER" ? AgentHarnessFilter.stripHarnessReminders(directText) : directText)
+                }
             }
 
             for (pIdx, pRow) in (partsByMessage[mid] ?? []).enumerated() {
                 let pData = parseJSONDict(pRow["data"])
                 let pType = ((pData["type"] as? String) ?? "text").lowercased()
+                let isSyntheticPart = ((pData["synthetic"] as? Bool) == true) || ((pData["ignored"] as? Bool) == true)
                 if pType == "reasoning" || pType == "thinking" || pType == "thought" {
                     if let th = (pData["text"] as? String) ?? (pData["thinking"] as? String), !th.isEmpty {
                         thinkingSegments.append(th)
@@ -1044,12 +1050,35 @@ enum ZCodeVaultManager {
                     }
                 } else {
                     if let txt = (pData["text"] as? String) ?? (pData["content"] as? String), !txt.isEmpty {
-                        proseSegments.append(txt)
+                        if role == "USER" && (isSyntheticPart || AgentHarnessFilter.isPureHarnessReminder(txt)) {
+                            syntheticReminderSegments.append(txt)
+                        } else if role == "USER" {
+                            let stripped = AgentHarnessFilter.stripHarnessReminders(txt)
+                            if !stripped.isEmpty {
+                                proseSegments.append(stripped)
+                            } else {
+                                syntheticReminderSegments.append(txt)
+                            }
+                        } else {
+                            proseSegments.append(txt)
+                        }
                     }
                 }
             }
 
-            let joinedText = proseSegments.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveRole: String
+            let effectiveModel: String
+            let joinedText: String
+            let cleanProse = proseSegments.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if role == "USER" && cleanProse.isEmpty && !syntheticReminderSegments.isEmpty && inlineAttachments.isEmpty {
+                effectiveRole = "SYSTEM"
+                effectiveModel = "ZCode System Reminder"
+                joinedText = syntheticReminderSegments.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                effectiveRole = role
+                effectiveModel = role == "USER" ? "You" : "ZCode (\(modelBadge))"
+                joinedText = cleanProse
+            }
             let finalText = joinedText.isEmpty && !toolCalls.isEmpty
                 ? "_(Executed \(toolCalls.count) tool step\(toolCalls.count == 1 ? "" : "s"): \(toolCalls.map(\.name).joined(separator: ", ")))_"
                 : joinedText
@@ -1061,15 +1090,15 @@ enum ZCodeVaultManager {
                 nodeId: mid,
                 parentId: prevNodeId,
                 childrenIds: [],
-                role: role,
+                role: effectiveRole,
                 timestampMs: ts + Int64(mIdx),
                 text: finalText.isEmpty ? "(Empty turn)" : finalText,
                 thinking: thinkingText,
                 toolsSummary: toolsSummary,
                 toolCalls: toolCalls,
-                modelOrProvider: role == "USER" ? "You" : "ZCode (\(modelBadge))",
+                modelOrProvider: effectiveModel,
                 origin: .zcodeImport,
-                contentHash: VaultStore.sha256Hex("\(role)|\(finalText)|\(thinkingText)|\(toolsSummary)"),
+                contentHash: VaultStore.sha256Hex("\(effectiveRole)|\(finalText)|\(thinkingText)|\(toolsSummary)"),
                 attachments: inlineAttachments
             )
             if !nodes.isEmpty {

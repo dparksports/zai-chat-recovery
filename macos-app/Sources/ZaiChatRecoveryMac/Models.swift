@@ -169,9 +169,93 @@ struct MessageNode: Identifiable, Hashable, Sendable {
     var attachments: [AttachmentRecord]
     var provenance: ResponseProvenance? = nil
 
-    var isUser: Bool { role.uppercased().contains("USER") }
+    var isUser: Bool {
+        role.uppercased().contains("USER") && !AgentHarnessFilter.isPureHarnessReminder(text)
+    }
     var date: Date? {
         timestampMs > 0 ? Date(timeIntervalSince1970: Double(timestampMs) / 1000.0) : nil
+    }
+}
+
+// MARK: - Synthetic Agent-Harness Reminder Detector (Filters Out ZCode / CLI Injected Nudges From "What I Said")
+
+enum AgentHarnessFilter {
+    private static let blockPatterns: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"<system-reminder>[\s\S]*?</system-reminder>"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"<system_message>[\s\S]*?</system_message>"#, options: [.caseInsensitive])
+    ]
+
+    /// Unmistakable multi-word phrases injected by ZCode / OpenCode / CLI agent harnesses into `role: "user"` turns.
+    private static let signaturePhrases: [String] = [
+        "the user hasn't heard from you in a while",
+        "the todowrite tool hasn't been used recently",
+        "consider using the todowrite tool to track progress",
+        "also consider cleaning up the todo list if has become stale",
+        "also consider cleaning up the todo list if it has become stale",
+        "this is just a gentle reminder - ignore if not applicable",
+        "this is just a gentle reminder — ignore if not applicable",
+        "keep them updated when there's something to tell",
+        "reminder: use the todowrite tool",
+        "only use it if it's relevant to the current work",
+        "if you're working on tasks that would benefit from tracking progress",
+        "the user has not heard from you in a while",
+        "your task is not complete yet",
+        "continue if you have next steps"
+    ]
+
+    /// Strips `<system-reminder>` / `<SYSTEM_MESSAGE>` blocks and known synthetic harness reminder sentences
+    /// while preserving any real text the user actually typed.
+    static func stripHarnessReminders(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        var cleaned = trimmed
+        for regex in blockPatterns {
+            let nsRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: nsRange, withTemplate: "")
+        }
+
+        let lowerCheck = cleaned.lowercased()
+        let hasSignature = signaturePhrases.contains { lowerCheck.contains($0) }
+        guard hasSignature else {
+            return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // Split on paragraph/line/sentence boundaries and drop any segment carrying a harness-reminder signature
+        let paragraphs = cleaned.components(separatedBy: .newlines)
+        var keptParagraphs: [String] = []
+        for para in paragraphs {
+            let pTrim = para.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pTrim.isEmpty else { continue }
+            let pLower = pTrim.lowercased()
+            if signaturePhrases.contains(where: { pLower.contains($0) }) {
+                // Check sentence-by-sentence in case a real user sentence shares the same line
+                let sentences = pTrim.components(separatedBy: ". ")
+                let keptSentences = sentences.filter { sent in
+                    let sLower = sent.lowercased()
+                    return !signaturePhrases.contains(where: { sLower.contains($0) })
+                }
+                let rejoined = keptSentences.joined(separator: ". ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if rejoined.count > 12 {
+                    keptParagraphs.append(rejoined)
+                }
+            } else {
+                keptParagraphs.append(pTrim)
+            }
+        }
+        return keptParagraphs.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns `true` when the entire message is synthetic agent-harness boilerplate (not spoken by the user).
+    static func isPureHarnessReminder(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        let looksTagged = lower.contains("<system-reminder>") || lower.contains("<system_message>")
+        let looksSigned = signaturePhrases.contains { lower.contains($0) }
+        guard looksTagged || looksSigned else { return false }
+        let remaining = stripHarnessReminders(trimmed)
+        return remaining.count <= 12
     }
 }
 
@@ -1028,7 +1112,9 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     var isUserSaid: Bool {
-        !isAttachment && (role.uppercased().contains("USER") || kind == .note)
+        guard !isAttachment && (role.uppercased().contains("USER") || kind == .note) else { return false }
+        let body = editedText.isEmpty ? originalText : editedText
+        return !AgentHarnessFilter.isPureHarnessReminder(body)
     }
 
     var hasTranscribedText: Bool {

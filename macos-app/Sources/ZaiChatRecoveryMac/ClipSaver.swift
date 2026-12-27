@@ -242,10 +242,15 @@ enum ConversationChatterPruner {
 
         // 1. Deterministic filler & superseded near-duplicate retry detection
         var isFiller = Array(repeating: false, count: n)
+        var isHarnessReminder = Array(repeating: false, count: n)
         var isSuperseded = Array(repeating: false, count: n)
 
         for i in 0..<n {
             let s = signals[i]
+            if AgentHarnessFilter.isPureHarnessReminder(s.text) {
+                isHarnessReminder[i] = true
+                continue
+            }
             if !s.isDirectHit && !s.hasAttachment && isFillerTurn(s.text) {
                 isFiller[i] = true
             }
@@ -275,7 +280,8 @@ enum ConversationChatterPruner {
         var kept = Set<Int>()
         for i in 0..<n {
             let s = signals[i]
-            if userSaidOnly && !s.isUser { continue }
+            if isHarnessReminder[i] && preset != .keepEverything { continue }
+            if userSaidOnly && (!s.isUser || isHarnessReminder[i]) { continue }
             if preset == .keepEverything {
                 kept.insert(i)
                 continue
@@ -341,6 +347,9 @@ enum ConversationChatterPruner {
             let s = signals[i]
             if kept.contains(i) {
                 return PruneDecision(isIncluded: true, reason: nil)
+            }
+            if isHarnessReminder[i] {
+                return PruneDecision(isIncluded: false, reason: "Agent system reminder")
             }
             if userSaidOnly && !s.isUser {
                 return PruneDecision(isIncluded: false, reason: "AI reply (user-only filter)")
