@@ -5185,8 +5185,13 @@ struct ResizableTextEditorBox: View {
     let defaultsKey: String
 
     @ViewState private var dragStartHeight: CGFloat? = nil
+    @ViewState private var liveDragHeight: CGFloat? = nil
     @ViewState private var isHoveringHandle: Bool = false
     @ViewState private var measuredWidth: CGFloat = 520
+
+    private var displayedHeight: CGFloat {
+        liveDragHeight ?? height
+    }
 
     static func idealHeight(
         for text: String,
@@ -5208,7 +5213,7 @@ struct ResizableTextEditorBox: View {
         VStack(spacing: 0) {
             TextEditor(text: $text)
                 .font(font)
-                .frame(height: height)
+                .frame(height: displayedHeight)
                 .background(
                     GeometryReader { geo in
                         Color.clear
@@ -5222,10 +5227,10 @@ struct ResizableTextEditorBox: View {
             // Bottom Drag-to-Resize Handle (Double-Click to Fit Full Text)
             ZStack {
                 Rectangle()
-                    .fill(isHoveringHandle ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
+                    .fill(isHoveringHandle || liveDragHeight != nil ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
                     .frame(height: 12)
                 Capsule()
-                    .fill(isHoveringHandle ? Color.accentColor : Color.secondary.opacity(0.45))
+                    .fill(isHoveringHandle || liveDragHeight != nil ? Color.accentColor : Color.secondary.opacity(0.45))
                     .frame(width: 44, height: 3)
             }
             .contentShape(Rectangle())
@@ -5245,20 +5250,26 @@ struct ResizableTextEditorBox: View {
                     minHeight: minHeight,
                     maxHeight: maxHeight
                 )
+                liveDragHeight = nil
                 height = fitted
                 UserDefaults.standard.set(Double(fitted), forKey: defaultsKey)
             }
             .gesture(
-                DragGesture(minimumDistance: 1)
+                // Use `.global` coordinate space so moving the handle itself never feeds back into `translation.height`,
+                // and keep live drag height local so `SavedClipDetailView` doesn't re-render its 1,000+ item list per pixel.
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
                         if dragStartHeight == nil { dragStartHeight = height }
                         let base = dragStartHeight ?? height
-                        let next = min(maxHeight, max(minHeight, base + value.translation.height))
-                        height = next
+                        liveDragHeight = min(maxHeight, max(minHeight, base + value.translation.height))
                     }
                     .onEnded { _ in
+                        if let finalH = liveDragHeight {
+                            height = finalH
+                            UserDefaults.standard.set(Double(finalH), forKey: defaultsKey)
+                        }
+                        liveDragHeight = nil
                         dragStartHeight = nil
-                        UserDefaults.standard.set(Double(height), forKey: defaultsKey)
                     }
             )
             .help("Drag up or down to resize text box (double-click to fit full text)")
