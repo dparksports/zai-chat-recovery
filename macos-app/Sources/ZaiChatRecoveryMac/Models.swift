@@ -387,10 +387,43 @@ struct SearchFilter: Codable, Hashable, Sendable {
     var speaker: SearchSpeakerFilter = .all
     var mode: SearchMatchMode = .hybrid
     var sourceKinds: [SessionSourceKind]? = nil
+    var projectIds: [String]? = nil
     var account: String? = nil
     var onlyWithFiles: Bool = false
     var startDateMs: Int64? = nil
     var endDateMs: Int64? = nil
+
+    init(
+        speaker: SearchSpeakerFilter = .all,
+        mode: SearchMatchMode = .hybrid,
+        sourceKinds: [SessionSourceKind]? = nil,
+        projectIds: [String]? = nil,
+        account: String? = nil,
+        onlyWithFiles: Bool = false,
+        startDateMs: Int64? = nil,
+        endDateMs: Int64? = nil
+    ) {
+        self.speaker = speaker
+        self.mode = mode
+        self.sourceKinds = sourceKinds
+        self.projectIds = projectIds
+        self.account = account
+        self.onlyWithFiles = onlyWithFiles
+        self.startDateMs = startDateMs
+        self.endDateMs = endDateMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        speaker = (try? c.decode(SearchSpeakerFilter.self, forKey: .speaker)) ?? .all
+        mode = (try? c.decode(SearchMatchMode.self, forKey: .mode)) ?? .hybrid
+        sourceKinds = try? c.decodeIfPresent([SessionSourceKind].self, forKey: .sourceKinds)
+        projectIds = try? c.decodeIfPresent([String].self, forKey: .projectIds)
+        account = try? c.decodeIfPresent(String.self, forKey: .account)
+        onlyWithFiles = (try? c.decode(Bool.self, forKey: .onlyWithFiles)) ?? false
+        startDateMs = try? c.decodeIfPresent(Int64.self, forKey: .startDateMs)
+        endDateMs = try? c.decodeIfPresent(Int64.self, forKey: .endDateMs)
+    }
 }
 
 struct SearchHit: Identifiable, Hashable, Sendable {
@@ -398,8 +431,8 @@ struct SearchHit: Identifiable, Hashable, Sendable {
     let chatId: String
     let chatTitle: String
     let nodeId: String?
-    let role: String                      // "USER" | "ASSISTANT" | "ATTACHMENT" | "TITLE"
-    let speakerLabel: String              // "You" | provider name | "File" | "Title"
+    let role: String                      // "USER" | "ASSISTANT" | "ATTACHMENT" | "TITLE" | "ZCODE_META"
+    let speakerLabel: String              // "You" | provider name | "File" | "Title" | "ZCode Task"
     let timestampMs: Int64
     let snippet: String
     let fullText: String
@@ -407,6 +440,9 @@ struct SearchHit: Identifiable, Hashable, Sendable {
     let score: Double
     let matchedAttachment: AttachmentRecord?
     let turnAttachments: [AttachmentRecord]
+    var sourceKind: SessionSourceKind = .zai
+    var projectId: String? = nil
+    var projectName: String? = nil
 
     var isUserMessage: Bool {
         matchedAttachment == nil && role.uppercased().contains("USER")
@@ -414,6 +450,26 @@ struct SearchHit: Identifiable, Hashable, Sendable {
 
     var isAttachmentHit: Bool {
         matchedAttachment != nil || role.uppercased() == "ATTACHMENT"
+    }
+
+    var isZCodeMetaHit: Bool {
+        role.uppercased() == "ZCODE_META"
+    }
+
+    var domainBadgeLabel: String? {
+        switch sourceKind {
+        case .zcode:
+            if let projectName, !projectName.isEmpty {
+                return "ZCode · \(projectName)"
+            }
+            return "ZCode"
+        case .gemini:
+            return "Gemini"
+        case .local:
+            return "Local"
+        case .zai:
+            return nil
+        }
     }
 
     var date: Date? {
@@ -956,6 +1012,8 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     var isDirectHit: Bool = false         // True if turn directly matched keyword/semantic search
     var topicSegmentId: Int = 0           // On-device semantic topic segment ID within the chat
     var pruneReason: String? = nil        // Non-nil when unchecked/soft-pruned by ConversationChatterPruner
+    var sourceKind: SessionSourceKind? = nil
+    var projectName: String? = nil
 
     var isAttachment: Bool {
         kind == .vaultAttachment || kind == .localFile
@@ -983,16 +1041,23 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     var displayTitle: String {
+        let projPrefix: String = {
+            if sourceKind == .zcode {
+                if let p = projectName, !p.isEmpty { return "ZCode/\(p) · " }
+                return "ZCode · "
+            }
+            return ""
+        }()
         switch kind {
         case .messageExcerpt:
             let who = role.uppercased().contains("USER") ? "You" : (speakerLabel.isEmpty ? "AI" : speakerLabel)
-            return "\(who) · \(chatTitle.isEmpty ? "Conversation" : chatTitle)"
+            return "\(who) · \(projPrefix)\(chatTitle.isEmpty ? "Conversation" : chatTitle)"
         case .codeSnippet:
-            return "\(language.isEmpty ? "Code" : language.uppercased()) snippet · \(chatTitle)"
+            return "\(language.isEmpty ? "Code" : language.uppercased()) snippet · \(projPrefix)\(chatTitle)"
         case .vaultAttachment, .localFile:
             return attachmentName ?? (localFilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Attached File")
         case .note:
-            return chatTitle.isEmpty ? "Note" : chatTitle
+            return chatTitle.isEmpty ? "Note" : "\(projPrefix)\(chatTitle)"
         }
     }
 
@@ -1000,6 +1065,9 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
         switch kind {
         case .messageExcerpt, .note:
             var parts: [String] = []
+            if sourceKind == .zcode {
+                parts.append(projectName.map { "ZCode · \($0)" } ?? "ZCode Task")
+            }
             if timestampMs > 0 {
                 parts.append(Date(timeIntervalSince1970: Double(timestampMs) / 1000.0).formatted(date: .abbreviated, time: .shortened))
             }
@@ -1011,6 +1079,9 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
             return chatTitle.isEmpty ? "Saved code block" : "From \(chatTitle)"
         case .vaultAttachment, .localFile:
             var parts: [String] = [category.rawValue]
+            if sourceKind == .zcode {
+                parts.append(projectName.map { "ZCode/\($0)" } ?? "ZCode Artifact")
+            }
             if !chatTitle.isEmpty { parts.append("from \"\(chatTitle)\"") }
             parts.append(fileURL != nil ? "Saved on Mac" : "File unlinked")
             if hasTranscribedText { parts.append("Text transcribed") }

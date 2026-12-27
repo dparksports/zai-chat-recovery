@@ -1020,7 +1020,7 @@ enum MacVaultSelfTest {
                         createdAtMs: dec25Ms + 5000, updatedAtMs: dec25Ms + 5000, capturedAtMs: dec25Ms + 5000,
                         activeLeafId: "su3", nodes: [su3], snapshotFolder: nil, sourceKind: .zai
                     )
-                    let freshMatches = ClipBuilder.findNewMatches(for: rc, in: vault)
+                    let freshMatches = ClipBuilder.findNewMatches(for: rc, in: vault, zcodeDataRoot: nil)
                     check(freshMatches.contains(where: { $0.nodeId == "su3" })
                           && !freshMatches.contains(where: { $0.nodeId == "su1" || $0.nodeId == "su2" }),
                           "Smart Refresh should include su3 and exclude already-clipped su1/su2, got \(freshMatches.map(\.nodeId))")
@@ -1324,6 +1324,193 @@ enum MacVaultSelfTest {
                         }
                     }
                     report.append("16. In-chat keyword/semantic search, sentence highlighting & auto-search jump from Clips: OK")
+                }
+
+                // 17. Full ZCode Search Domain (Projects, Tasks, Checklists, Tool Outputs, Exact Turn-Bound Attachments, Semantic Search, Project Filter & Clip Smart Refresh)
+                do {
+                    // Add a second ZCode project (`p-mobile`), turn-referenced artifact (`webhook_spec_v2.md`), and tool-call output to `fakeZCodeRoot`
+                    try Data("Updated webhook retry contract with exponential backoff idempotency key.".utf8)
+                        .write(to: artDir.appendingPathComponent("webhook_spec_v2.md"))
+                    let artDir2 = fakeZCodeRoot.appendingPathComponent("cli/artifacts/sess_t2", isDirectory: true)
+                    try FileManager.default.createDirectory(at: artDir2, withIntermediateDirectories: true)
+                    try Data("iOS SwiftUI webhook push notification entitlement notes.".utf8)
+                        .write(to: artDir2.appendingPathComponent("ios_push_notes.md"))
+
+                    var ih2: OpaquePointer?
+                    if sqlite3_open_v2(idxDBPath, &ih2, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let ih = ih2 {
+                        _ = sqlite3_exec(ih, """
+                            UPDATE tasks SET updated_at = 1797188000000 WHERE task_id = 'sess_t1';
+                            INSERT OR REPLACE INTO projects VALUES ('p-mobile', 'local', 'mobile-ios', 1, 0, 0, 1791995000000, 1797189000000);
+                            INSERT OR REPLACE INTO project_roots VALUES ('p-mobile', '/tmp/mobile-ios', 0, 1);
+                            INSERT OR REPLACE INTO tasks VALUES ('/tmp/mobile-ios', '/tmp/mobile-ios', NULL, 'sess_t2', 'iOS Webhook Push Task', 'running', 'build', 'glm-5', 1791995000000, 1797189000000, 0, 0, 0, 0, 'local', '/tmp/mobile-ios', 'p-mobile', '{}');
+                            """, nil, nil, nil)
+                        sqlite3_close(ih)
+                    }
+                    var ch2: OpaquePointer?
+                    if sqlite3_open_v2(cliDBPath, &ch2, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let ch = ch2 {
+                        _ = sqlite3_exec(ch, """
+                            UPDATE session SET time_updated = 1797188000000 WHERE id = 'sess_t1';
+                            UPDATE part SET data = '{"type":"text","text":"Implemented SHA-256 event deduplication per zcode-artifact://sess_t1/webhook_spec_v2.md"}' WHERE id = 'p_a';
+                            INSERT OR REPLACE INTO part VALUES ('p_a_tool', 'm_a', 'sess_t1', 1791990002500, 1797184802500, '{"type":"tool","tool":"bash","state":{"input":{"command":"pytest tests/webhook"},"output":"pytest_webhook_passed_99"}}', 1);
+                            INSERT OR REPLACE INTO session VALUES ('sess_t2', 'p-mobile', NULL, 'sess_t2', '/tmp/mobile-ios', 'iOS Webhook Push Task', '1.0', 12, 3, 1, '+apns', 1791995000000, 1797189000000, NULL);
+                            INSERT OR REPLACE INTO message VALUES ('m_mob_u', 'sess_t2', 1791995000000, 1791995000000, '{"role":"user"}', 0);
+                            INSERT OR REPLACE INTO part VALUES ('p_mob_u', 'm_mob_u', 'sess_t2', 1791995000000, 1791995000000, '{"type":"text","text":"Configure iOS APNs webhook push alerts"}', 0);
+                            INSERT OR REPLACE INTO todo VALUES ('sess_t2', 'Enable APNs background entitlement', 'pending', 'medium', 0, 1791995000000, 1797189000000);
+                            """, nil, nil, nil)
+                        sqlite3_close(ch)
+                    }
+
+                    // 1. Incremental fingerprint sync detects changes once, then returns nil when unchanged
+                    check(ZCodeVaultManager.hasUnindexedLocalChanges(dataRoot: fakeZCodeRoot, for: vault),
+                          "hasUnindexedLocalChanges should be true after updating fakeZCodeRoot")
+                    let syncRes1 = ZCodeVaultManager.syncLocalStoreIfChanged(dataRoot: fakeZCodeRoot, into: vault)
+                    check(syncRes1?.importedProjects == 2 && syncRes1?.importedTasks == 2,
+                          "syncLocalStoreIfChanged expected 2 projects & 2 tasks, got \(String(describing: syncRes1))")
+                    let syncRes2 = ZCodeVaultManager.syncLocalStoreIfChanged(dataRoot: fakeZCodeRoot, into: vault)
+                    check(syncRes2 == nil && !ZCodeVaultManager.hasUnindexedLocalChanges(dataRoot: fakeZCodeRoot, for: vault),
+                          "Second syncLocalStoreIfChanged should be a fast no-op when ~/.zcode is unchanged")
+
+                    // 2. Exact turn binding of `zcode-artifact://sess_t1/webhook_spec_v2.md` -> Turn 2 (`m_a`)
+                    let shopAtts = vault.fetchAttachments(chatId: "zcode:sess_t1")
+                    let v2Att = shopAtts.first(where: { $0.name == "webhook_spec_v2.md" })
+                    check(v2Att?.messageNodeId == "m_a",
+                          "Referenced ZCode artifact webhook_spec_v2.md should bind to Turn 2 (m_a), got \(v2Att?.messageNodeId ?? "nil")")
+
+                    // 3. Keyword search hits across Project Name, To-Do Checklist, Tool Output, and Attachment Content
+                    let projHits = vault.searchHits(query: "shop-api", filter: SearchFilter(speaker: .all, mode: .keywordOnly))
+                    check(projHits.contains(where: { $0.chatId == "zcode:sess_t1" && $0.sourceKind == .zcode && $0.projectName == "shop-api" }),
+                          "Keyword search by ZCode project name 'shop-api' missed zcode:sess_t1")
+
+                    let todoHits = vault.searchHits(query: "unique constraint", filter: SearchFilter(speaker: .all, mode: .keywordOnly))
+                    let todoMetaHit = todoHits.first(where: { $0.chatId == "zcode:sess_t1" && $0.isZCodeMetaHit })
+                    check(todoMetaHit != nil && todoMetaHit?.domainBadgeLabel == "ZCode · shop-api" && !(todoMetaHit?.turnAttachments.isEmpty ?? true),
+                          "Keyword search by ZCode checklist 'unique constraint' missed zcode_meta hit or attachments")
+
+                    let toolHits = vault.searchHits(query: "pytest_webhook_passed_99", filter: SearchFilter(speaker: .all, mode: .keywordOnly))
+                    check(toolHits.contains(where: { $0.chatId == "zcode:sess_t1" && $0.nodeId == "m_a" }),
+                          "Keyword search by ZCode tool output 'pytest_webhook_passed_99' missed Turn 2 (m_a)")
+
+                    let attHits = vault.searchHits(query: "exponential backoff", filter: SearchFilter(speaker: .attachmentsOnly, mode: .keywordOnly))
+                    check(attHits.contains(where: { $0.chatId == "zcode:sess_t1" && $0.isAttachmentHit && $0.sourceKind == .zcode && $0.projectName == "shop-api" }),
+                          "Attachment keyword search missed ZCode webhook_spec_v2.md")
+
+                    // 4. Semantic-only search discovers ZCode task by meaning
+                    let zcodeSemHits = vault.searchHits(
+                        query: "preventing duplicate payment callback deliveries",
+                        filter: SearchFilter(speaker: .all, mode: .semanticOnly, sourceKinds: [.zcode])
+                    )
+                    check(zcodeSemHits.contains(where: { $0.chatId == "zcode:sess_t1" }),
+                          "Semantic-only search in ZCode domain missed zcode:sess_t1")
+
+                    // 5. Project-scoped SearchFilter excludes other ZCode projects & non-ZCode chats
+                    let shopOnlyFilter = SearchFilter(speaker: .all, mode: .keywordOnly, sourceKinds: [.zcode], projectIds: ["p-shop"])
+                    let shopScopedHits = vault.searchHits(query: "webhook", filter: shopOnlyFilter)
+                    check(!shopScopedHits.isEmpty && shopScopedHits.allSatisfy { $0.sourceKind == .zcode && $0.projectId == "p-shop" },
+                          "Project-scoped SearchFilter(p-shop) leaked non-p-shop hits: \(shopScopedHits.map { "\($0.chatId)/\($0.projectId ?? "nil")" })")
+
+                    let mobileOnlyFilter = SearchFilter(speaker: .all, mode: .keywordOnly, sourceKinds: [.zcode], projectIds: ["p-mobile"])
+                    let mobileScopedHits = vault.searchHits(query: "webhook", filter: mobileOnlyFilter)
+                    check(!mobileScopedHits.isEmpty && mobileScopedHits.allSatisfy { $0.chatId == "zcode:sess_t2" && $0.projectName == "mobile-ios" },
+                          "Project-scoped SearchFilter(p-mobile) failed: \(mobileScopedHits.map(\.chatId))")
+
+                    // 6. Save ZCode Clip with checklist context & durable attachment preservation -> SQLite round-trip -> Prompt Markdown & JSON export
+                    let zClipItems = ConversationChatterPruner.buildWholeConversationClipItems(
+                        from: shopScopedHits,
+                        clipId: "clip-zcode-shop",
+                        query: "webhook",
+                        preset: .topicFocused,
+                        userSaidOnly: false,
+                        includeTurnAttachments: true,
+                        includeZCodeContext: true,
+                        vault: vault
+                    )
+                    let zClip = SavedClip(
+                        id: "clip-zcode-shop",
+                        title: "Shop API Webhook Context",
+                        notes: "Scoped to shop-api ZCode project",
+                        mode: .smartRefreshable,
+                        queryRecipe: ClipQueryRecipe(
+                            queries: ["webhook"],
+                            filter: shopOnlyFilter,
+                            includeUserAttachments: true,
+                            captureScope: .wholeConversationAutoPruned,
+                            prunePreset: .topicFocused
+                        ),
+                        defaultPrompt: "Review our webhook idempotency & retry architecture.",
+                        tags: ["zcode", "shop-api"],
+                        isPinned: true,
+                        createdAtMs: dec25Ms + 25_000,
+                        updatedAtMs: dec25Ms + 25_000,
+                        items: zClipItems,
+                        runCount: 0
+                    )
+                    try vault.saveClip(zClip)
+                    let reloadedZClip = vault.fetchClip(id: "clip-zcode-shop")
+                    check(reloadedZClip != nil, "Failed to reload ZCode SavedClip from SQLite")
+                    if let rzc = reloadedZClip {
+                        let hasMetaNote = rzc.items.contains { $0.kind == .note && $0.role == "ZCODE_META" && $0.editedText.contains("Add unique constraint") }
+                        let hasZCodeProvenance = rzc.items.allSatisfy { $0.sourceKind == .zcode && $0.projectName == "shop-api" }
+                        let hasPreservedSpec = rzc.items.contains {
+                            $0.isAttachment && $0.attachmentName == "webhook_spec_v2.md"
+                                && ($0.localFilePath?.contains("_vault_files/clips/") ?? false)
+                                && $0.transcribedText.contains("exponential backoff")
+                        }
+                        check(hasMetaNote, "ZCode SavedClip missing ZCODE_META checklist/project note")
+                        check(hasZCodeProvenance, "ZCode SavedClip lost sourceKind/projectName across SQLite round-trip")
+                        check(hasPreservedSpec, "ZCode SavedClip failed to durably preserve/transcribe webhook_spec_v2.md")
+
+                        let zMD = ClipQueryFormatter.formatExportText(clip: rzc, format: .promptMarkdown)
+                        check(zMD.contains("## ZCode Task 1 [shop-api]") && zMD.contains("Add unique constraint") && zMD.contains("webhook_spec_v2.md"),
+                              "ClipQueryFormatter.formatExportText(promptMarkdown) missing ZCode Task header, checklist, or file")
+                        let zJSON = ClipQueryFormatter.formatExportText(clip: rzc, format: .structuredJSON)
+                        check(zJSON.contains("\"source_kind\" : \"zcode\"") && zJSON.contains("\"project_name\" : \"shop-api\"") && zJSON.contains("\"project_ids\""),
+                              "ClipQueryFormatter.formatExportText(structuredJSON) missing ZCode provenance or project_ids recipe")
+
+                        // 7. Smart Refresh discovers a newly created ZCode task in `fakeZCodeRoot` automatically!
+                        var ih3: OpaquePointer?
+                        if sqlite3_open_v2(idxDBPath, &ih3, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let ih = ih3 {
+                            _ = sqlite3_exec(ih, """
+                                INSERT OR REPLACE INTO tasks VALUES ('/tmp/shop-api', '/tmp/shop-api', NULL, 'sess_t3', 'Webhook Dead-Letter Queue', 'running', 'build', 'glm-5', 1791999000000, 1797195000000, 0, 0, 0, 0, 'local', '/tmp/shop-api', 'p-shop', '{}');
+                                """, nil, nil, nil)
+                            sqlite3_close(ih)
+                        }
+                        var ch3: OpaquePointer?
+                        if sqlite3_open_v2(cliDBPath, &ch3, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let ch = ch3 {
+                            _ = sqlite3_exec(ch, """
+                                INSERT OR REPLACE INTO session VALUES ('sess_t3', 'p-shop', NULL, 'sess_t3', '/tmp/shop-api', 'Webhook Dead-Letter Queue', '1.0', 18, 2, 1, '+dlq', 1791999000000, 1797195000000, NULL);
+                                INSERT OR REPLACE INTO message VALUES ('m_dlq_u', 'sess_t3', 1791999000000, 1791999000000, '{"role":"user"}', 0);
+                                INSERT OR REPLACE INTO part VALUES ('p_dlq_u', 'm_dlq_u', 'sess_t3', 1791999000000, 1791999000000, '{"type":"text","text":"Add webhook dead-letter queue retry worker"}', 0);
+                                """, nil, nil, nil)
+                            sqlite3_close(ch)
+                        }
+
+                        let freshZCodeMatches = ClipBuilder.findNewMatches(for: rzc, in: vault, zcodeDataRoot: fakeZCodeRoot)
+                        check(freshZCodeMatches.contains(where: { $0.chatId == "zcode:sess_t3" && $0.sourceKind == .zcode && $0.projectName == "shop-api" }),
+                              "Smart Refresh findNewMatches missed newly created ZCode task sess_t3")
+                        check(!freshZCodeMatches.contains(where: { $0.chatId == "zcode:sess_t1" }),
+                              "Smart Refresh findNewMatches duplicated already-clipped sess_t1 items: \(freshZCodeMatches.map(\.id))")
+
+                        // 8. SwiftUI hosting smoke for SearchHitsColumnView with ZCode Domain chips & SaveClipSheet with ZCode toggle
+                        MainActor.assumeIsolated {
+                            let zState = WorkspaceAppState(vault: vault)
+                            zState.searchQuery = "webhook"
+                            zState.searchFilter = shopOnlyFilter
+                            zState.searchHits = shopScopedHits
+                            let hitsHost = NSHostingView(rootView: SearchHitsColumnView(state: zState))
+                            hitsHost.frame = NSRect(x: 0, y: 0, width: 340, height: 680)
+                            hitsHost.layoutSubtreeIfNeeded()
+                            check(hitsHost.bounds.width == 340, "SearchHitsColumnView with ZCode domain pills failed layout")
+
+                            let saveSheetHost = NSHostingView(rootView: SaveClipSheet(
+                                state: zState,
+                                source: .searchHits(hits: shopScopedHits, query: "webhook", filter: shopOnlyFilter)
+                            ))
+                            saveSheetHost.frame = NSRect(x: 0, y: 0, width: 660, height: 670)
+                            saveSheetHost.layoutSubtreeIfNeeded()
+                            check(saveSheetHost.bounds.width == 660, "SaveClipSheet with ZCode context toggle failed layout")
+                        }
+                    }
+                    report.append("17. Full ZCode search domain (projects, checklists, tools, turn-bound files, semantic, project filter) & Clip Smart Refresh: OK")
                 }
             }
         } catch {

@@ -143,6 +143,27 @@ enum AttachmentTextExtractor {
 // MARK: - Semantic Embedder (Apple NaturalLanguage + Accelerate vDSP)
 
 enum LocalSemanticEmbedder {
+    private static let lock = NSLock()
+    private static var embeddingCache: [NLLanguage: NLEmbedding] = [:]
+
+    private static func cachedSentenceEmbedding(for lang: NLLanguage) -> NLEmbedding? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = embeddingCache[lang] { return hit }
+        if let loaded = NLEmbedding.sentenceEmbedding(for: lang) {
+            embeddingCache[lang] = loaded
+            return loaded
+        }
+        if lang != .english {
+            if let en = embeddingCache[.english] { return en }
+            if let loadedEn = NLEmbedding.sentenceEmbedding(for: .english) {
+                embeddingCache[.english] = loadedEn
+                return loadedEn
+            }
+        }
+        return nil
+    }
+
     /// Generates a L2-normalized Float32 sentence/passage vector on-device using Apple's NaturalLanguage framework.
     static func embed(_ text: String) -> [Float]? {
         let cleaned = text
@@ -150,12 +171,12 @@ enum LocalSemanticEmbedder {
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleaned.count >= 8 else { return nil }
-        let sample = String(cleaned.prefix(1_500))
+        let sample = String(cleaned.prefix(512))
 
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(sample)
         let lang = recognizer.dominantLanguage ?? .english
-        guard let emb = NLEmbedding.sentenceEmbedding(for: lang) ?? NLEmbedding.sentenceEmbedding(for: .english),
+        guard let emb = cachedSentenceEmbedding(for: lang),
               let raw = emb.vector(for: sample), !raw.isEmpty else {
             return nil
         }
@@ -415,7 +436,9 @@ final class VaultStore: @unchecked Sendable {
                 turn_index INTEGER NOT NULL DEFAULT -1,
                 is_direct_hit INTEGER NOT NULL DEFAULT 0,
                 topic_segment_id INTEGER NOT NULL DEFAULT 0,
-                prune_reason TEXT
+                prune_reason TEXT,
+                source_kind TEXT,
+                project_name TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_clip_items_clip ON clip_items(clip_id, position ASC);
 
@@ -442,6 +465,8 @@ final class VaultStore: @unchecked Sendable {
             try? exec("ALTER TABLE clip_items ADD COLUMN is_direct_hit INTEGER NOT NULL DEFAULT 0;")
             try? exec("ALTER TABLE clip_items ADD COLUMN topic_segment_id INTEGER NOT NULL DEFAULT 0;")
             try? exec("ALTER TABLE clip_items ADD COLUMN prune_reason TEXT;")
+            try? exec("ALTER TABLE clip_items ADD COLUMN source_kind TEXT;")
+            try? exec("ALTER TABLE clip_items ADD COLUMN project_name TEXT;")
         }
     }
 
@@ -1395,7 +1420,7 @@ final class VaultStore: @unchecked Sendable {
                                 continue
                             case .attachmentsOnly where upperRole != "ATTACHMENT":
                                 continue
-                            case .userAndFiles where !upperRole.contains("USER") && upperRole != "ATTACHMENT":
+                            case .userAndFiles where !upperRole.contains("USER") && upperRole != "ATTACHMENT" && upperRole != "ZCODE_META":
                                 continue
                             default:
                                 break
@@ -1420,6 +1445,8 @@ final class VaultStore: @unchecked Sendable {
                             var attIdHint: String? = nil
                             if chunkId.hasSuffix("|title") {
                                 kind = "title"
+                            } else if chunkId.hasSuffix("|zcode_meta") {
+                                kind = "zcode_meta"
                             } else if let range = chunkId.range(of: "|att|") {
                                 kind = "attachment"
                                 attIdHint = String(chunkId[range.upperBound...])
@@ -1495,14 +1522,22 @@ final class VaultStore: @unchecked Sendable {
 
             guard !fused.isEmpty else { return [] }
 
-            // 4. Hydrate sessions, message nodes, and attachments for matched chats only
+            // 4. Hydrate sessions, ZCode project names, message nodes, and attachments for matched chats only
             let sessions = fetchAllSessionsUnlocked(account: filter.account)
+            let projectNamesById = fetchZCodeProjectNameMapLocked()
             let allowedSessionsById: [String: ChatSessionSummary] = {
                 var map: [String: ChatSessionSummary] = [:]
                 let allowedSources = filter.sourceKinds.map { Set($0) }
+                let allowedProjects: Set<String>? = {
+                    guard let pids = filter.projectIds, !pids.isEmpty else { return nil }
+                    return Set(pids)
+                }()
                 for s in sessions {
                     if filter.onlyWithFiles && (s.savedAttachmentCount + s.missingAttachmentCount) == 0 { continue }
                     if let allowedSources, !allowedSources.contains(s.sourceKind) { continue }
+                    if let allowedProjects {
+                        guard let pid = s.projectId, allowedProjects.contains(pid) else { continue }
+                    }
                     map[s.id] = s
                 }
                 return map
@@ -1522,11 +1557,12 @@ final class VaultStore: @unchecked Sendable {
                 guard let session = allowedSessionsById[agg.chatId] else { continue }
                 let chatNodes = nodesByChat[agg.chatId] ?? [:]
                 let chatAtts = attsByChat[agg.chatId] ?? []
+                let projName = session.projectId.flatMap { projectNamesById[$0] }
 
                 let matchSource: SearchMatchSource = {
                     if agg.hasKeyword && agg.hasSemantic { return .hybridBoth }
                     if agg.hasKeyword {
-                        if agg.kind == "title" { return .keywordTitle }
+                        if agg.kind == "title" || agg.kind == "zcode_meta" { return .keywordTitle }
                         if agg.kind == "attachment" { return .attachmentText }
                         return .keywordMessage
                     }
@@ -1571,27 +1607,61 @@ final class VaultStore: @unchecked Sendable {
                         matchSource: matchSource,
                         score: agg.rrfScore,
                         matchedAttachment: matchedAtt,
-                        turnAttachments: matchedAtt.map { [$0] } ?? []
+                        turnAttachments: matchedAtt.map { [$0] } ?? [],
+                        sourceKind: session.sourceKind,
+                        projectId: session.projectId,
+                        projectName: projName
+                    ))
+                } else if agg.kind == "zcode_meta" {
+                    guard filter.speaker == .all || filter.speaker == .userAndFiles else { continue }
+                    let ts = session.updatedAtMs > 0 ? session.updatedAtMs : session.createdAtMs
+                    if let sMs = filter.startDateMs, ts > 0, ts < sMs { continue }
+                    if let eMs = filter.endDateMs, ts > 0, ts >= eMs { continue }
+                    let contextText = Self.formatZCodeTaskMetaText(session: session, projectName: projName, gitRemote: nil)
+                    let snip = agg.snippet.isEmpty
+                        ? String(contextText.replacingOccurrences(of: "\n", with: " ").prefix(220))
+                        : agg.snippet
+                    out.append(SearchHit(
+                        id: agg.key,
+                        chatId: session.id,
+                        chatTitle: session.title,
+                        nodeId: nil,
+                        role: "ZCODE_META",
+                        speakerLabel: projName.map { "ZCode · \($0)" } ?? "ZCode Task",
+                        timestampMs: ts,
+                        snippet: snip,
+                        fullText: contextText,
+                        matchSource: matchSource,
+                        score: agg.rrfScore,
+                        matchedAttachment: nil,
+                        turnAttachments: chatAtts,
+                        sourceKind: session.sourceKind,
+                        projectId: session.projectId,
+                        projectName: projName
                     ))
                 } else if agg.kind == "title" {
                     guard filter.speaker == .all else { continue }
                     let ts = session.updatedAtMs
                     if let sMs = filter.startDateMs, ts > 0, ts < sMs { continue }
                     if let eMs = filter.endDateMs, ts > 0, ts >= eMs { continue }
+                    let titleLabel = projName.map { "ZCode · \($0) — \(session.title)" } ?? session.title
                     out.append(SearchHit(
                         id: agg.key,
                         chatId: session.id,
                         chatTitle: session.title,
                         nodeId: nil,
                         role: "TITLE",
-                        speakerLabel: "Chat Title",
+                        speakerLabel: session.sourceKind == .zcode ? "ZCode Task Title" : "Chat Title",
                         timestampMs: ts,
-                        snippet: session.title,
-                        fullText: session.title,
+                        snippet: titleLabel,
+                        fullText: titleLabel,
                         matchSource: matchSource,
                         score: agg.rrfScore,
                         matchedAttachment: nil,
-                        turnAttachments: []
+                        turnAttachments: session.sourceKind == .zcode ? chatAtts : [],
+                        sourceKind: session.sourceKind,
+                        projectId: session.projectId,
+                        projectName: projName
                     ))
                 } else {
                     guard let nid = agg.nodeId, let node = chatNodes[nid] else { continue }
@@ -1628,7 +1698,10 @@ final class VaultStore: @unchecked Sendable {
                         matchSource: matchSource,
                         score: agg.rrfScore,
                         matchedAttachment: nil,
-                        turnAttachments: turnAtts
+                        turnAttachments: turnAtts,
+                        sourceKind: session.sourceKind,
+                        projectId: session.projectId,
+                        projectName: projName
                     ))
                 }
             }
@@ -1964,8 +2037,9 @@ final class VaultStore: @unchecked Sendable {
                 timestamp_ms, source_query, match_source, language, original_text, edited_text,
                 transcribed_text, attachment_id, attachment_name, attachment_mime, attachment_category,
                 attachment_sha256, local_file_path, is_included,
-                turn_index, is_direct_hit, topic_segment_id, prune_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                turn_index, is_direct_hit, topic_segment_id, prune_reason,
+                source_kind, project_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, binds: [
                 item.id, clipId, position, item.kind.rawValue, item.chatId, item.chatTitle,
                 item.nodeId, item.role, item.speakerLabel, item.timestampMs, item.sourceQuery,
@@ -1973,7 +2047,8 @@ final class VaultStore: @unchecked Sendable {
                 item.transcribedText, item.attachmentId, item.attachmentName, item.attachmentMime,
                 item.attachmentCategoryRaw, item.attachmentSha256, item.localFilePath,
                 item.isIncluded ? 1 : 0,
-                item.turnIndex, item.isDirectHit ? 1 : 0, item.topicSegmentId, item.pruneReason
+                item.turnIndex, item.isDirectHit ? 1 : 0, item.topicSegmentId, item.pruneReason,
+                item.sourceKind?.rawValue, item.projectName
             ])
     }
 
@@ -2040,7 +2115,8 @@ final class VaultStore: @unchecked Sendable {
                    timestamp_ms, source_query, match_source, language, original_text, edited_text,
                    transcribed_text, attachment_id, attachment_name, attachment_mime, attachment_category,
                    attachment_sha256, local_file_path, is_included,
-                   turn_index, is_direct_hit, topic_segment_id, prune_reason
+                   turn_index, is_direct_hit, topic_segment_id, prune_reason,
+                   source_kind, project_name
             FROM clip_items WHERE clip_id = ? ORDER BY position ASC;
             """
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -2075,7 +2151,9 @@ final class VaultStore: @unchecked Sendable {
                 turnIndex: Int(sqlite3_column_int(stmt, 23)),
                 isDirectHit: sqlite3_column_int(stmt, 24) != 0,
                 topicSegmentId: Int(sqlite3_column_int(stmt, 25)),
-                pruneReason: colOptString(stmt, 26)
+                pruneReason: colOptString(stmt, 26),
+                sourceKind: colOptString(stmt, 27).flatMap { SessionSourceKind(rawValue: $0) },
+                projectName: colOptString(stmt, 28)
             ))
         }
         return out
@@ -2407,35 +2485,210 @@ final class VaultStore: @unchecked Sendable {
         return df.date(from: stamp).map { Int64($0.timeIntervalSince1970 * 1000) }
     }
 
+    /// Formats a clean human- & search-friendly summary of a ZCode task's project identity,
+    /// workspace path, To-Do checklist, and Git diff summary for FTS5, semantic embeddings, and Clips.
+    static func formatZCodeTaskMetaText(
+        session: ChatSessionSummary,
+        projectName: String?,
+        gitRemote: String?
+    ) -> String {
+        var lines: [String] = []
+        if let p = projectName, !p.isEmpty {
+            lines.append("ZCode Project: \(p)")
+        }
+        lines.append("Task: \(session.title)")
+        if let ws = session.workspacePath, !ws.isEmpty {
+            let folder = URL(fileURLWithPath: ws).lastPathComponent
+            lines.append("Workspace: \(folder) (\(ws))")
+        }
+        if let remote = gitRemote, !remote.isEmpty {
+            lines.append("Git Remote: \(remote)")
+        }
+        if let grp = session.metadata.taskGroupTitle, !grp.isEmpty {
+            lines.append("Task Group: \(grp)")
+        }
+        if let mode = session.metadata.zcodeMode, !mode.isEmpty {
+            lines.append("Mode: \(mode)")
+        }
+        if let add = session.metadata.summaryAdditions, let del = session.metadata.summaryDeletions {
+            let filesNote = session.metadata.summaryFiles.map { " across \($0) file(s)" } ?? ""
+            lines.append("Git Summary: +\(add) / -\(del)\(filesNote)")
+        }
+        if !session.metadata.todos.isEmpty {
+            lines.append("Task Checklist:")
+            for td in session.metadata.todos {
+                let mark = td.status == "completed" ? "[x]" : (td.status == "in_progress" ? "[~]" : "[ ]")
+                lines.append("  \(mark) \(td.content) (\(td.priority))")
+            }
+        }
+        if let diffs = session.metadata.summaryDiffs, !diffs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("Changed Diffs:\n\(String(diffs.prefix(3_000)))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Fast check used during incremental `~/.zcode` auto-indexing to skip re-embedding tasks
+    /// whose `updated_at_ms` hasn't advanced and whose `zcode_meta` FTS5 entry is already present.
+    func hasCurrentIndexedZCodeSession(chatId: String, updatedAtMs: Int64, minAttachmentCount: Int = 0) -> Bool {
+        queue.sync {
+            guard let existing = (try? querySessionsLocked(
+                "SELECT \(Self.sessionSelectColumns) FROM sessions WHERE id = ? LIMIT 1;",
+                binds: [chatId]
+            ))?.first else {
+                return false
+            }
+            guard existing.sourceKind == .zcode,
+                  existing.updatedAtMs >= updatedAtMs,
+                  existing.savedAttachmentCount >= minAttachmentCount else {
+                return false
+            }
+            let hasMeta = ((try? scalarIntLocked(
+                "SELECT COUNT(*) FROM messages_fts WHERE chat_id = ? AND source_kind = 'zcode_meta';",
+                binds: [chatId]
+            )) ?? 0) > 0
+            return hasMeta
+        }
+    }
+
+    /// Backfills `zcode_meta` FTS5 + semantic entries for any already-imported ZCode tasks
+    /// saved before project/checklist/tool search indexing was added.
+    @discardableResult
+    func reindexZCodeSessionsIfNeeded() -> Int {
+        queue.sync {
+            let zcodeSessions = (try? querySessionsLocked(
+                "SELECT \(Self.sessionSelectColumns) FROM sessions WHERE source_kind = 'zcode';",
+                binds: []
+            )) ?? []
+            guard !zcodeSessions.isEmpty else { return 0 }
+            var reindexed = 0
+            for s in zcodeSessions {
+                let hasMeta = ((try? scalarIntLocked(
+                    "SELECT COUNT(*) FROM messages_fts WHERE chat_id = ? AND source_kind = 'zcode_meta';",
+                    binds: [s.id]
+                )) ?? 0) > 0
+                guard !hasMeta else { continue }
+                let nodes = Array(((try? fetchNodeMapLocked(chatId: s.id)) ?? [:]).values)
+                let atts = (try? fetchAttachmentsLocked(chatId: s.id)) ?? []
+                if (try? rebuildSearchIndexForChatLocked(chatId: s.id, title: s.title, nodes: nodes, attachments: atts)) != nil {
+                    reindexed += 1
+                }
+            }
+            return reindexed
+        }
+    }
+
+    private func fetchZCodeProjectNameMapLocked() -> [String: String] {
+        var out: [String: String] = [:]
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT project_id, name FROM zcode_projects;", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out[colString(stmt, 0)] = colString(stmt, 1)
+            }
+        }
+        sqlite3_finalize(stmt)
+        return out
+    }
+
+    private func fetchZCodeProjectDetailsLocked(projectId: String) -> (name: String, primaryRoot: String, gitRemote: String?)? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT name, primary_root_path, git_remote FROM zcode_projects WHERE project_id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, projectId, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return (colString(stmt, 0), colString(stmt, 1), colOptString(stmt, 2))
+    }
+
     private func rebuildSearchIndexForChatLocked(chatId: String, title: String, nodes: [MessageNode], attachments: [AttachmentRecord]) throws {
         try run("DELETE FROM messages_fts WHERE chat_id = ?;", binds: [chatId])
         try run("DELETE FROM message_embeddings WHERE chat_id = ?;", binds: [chatId])
 
-        try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, '', 'title', ?, ?);",
-                binds: [chatId, title, title])
+        let session = (try? querySessionsLocked("SELECT \(Self.sessionSelectColumns) FROM sessions WHERE id = ? LIMIT 1;", binds: [chatId]))?.first
+        let projectDetails = session?.projectId.flatMap { fetchZCodeProjectDetailsLocked(projectId: $0) }
+        let projectName = projectDetails?.name
 
-        if let titleVec = LocalSemanticEmbedder.embed(title) {
-            try saveEmbeddingLocked(chunkId: "\(chatId)|title", chatId: chatId, nodeId: nil, timestampMs: 0, snippet: title, vector: titleVec, role: "TITLE")
+        let titleBody = [title, projectName ?? "", session?.folderName ?? ""]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, '', 'title', ?, ?);",
+                binds: [chatId, title, titleBody])
+
+        if let titleVec = LocalSemanticEmbedder.embed(projectName.map { "\($0): \(title)" } ?? title) {
+            try saveEmbeddingLocked(chunkId: "\(chatId)|title", chatId: chatId, nodeId: nil, timestampMs: session?.updatedAtMs ?? 0, snippet: title, vector: titleVec, role: "TITLE")
         }
 
-        for node in nodes where !node.text.isEmpty {
+        // Index rich ZCode Project, Workspace, Task Group, To-Do Checklist & Git Diff metadata into both FTS5 & Semantic Vectors
+        if let session, session.sourceKind == .zcode {
+            let metaText = Self.formatZCodeTaskMetaText(
+                session: session,
+                projectName: projectName,
+                gitRemote: projectDetails?.gitRemote
+            )
+            let metaTitle = projectName.map { "ZCode · \($0) — \(title)" } ?? "ZCode — \(title)"
+            try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, '', 'zcode_meta', ?, ?);",
+                    binds: [chatId, metaTitle, metaText])
+            if let metaVec = LocalSemanticEmbedder.embed(metaText) {
+                let snip = String(metaText.replacingOccurrences(of: "\n", with: " ").prefix(180))
+                try saveEmbeddingLocked(
+                    chunkId: "\(chatId)|zcode_meta",
+                    chatId: chatId,
+                    nodeId: nil,
+                    timestampMs: session.updatedAtMs,
+                    snippet: snip,
+                    vector: metaVec,
+                    role: "ZCODE_META"
+                )
+            }
+        }
+
+        let totalNodes = nodes.count
+        for (nodeIdx, node) in nodes.enumerated() {
+            // Include compact tool names/outputs for ZCode & agent runs so tool findings are searchable too
+            var toolFragments: [String] = []
+            if !node.toolsSummary.isEmpty { toolFragments.append(node.toolsSummary) }
+            for tc in node.toolCalls.prefix(8) {
+                var part = tc.name
+                if let args = tc.argumentsJSON, !args.isEmpty { part += " " + String(args.prefix(240)) }
+                if let res = tc.resultsJSON, !res.isEmpty { part += " " + String(res.prefix(320)) }
+                toolFragments.append(part)
+            }
+            let toolDigest = String(toolFragments.joined(separator: "\n").prefix(2_000))
+            let ftsBody = [node.text, toolDigest]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            guard !ftsBody.isEmpty else { continue }
+
             try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, ?, 'message', ?, ?);",
-                    binds: [chatId, node.nodeId, title, node.text])
+                    binds: [chatId, node.nodeId, title, ftsBody])
             // Embed the turn's own text directly (chat title already has its own `|title` vector) so
             // short filler turns or off-topic tangents never inherit the chat title's semantic vector.
-            if node.text.trimmingCharacters(in: .whitespacesAndNewlines).count >= 16,
-               let vec = LocalSemanticEmbedder.embed(node.text) {
-                let snip = String(node.text.replacingOccurrences(of: "\n", with: " ").prefix(180))
+            // For massive >120-turn coding sessions, keep FTS5 100% complete and embed all user turns + opening/recent 120 assistant turns.
+            let shouldEmbedNode = totalNodes <= 120 || node.isUser || nodeIdx < 20 || nodeIdx >= (totalNodes - 100)
+            let embedCandidate = node.text.trimmingCharacters(in: .whitespacesAndNewlines).count >= 16 ? node.text : ftsBody
+            if shouldEmbedNode,
+               embedCandidate.trimmingCharacters(in: .whitespacesAndNewlines).count >= 16,
+               let vec = LocalSemanticEmbedder.embed(embedCandidate) {
+                let snip = String(embedCandidate.replacingOccurrences(of: "\n", with: " ").prefix(180))
                 try saveEmbeddingLocked(chunkId: "\(chatId)|\(node.nodeId)", chatId: chatId, nodeId: node.nodeId, timestampMs: node.timestampMs, snippet: snip, vector: vec, role: node.role)
             }
         }
 
         for att in attachments {
-            let searchable = [att.name, att.extractedText ?? ""].joined(separator: "\n")
+            let extClean = att.extractedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let searchable = [att.name, projectName ?? "", extClean]
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
             try run("INSERT INTO messages_fts(chat_id, node_id, source_kind, title, body) VALUES(?, ?, 'attachment', ?, ?);",
                     binds: [chatId, att.messageNodeId, att.name, searchable])
-            if let ext = att.extractedText, !ext.isEmpty, let vec = LocalSemanticEmbedder.embed("\(att.name): \(ext)") {
-                let snip = "\(att.name): " + String(ext.replacingOccurrences(of: "\n", with: " ").prefix(140))
+            let embedSource = !extClean.isEmpty
+                ? "\(att.name): \(extClean)"
+                : "\(projectName ?? title) file \(att.name)"
+            if let vec = LocalSemanticEmbedder.embed(embedSource) {
+                let snip = !extClean.isEmpty
+                    ? "\(att.name): " + String(extClean.replacingOccurrences(of: "\n", with: " ").prefix(140))
+                    : "\(att.name) (\(att.category.rawValue))"
                 try saveEmbeddingLocked(chunkId: "\(chatId)|att|\(att.id)", chatId: chatId, nodeId: att.messageNodeId, timestampMs: att.timestampMs, snippet: snip, vector: vec, role: "ATTACHMENT")
             }
         }

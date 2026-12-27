@@ -569,13 +569,82 @@ enum ZCodeVaultManager {
         }
     }
 
+    // MARK: - Fast Incremental Auto-Indexing Fingerprint for Search Domain & Smart Refresh
+
+    static func computeLocalStoreFingerprint(at dataRoot: URL = defaultDataRootURL()) -> String? {
+        let fm = FileManager.default
+        let idx = dataRoot.appendingPathComponent("v2/tasks-index.sqlite")
+        let cli = dataRoot.appendingPathComponent("cli/db/db.sqlite")
+        guard fm.fileExists(atPath: idx.path), fm.fileExists(atPath: cli.path) else { return nil }
+        let watched = [
+            idx,
+            dataRoot.appendingPathComponent("v2/tasks-index.sqlite-wal"),
+            cli,
+            dataRoot.appendingPathComponent("cli/db/db.sqlite-wal"),
+            dataRoot.appendingPathComponent("cli/artifacts"),
+            dataRoot.appendingPathComponent("v2/sessions")
+        ]
+        var parts: [String] = []
+        for u in watched {
+            if let attr = try? fm.attributesOfItem(atPath: u.path) {
+                let sz = (attr[.size] as? NSNumber)?.int64Value ?? 0
+                let mtime = (attr[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                parts.append("\(u.lastPathComponent):\(sz):\(Int64(mtime * 1000))")
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    private static func fingerprintDefaultsKey(for vault: VaultStore, dataRoot: URL) -> String {
+        let h = VaultStore.sha256Hex("\(vault.dbURL.standardizedFileURL.path)|\(dataRoot.standardizedFileURL.path)").prefix(16)
+        return "zcodeAutoIndexFingerprint_\(h)"
+    }
+
+    static func hasUnindexedLocalChanges(dataRoot: URL = defaultDataRootURL(), for vault: VaultStore) -> Bool {
+        guard let currentFP = computeLocalStoreFingerprint(at: dataRoot) else { return false }
+        let key = fingerprintDefaultsKey(for: vault, dataRoot: dataRoot)
+        let saved = UserDefaults.standard.string(forKey: key)
+        return saved != currentFP
+    }
+
+    /// Safely checks whether local `~/.zcode` has changed since last sync; when changed (or `force == true`),
+    /// incrementally imports all ZCode projects, tasks, subagents, checklists, and attachments into `vault`
+    /// using SQLite's Online Backup API without locking a running ZCode instance.
+    @discardableResult
+    static func syncLocalStoreIfChanged(
+        dataRoot: URL = defaultDataRootURL(),
+        into vault: VaultStore,
+        force: Bool = false
+    ) -> ZCodeImportResult? {
+        guard let currentFP = computeLocalStoreFingerprint(at: dataRoot) else { return nil }
+        let key = fingerprintDefaultsKey(for: vault, dataRoot: dataRoot)
+        if !force, UserDefaults.standard.string(forKey: key) == currentFP {
+            _ = vault.reindexZCodeSessionsIfNeeded()
+            return nil
+        }
+        do {
+            let res = try importFromLiveStore(
+                dataRoot: dataRoot,
+                into: vault,
+                includeOrphanSessions: true,
+                snapshotWorkspaceDocsUnder25MB: true,
+                skipUnchangedTasks: !force
+            )
+            UserDefaults.standard.set(currentFP, forKey: key)
+            return res
+        } catch {
+            return nil
+        }
+    }
+
     // MARK: - 1. Import Live `~/.zcode` Directly Into Vault (Works Even While ZCode Is Open!)
 
     static func importFromLiveStore(
         dataRoot: URL = defaultDataRootURL(),
         into vault: VaultStore,
         includeOrphanSessions: Bool = true,
-        snapshotWorkspaceDocsUnder25MB: Bool = true
+        snapshotWorkspaceDocsUnder25MB: Bool = true,
+        skipUnchangedTasks: Bool = false
     ) throws -> ZCodeImportResult {
         let fm = FileManager.default
         let staging = fm.temporaryDirectory.appendingPathComponent("zcode-live-stage-\(UUID().uuidString)", isDirectory: true)
@@ -590,14 +659,15 @@ enum ZCodeVaultManager {
             includeOrphanSessions: includeOrphanSessions,
             snapshotWorkspaceDocsUnder25MB: snapshotWorkspaceDocsUnder25MB
         )
-        return try importFromArchiveOrDirectory(at: exportFolder, into: vault)
+        return try importFromArchiveOrDirectory(at: exportFolder, into: vault, skipUnchangedTasks: skipUnchangedTasks)
     }
 
     // MARK: - 2. Import `.zcodetransfer` Archive OR Unpacked Export Folder Into Vault
 
     static func importFromArchiveOrDirectory(
         at url: URL,
-        into vault: VaultStore
+        into vault: VaultStore,
+        skipUnchangedTasks: Bool = false
     ) throws -> ZCodeImportResult {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
@@ -761,6 +831,15 @@ enum ZCodeVaultManager {
             let wsPath = (t["workspace_path"] as? String) ?? (t["root_path"] as? String)
             let createdMs = Self.msTimestamp(t["created_at"])
             let updatedMs = max(createdMs, Self.msTimestamp(t["updated_at"]))
+            let bundledForTask = bundledAttachmentsByTask[taskId] ?? []
+            if skipUnchangedTasks,
+               vault.hasCurrentIndexedZCodeSession(
+                chatId: vaultChatId,
+                updatedAtMs: updatedMs > 0 ? updatedMs : nowMs,
+                minAttachmentCount: bundledForTask.count
+               ) {
+                continue
+            }
             let isPinned = ((t["pinned"] as? NSNumber)?.intValue ?? 0) != 0
             let mode = t["mode"] as? String
             let taskModel = t["model"] as? String
@@ -936,9 +1015,24 @@ enum ZCodeVaultManager {
                         thinkingSegments.append(th)
                     }
                 } else if pType.contains("tool") {
-                    let tName = (pData["name"] as? String) ?? (pData["toolName"] as? String) ?? pType
-                    let argsStr = SafeJSON.stringifyFragment(pData["input"] ?? pData["arguments"] ?? pData["args"])
-                    let resStr = SafeJSON.stringifyFragment(pData["output"] ?? pData["result"] ?? pData["content"])
+                    let stateDict = pData["state"] as? [String: Any]
+                    let tName = (pData["tool"] as? String)
+                        ?? (pData["name"] as? String)
+                        ?? (pData["toolName"] as? String)
+                        ?? pType
+                    let rawInput = pData["input"]
+                        ?? pData["arguments"]
+                        ?? pData["args"]
+                        ?? stateDict?["input"]
+                        ?? stateDict?["arguments"]
+                    let rawOutput = pData["output"]
+                        ?? pData["result"]
+                        ?? pData["content"]
+                        ?? stateDict?["output"]
+                        ?? stateDict?["result"]
+                        ?? stateDict?["error"]
+                    let argsStr = SafeJSON.stringifyFragment(rawInput)
+                    let resStr = SafeJSON.stringifyFragment(rawOutput)
                     toolCalls.append(ToolCallRecord(name: tName, argumentsJSON: argsStr, resultsJSON: resStr))
                 } else if pType == "image" || pType == "file" || pType == "attachment" || pData["dataUrl"] != nil || pData["base64"] != nil {
                     if let att = materializeInlinePartAttachment(
@@ -1043,22 +1137,42 @@ enum ZCodeVaultManager {
             ))
         }
 
-        // Attach all bundled files (`attachments/<taskId>/...` + `snapshots/...`) to the first/last node so they appear in Files Inspector & Search!
-        var collectedRecords: [AttachmentRecord] = []
-        let targetNodeId = nodes[0].nodeId
-        let targetRole = nodes[0].role
-        let targetTs = nodes[0].timestampMs
+        // Bind each bundled file (`attachments/<taskId>/...` + `snapshots/...`) to the exact turn or subagent
+        // that referenced it (via `zcode-artifact://<sid>/<name>`, filename mentions, or subagent `<sid>`),
+        // falling back to `nodes[0]` with `role = "ATTACHMENT"` for unreferenced task-level files so every
+        // attachment stays discoverable under All, My Words + Files, and Files & OCR.
+        var nodeIndexByFilename: [String: Int] = [:]
+        for (nIdx, node) in nodes.enumerated() {
+            let haystack = (node.text + "\n" + node.toolCalls.compactMap(\.argumentsJSON).joined(separator: "\n") + "\n" + node.toolCalls.compactMap(\.resultsJSON).joined(separator: "\n")).lowercased()
+            for rel in (bundledAttachmentPaths + snapshotPaths) {
+                let fname = (rel as NSString).lastPathComponent.lowercased()
+                guard !fname.isEmpty, nodeIndexByFilename[fname] == nil else { continue }
+                if haystack.contains(fname) {
+                    nodeIndexByFilename[fname] = nIdx
+                }
+            }
+        }
 
         for (idx, rel) in (bundledAttachmentPaths + snapshotPaths).enumerated() {
             guard !isExcludedSecretPath(rel), let bytes = try? readArchiveBytes(rel), !bytes.isEmpty else { continue }
             let rawFileName = (rel as NSString).lastPathComponent
+            let lowerName = rawFileName.lowercased()
+            let ownerIdx = nodeIndexByFilename[lowerName] ?? 0
+            let ownerNode = nodes[ownerIdx]
+
             if let saved = try? vault.storeManagedAttachmentData(bytes, preferredName: rawFileName, subfolder: "zcode") {
                 let cat = AttachmentCategory.classify(name: rawFileName, kind: "file", mimeType: nil)
-                let extracted = AttachmentTextExtractor.extractText(from: saved.absURL, category: cat)
-                collectedRecords.append(AttachmentRecord(
-                    id: "\(vaultChatId)|\(targetNodeId)|zcode-\(idx)|\(rawFileName)",
-                    chatId: vaultChatId, chatTitle: chatTitle, messageNodeId: targetNodeId,
-                    role: targetRole, timestampMs: targetTs,
+                let extracted = AttachmentTextExtractor.extractText(
+                    from: saved.absURL,
+                    category: cat,
+                    maxChars: 32_000,
+                    highAccuracyOCR: true
+                )
+                let rec = AttachmentRecord(
+                    id: "\(vaultChatId)|\(ownerNode.nodeId)|zcode-\(idx)|\(rawFileName)",
+                    chatId: vaultChatId, chatTitle: chatTitle, messageNodeId: ownerNode.nodeId,
+                    role: ownerIdx == 0 && nodeIndexByFilename[lowerName] == nil ? "ATTACHMENT" : ownerNode.role,
+                    timestampMs: ownerNode.timestampMs,
                     zFileId: "zcode-\(saved.sha256.prefix(16))", sourceURL: nil,
                     name: rawFileName,
                     kind: cat == .image ? "image" : (cat == .audio ? "audio" : "file"),
@@ -1067,12 +1181,10 @@ enum ZCodeVaultManager {
                     absoluteOverridePath: saved.absURL.path,
                     onlineState: .localOnly, offlineState: .verifiedOnMac,
                     extractedText: extracted, lastError: nil
-                ))
+                )
+                nodes[ownerIdx].attachments.append(rec)
                 totalSavedAtts += 1
             }
-        }
-        if !collectedRecords.isEmpty {
-            nodes[0].attachments.append(contentsOf: collectedRecords)
         }
 
         return ParsedSessionBundle(
@@ -1117,7 +1229,12 @@ enum ZCodeVaultManager {
             return nil
         }
         let cat = AttachmentCategory.classify(name: fileName, kind: "file", mimeType: mime)
-        let extracted = AttachmentTextExtractor.extractText(from: saved.absURL, category: cat)
+        let extracted = AttachmentTextExtractor.extractText(
+            from: saved.absURL,
+            category: cat,
+            maxChars: 32_000,
+            highAccuracyOCR: true
+        )
         return AttachmentRecord(
             id: "\(chatId)|\(nodeId)|inline-\(idx)|\(fileName)",
             chatId: chatId, chatTitle: chatTitle, messageNodeId: nodeId,
@@ -1848,6 +1965,8 @@ struct ZCodeHubSheet: View {
                     Toggle("Also adopt standalone ZCode CLI sessions that have no sidebar task", isOn: $includeOrphanSessions)
                         .font(.caption)
                     Toggle("Copy referenced workspace docs, images & PDFs (≤ 25 MB) into Offline Vault", isOn: $snapshotWorkspaceDocs)
+                        .font(.caption)
+                    Toggle("Auto-index local ~/.zcode projects, tasks & attachments in Search & Clips", isOn: $state.autoIndexLocalZCode)
                         .font(.caption)
 
                     HStack {

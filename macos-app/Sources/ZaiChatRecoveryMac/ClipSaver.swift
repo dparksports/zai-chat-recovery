@@ -368,6 +368,7 @@ enum ConversationChatterPruner {
         preset: ClipPrunePreset,
         userSaidOnly: Bool,
         includeTurnAttachments: Bool,
+        includeZCodeContext: Bool = true,
         vault: VaultStore
     ) -> [ClipItem] {
         guard !hits.isEmpty else { return [] }
@@ -386,19 +387,24 @@ enum ConversationChatterPruner {
 
         var out: [ClipItem] = []
         var seen = Set<String>()
+        let zcodeProjectById = Dictionary(uniqueKeysWithValues: vault.fetchZCodeProjects().map { ($0.projectId, $0) })
 
         for chatId in orderedChatIds {
             let chatHits = hitsByChat[chatId] ?? []
             let session = vault.fetchSession(id: chatId)
             let chatTitle = session?.title ?? (chatHits.first?.chatTitle ?? "Conversation")
+            let srcKind = session?.sourceKind ?? chatHits.first?.sourceKind
+            let projSummary = session?.projectId.flatMap { zcodeProjectById[$0] }
+            let projName = projSummary?.name ?? chatHits.first?.projectName
             let thread = vault.fetchConversationThread(chatId: chatId).messages
-            guard !thread.isEmpty else { continue }
 
             var hitMatchSourceByNode: [String: String] = [:]
             var keywordHitNodeIds = Set<String>()
             var rawHitNodeIds = Set<String>()
             var directHitAttachmentIds = Set<String>()
+            var hasZCodeMetaHit = false
             for h in chatHits {
+                if h.isZCodeMetaHit { hasZCodeMetaHit = true }
                 if let nid = h.nodeId, !nid.isEmpty {
                     rawHitNodeIds.insert(nid)
                     if h.matchSource == .keywordMessage || h.matchSource == .hybridBoth || h.matchSource == .attachmentText {
@@ -418,6 +424,101 @@ enum ConversationChatterPruner {
                         }
                     }
                 }
+            }
+
+            // Include structured ZCode project, workspace, To-Do checklist & Git diff summary note when requested
+            if includeZCodeContext, let session, srcKind == .zcode {
+                let metaText = VaultStore.formatZCodeTaskMetaText(
+                    session: session,
+                    projectName: projName,
+                    gitRemote: projSummary?.gitRemote
+                )
+                if !metaText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let metaItem = ClipItem(
+                        id: "clipitem|\(UUID().uuidString.lowercased())",
+                        clipId: clipId,
+                        position: out.count,
+                        kind: .note,
+                        chatId: chatId,
+                        chatTitle: chatTitle,
+                        nodeId: "zcode_meta",
+                        role: "ZCODE_META",
+                        speakerLabel: projName.map { "ZCode · \($0) Context" } ?? "ZCode Task Context",
+                        timestampMs: session.createdAtMs > 0 ? session.createdAtMs : session.updatedAtMs,
+                        sourceQuery: hasZCodeMetaHit && !trimmedQuery.isEmpty ? trimmedQuery : nil,
+                        matchSource: hasZCodeMetaHit ? "ZCode project / checklist match" : "ZCode project context",
+                        language: "",
+                        originalText: metaText,
+                        editedText: metaText,
+                        transcribedText: "",
+                        attachmentId: nil,
+                        attachmentName: nil,
+                        attachmentMime: nil,
+                        attachmentCategoryRaw: nil,
+                        attachmentSha256: nil,
+                        localFilePath: nil,
+                        isIncluded: true,
+                        turnIndex: -1,
+                        isDirectHit: hasZCodeMetaHit,
+                        topicSegmentId: 0,
+                        pruneReason: nil,
+                        sourceKind: .zcode,
+                        projectName: projName
+                    )
+                    if seen.insert(metaItem.dedupKey).inserted {
+                        out.append(metaItem)
+                    }
+                }
+            }
+
+            if thread.isEmpty {
+                if includeTurnAttachments {
+                    for att in vault.fetchAttachments(chatId: chatId) {
+                        let attIsHit = directHitAttachmentIds.contains(att.id)
+                        let resolved = att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: session?.latestSnapshotFolder)
+                        let preserved: (preservedURL: URL?, transcribedText: String?, sha256: String?, mimeType: String?)
+                        if let resolved {
+                            preserved = vault.preserveAndTranscribeFile(sourceURL: resolved, existingAttachment: att, highAccuracyOCR: true)
+                        } else {
+                            preserved = (nil, att.extractedText, att.sha256, att.mimeType)
+                        }
+                        let attItem = ClipItem(
+                            id: "clipitem|\(UUID().uuidString.lowercased())",
+                            clipId: clipId,
+                            position: out.count,
+                            kind: .vaultAttachment,
+                            chatId: att.chatId,
+                            chatTitle: chatTitle,
+                            nodeId: att.messageNodeId,
+                            role: att.role.isEmpty ? "ATTACHMENT" : att.role,
+                            speakerLabel: srcKind == .zcode ? "ZCode Artifact" : "Attached File",
+                            timestampMs: att.timestampMs,
+                            sourceQuery: attIsHit && !trimmedQuery.isEmpty ? trimmedQuery : nil,
+                            matchSource: attIsHit ? "Matched file" : "Task attachment",
+                            language: "",
+                            originalText: "",
+                            editedText: "",
+                            transcribedText: preserved.transcribedText ?? "",
+                            attachmentId: att.id,
+                            attachmentName: att.name,
+                            attachmentMime: preserved.mimeType ?? att.mimeType,
+                            attachmentCategoryRaw: att.category.rawValue,
+                            attachmentSha256: preserved.sha256 ?? att.sha256,
+                            localFilePath: preserved.preservedURL?.path ?? resolved?.path,
+                            isIncluded: true,
+                            turnIndex: -1,
+                            isDirectHit: attIsHit,
+                            topicSegmentId: 0,
+                            pruneReason: nil,
+                            sourceKind: srcKind,
+                            projectName: projName
+                        )
+                        if seen.insert(attItem.dedupKey).inserted {
+                            out.append(attItem)
+                        }
+                    }
+                }
+                continue
             }
 
             let queryTokens = significantTokens(trimmedQuery)
@@ -502,7 +603,9 @@ enum ConversationChatterPruner {
                         turnIndex: turnIdx,
                         isDirectHit: isHit,
                         topicSegmentId: topicSegments[turnIdx],
-                        pruneReason: dec.reason
+                        pruneReason: dec.reason,
+                        sourceKind: srcKind,
+                        projectName: projName
                     )
                     if seen.insert(item.dedupKey).inserted {
                         out.append(item)
@@ -531,7 +634,7 @@ enum ConversationChatterPruner {
                             chatTitle: chatTitle,
                             nodeId: att.messageNodeId,
                             role: att.role.isEmpty ? node.role : att.role,
-                            speakerLabel: node.isUser ? "You (Attached File)" : "Attached File",
+                            speakerLabel: node.isUser ? "You (Attached File)" : (srcKind == .zcode ? "ZCode Artifact" : "Attached File"),
                             timestampMs: att.timestampMs > 0 ? att.timestampMs : node.timestampMs,
                             sourceQuery: attIsHit && !trimmedQuery.isEmpty ? trimmedQuery : nil,
                             matchSource: attIsHit ? "Matched file" : "Attached to turn \(turnIdx + 1)",
@@ -549,11 +652,64 @@ enum ConversationChatterPruner {
                             turnIndex: turnIdx,
                             isDirectHit: attIsHit,
                             topicSegmentId: topicSegments[turnIdx],
-                            pruneReason: attIncluded ? nil : dec.reason
+                            pruneReason: attIncluded ? nil : dec.reason,
+                            sourceKind: srcKind,
+                            projectName: projName
                         )
                         if seen.insert(attItem.dedupKey).inserted {
                             out.append(attItem)
                         }
+                    }
+                }
+            }
+
+            // Include any chat/task-level attachments not bound to a specific thread node (e.g. ZCode workspace artifacts)
+            if includeTurnAttachments {
+                for att in vault.fetchAttachments(chatId: chatId) {
+                    let attKey = "att|\(att.id)"
+                    guard !seen.contains(attKey) else { continue }
+                    let attIsHit = directHitAttachmentIds.contains(att.id)
+                    let attIncluded = attIsHit || hasZCodeMetaHit || preset == .keepEverything
+                    let resolved = att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: session?.latestSnapshotFolder)
+                    let preserved: (preservedURL: URL?, transcribedText: String?, sha256: String?, mimeType: String?)
+                    if let resolved {
+                        preserved = vault.preserveAndTranscribeFile(sourceURL: resolved, existingAttachment: att, highAccuracyOCR: true)
+                    } else {
+                        preserved = (nil, att.extractedText, att.sha256, att.mimeType)
+                    }
+                    let attItem = ClipItem(
+                        id: "clipitem|\(UUID().uuidString.lowercased())",
+                        clipId: clipId,
+                        position: out.count,
+                        kind: .vaultAttachment,
+                        chatId: att.chatId,
+                        chatTitle: chatTitle,
+                        nodeId: att.messageNodeId,
+                        role: att.role.isEmpty ? "ATTACHMENT" : att.role,
+                        speakerLabel: srcKind == .zcode ? "ZCode Artifact" : "Attached File",
+                        timestampMs: att.timestampMs,
+                        sourceQuery: attIsHit && !trimmedQuery.isEmpty ? trimmedQuery : nil,
+                        matchSource: attIsHit ? "Matched file" : "Task attachment",
+                        language: "",
+                        originalText: "",
+                        editedText: "",
+                        transcribedText: preserved.transcribedText ?? "",
+                        attachmentId: att.id,
+                        attachmentName: att.name,
+                        attachmentMime: preserved.mimeType ?? att.mimeType,
+                        attachmentCategoryRaw: att.category.rawValue,
+                        attachmentSha256: preserved.sha256 ?? att.sha256,
+                        localFilePath: preserved.preservedURL?.path ?? resolved?.path,
+                        isIncluded: attIncluded,
+                        turnIndex: -1,
+                        isDirectHit: attIsHit,
+                        topicSegmentId: 0,
+                        pruneReason: attIncluded ? nil : "Task attachment (not directly matched)",
+                        sourceKind: srcKind,
+                        projectName: projName
+                    )
+                    if seen.insert(attItem.dedupKey).inserted {
+                        out.append(attItem)
                     }
                 }
             }
@@ -728,24 +884,32 @@ enum ClipBuilder {
         clipId: String,
         query: String,
         includeTurnAttachments: Bool,
+        includeZCodeContext: Bool = true,
         vault: VaultStore
     ) -> [ClipItem] {
         var out: [ClipItem] = []
         var seen = Set<String>()
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let zcodeProjectById = Dictionary(uniqueKeysWithValues: vault.fetchZCodeProjects().map { ($0.projectId, $0) })
 
         // Precompute canonical `nodeId -> turnIndex` per chat so excerpts always preserve exact chat order
         var turnIndexByChatAndNode: [String: Int] = [:]
         var chatCreatedMs: [String: Int64] = [:]
+        var sessionByChatId: [String: ChatSessionSummary] = [:]
         for chatId in Set(hits.map(\.chatId)) {
             let thread = vault.fetchConversationThread(chatId: chatId).messages
             for (idx, m) in thread.enumerated() {
                 turnIndexByChatAndNode["\(chatId)|\(m.nodeId)"] = idx
             }
-            chatCreatedMs[chatId] = vault.fetchSession(id: chatId)?.createdAtMs ?? 0
+            if let sess = vault.fetchSession(id: chatId) {
+                sessionByChatId[chatId] = sess
+                chatCreatedMs[chatId] = sess.createdAtMs
+            } else {
+                chatCreatedMs[chatId] = 0
+            }
         }
 
-        // Order hits canonically: conversation chronology -> ascending turnIndex -> messages before attachments
+        // Order hits canonically: conversation chronology -> ZCode meta first -> ascending turnIndex -> messages before attachments
         let orderedHits = hits.sorted { a, b in
             if a.chatId != b.chatId {
                 let ca = chatCreatedMs[a.chatId] ?? 0
@@ -753,6 +917,7 @@ enum ClipBuilder {
                 if ca != cb { return ca < cb }
                 return a.chatTitle < b.chatTitle
             }
+            if a.isZCodeMetaHit != b.isZCodeMetaHit { return a.isZCodeMetaHit }
             let ta = a.nodeId.flatMap { turnIndexByChatAndNode["\(a.chatId)|\($0)"] } ?? Int.max
             let tb = b.nodeId.flatMap { turnIndexByChatAndNode["\(b.chatId)|\($0)"] } ?? Int.max
             if ta != tb { return ta < tb }
@@ -760,8 +925,16 @@ enum ClipBuilder {
             return a.timestampMs < b.timestampMs
         }
 
-        func addAttachmentRecord(_ att: AttachmentRecord, turnIdx: Int, isDirectHit: Bool, sourceQuery: String?, matchSource: String?) {
-            let snap = vault.fetchSession(id: att.chatId)?.latestSnapshotFolder
+        func addAttachmentRecord(
+            _ att: AttachmentRecord,
+            turnIdx: Int,
+            isDirectHit: Bool,
+            sourceQuery: String?,
+            matchSource: String?,
+            sourceKind: SessionSourceKind?,
+            projectName: String?
+        ) {
+            let snap = sessionByChatId[att.chatId]?.latestSnapshotFolder ?? vault.fetchSession(id: att.chatId)?.latestSnapshotFolder
             let resolved = att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: snap)
             let preserved: (preservedURL: URL?, transcribedText: String?, sha256: String?, mimeType: String?)
             if let resolved {
@@ -778,7 +951,7 @@ enum ClipBuilder {
                 chatTitle: att.chatTitle,
                 nodeId: att.messageNodeId,
                 role: att.role.isEmpty ? "ATTACHMENT" : att.role,
-                speakerLabel: att.role.uppercased().contains("USER") ? "You (Attached File)" : "Attached File",
+                speakerLabel: att.role.uppercased().contains("USER") ? "You (Attached File)" : (sourceKind == .zcode ? "ZCode Artifact" : "Attached File"),
                 timestampMs: att.timestampMs,
                 sourceQuery: sourceQuery,
                 matchSource: matchSource,
@@ -796,7 +969,9 @@ enum ClipBuilder {
                 turnIndex: turnIdx,
                 isDirectHit: isDirectHit,
                 topicSegmentId: 0,
-                pruneReason: nil
+                pruneReason: nil,
+                sourceKind: sourceKind,
+                projectName: projectName
             )
             if seen.insert(item.dedupKey).inserted {
                 out.append(item)
@@ -804,9 +979,73 @@ enum ClipBuilder {
         }
 
         for hit in orderedHits {
+            let sess = sessionByChatId[hit.chatId]
+            let projSummary = (hit.projectId ?? sess?.projectId).flatMap { zcodeProjectById[$0] }
+            let resolvedProjName = hit.projectName ?? projSummary?.name
             let turnIdx = hit.nodeId.flatMap { turnIndexByChatAndNode["\(hit.chatId)|\($0)"] } ?? -1
+
+            if hit.isZCodeMetaHit {
+                let metaBody = sess.map {
+                    VaultStore.formatZCodeTaskMetaText(session: $0, projectName: resolvedProjName, gitRemote: projSummary?.gitRemote)
+                } ?? hit.fullText
+                if !metaBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let metaItem = ClipItem(
+                        id: "clipitem|\(UUID().uuidString.lowercased())",
+                        clipId: clipId,
+                        position: out.count,
+                        kind: .note,
+                        chatId: hit.chatId,
+                        chatTitle: hit.chatTitle,
+                        nodeId: "zcode_meta",
+                        role: "ZCODE_META",
+                        speakerLabel: resolvedProjName.map { "ZCode · \($0) Context" } ?? "ZCode Task Context",
+                        timestampMs: hit.timestampMs,
+                        sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
+                        matchSource: hit.matchSource.rawValue,
+                        language: "",
+                        originalText: metaBody,
+                        editedText: metaBody,
+                        transcribedText: "",
+                        attachmentId: nil,
+                        attachmentName: nil,
+                        attachmentMime: nil,
+                        attachmentCategoryRaw: nil,
+                        attachmentSha256: nil,
+                        localFilePath: nil,
+                        isIncluded: true,
+                        turnIndex: -1,
+                        isDirectHit: true,
+                        topicSegmentId: 0,
+                        pruneReason: nil,
+                        sourceKind: .zcode,
+                        projectName: resolvedProjName
+                    )
+                    if seen.insert(metaItem.dedupKey).inserted {
+                        out.append(metaItem)
+                    }
+                }
+                if includeTurnAttachments {
+                    for att in hit.turnAttachments {
+                        addAttachmentRecord(
+                            att, turnIdx: -1, isDirectHit: false,
+                            sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
+                            matchSource: "Attached to ZCode task",
+                            sourceKind: .zcode,
+                            projectName: resolvedProjName
+                        )
+                    }
+                }
+                continue
+            }
+
             if let att = hit.matchedAttachment {
-                addAttachmentRecord(att, turnIdx: turnIdx, isDirectHit: true, sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery, matchSource: hit.matchSource.rawValue)
+                addAttachmentRecord(
+                    att, turnIdx: turnIdx, isDirectHit: true,
+                    sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
+                    matchSource: hit.matchSource.rawValue,
+                    sourceKind: hit.sourceKind,
+                    projectName: resolvedProjName
+                )
                 continue
             }
 
@@ -838,7 +1077,9 @@ enum ClipBuilder {
                     turnIndex: turnIdx,
                     isDirectHit: true,
                     topicSegmentId: 0,
-                    pruneReason: nil
+                    pruneReason: nil,
+                    sourceKind: hit.sourceKind,
+                    projectName: resolvedProjName
                 )
                 if seen.insert(item.dedupKey).inserted {
                     out.append(item)
@@ -847,12 +1088,68 @@ enum ClipBuilder {
 
             if includeTurnAttachments {
                 for att in hit.turnAttachments {
-                    addAttachmentRecord(att, turnIdx: turnIdx, isDirectHit: false, sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery, matchSource: "Attached to matched message")
+                    addAttachmentRecord(
+                        att, turnIdx: turnIdx, isDirectHit: false,
+                        sourceQuery: trimmedQuery.isEmpty ? nil : trimmedQuery,
+                        matchSource: "Attached to matched message",
+                        sourceKind: hit.sourceKind,
+                        projectName: resolvedProjName
+                    )
                 }
             }
         }
 
-        return out
+        // Attach ZCode project/checklist summary context once per matched ZCode task when requested
+        if includeZCodeContext {
+            var zcodeChatOrder: [String] = []
+            for h in orderedHits where h.sourceKind == .zcode {
+                if !zcodeChatOrder.contains(h.chatId) { zcodeChatOrder.append(h.chatId) }
+            }
+            for cid in zcodeChatOrder {
+                guard !seen.contains("node|\(cid)|zcode_meta"),
+                      let sess = sessionByChatId[cid] else { continue }
+                let projSummary = sess.projectId.flatMap { zcodeProjectById[$0] }
+                let projName = projSummary?.name
+                let metaBody = VaultStore.formatZCodeTaskMetaText(session: sess, projectName: projName, gitRemote: projSummary?.gitRemote)
+                guard !metaBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                let metaItem = ClipItem(
+                    id: "clipitem|\(UUID().uuidString.lowercased())",
+                    clipId: clipId,
+                    position: out.count,
+                    kind: .note,
+                    chatId: cid,
+                    chatTitle: sess.title,
+                    nodeId: "zcode_meta",
+                    role: "ZCODE_META",
+                    speakerLabel: projName.map { "ZCode · \($0) Context" } ?? "ZCode Task Context",
+                    timestampMs: sess.createdAtMs > 0 ? sess.createdAtMs : sess.updatedAtMs,
+                    sourceQuery: nil,
+                    matchSource: "ZCode project context",
+                    language: "",
+                    originalText: metaBody,
+                    editedText: metaBody,
+                    transcribedText: "",
+                    attachmentId: nil,
+                    attachmentName: nil,
+                    attachmentMime: nil,
+                    attachmentCategoryRaw: nil,
+                    attachmentSha256: nil,
+                    localFilePath: nil,
+                    isIncluded: true,
+                    turnIndex: -1,
+                    isDirectHit: false,
+                    topicSegmentId: 0,
+                    pruneReason: nil,
+                    sourceKind: .zcode,
+                    projectName: projName
+                )
+                if seen.insert(metaItem.dedupKey).inserted {
+                    out.append(metaItem)
+                }
+            }
+        }
+
+        return sortItems(out, by: .conversationOrder)
     }
 
     static func itemsFromCherryPickBasket(
@@ -862,16 +1159,19 @@ enum ClipBuilder {
     ) -> [ClipItem] {
         var out: [ClipItem] = []
         var seen = Set<String>()
+        let zcodeProjectById = Dictionary(uniqueKeysWithValues: vault.fetchZCodeProjects().map { ($0.projectId, $0) })
 
         for (idx, item) in basket.enumerated() {
             let clipItem: ClipItem
             switch item.kind {
             case .messageExcerpt(let chatId, let chatTitle, let nodeId, let role, let author, let ts):
+                let sess = vault.fetchSession(id: chatId)
+                let projName = sess?.projectId.flatMap { zcodeProjectById[$0]?.name }
                 clipItem = ClipItem(
                     id: "clipitem|\(UUID().uuidString.lowercased())",
                     clipId: clipId,
                     position: idx,
-                    kind: .messageExcerpt,
+                    kind: role == "ZCODE_META" ? .note : .messageExcerpt,
                     chatId: chatId,
                     chatTitle: chatTitle,
                     nodeId: nodeId,
@@ -890,9 +1190,13 @@ enum ClipBuilder {
                     attachmentCategoryRaw: nil,
                     attachmentSha256: nil,
                     localFilePath: nil,
-                    isIncluded: item.isIncluded
+                    isIncluded: item.isIncluded,
+                    sourceKind: sess?.sourceKind,
+                    projectName: projName
                 )
             case .codeSnippet(let chatId, let chatTitle, let nodeId, let lang):
+                let sess = vault.fetchSession(id: chatId)
+                let projName = sess?.projectId.flatMap { zcodeProjectById[$0]?.name }
                 clipItem = ClipItem(
                     id: "clipitem|\(UUID().uuidString.lowercased())",
                     clipId: clipId,
@@ -916,10 +1220,14 @@ enum ClipBuilder {
                     attachmentCategoryRaw: nil,
                     attachmentSha256: nil,
                     localFilePath: nil,
-                    isIncluded: item.isIncluded
+                    isIncluded: item.isIncluded,
+                    sourceKind: sess?.sourceKind,
+                    projectName: projName
                 )
             case .vaultAttachment(let att, let resolved):
-                let snap = vault.fetchSession(id: att.chatId)?.latestSnapshotFolder
+                let sess = vault.fetchSession(id: att.chatId)
+                let projName = sess?.projectId.flatMap { zcodeProjectById[$0]?.name }
+                let snap = sess?.latestSnapshotFolder
                 let url = resolved ?? att.resolvedFileURL(backupRoot: vault.backupRootURL, snapshotFolder: snap)
                 let preserved = url.map { vault.preserveAndTranscribeFile(sourceURL: $0, existingAttachment: att, highAccuracyOCR: true) }
                 let manualTranscript = item.transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -933,7 +1241,7 @@ enum ClipBuilder {
                     chatTitle: att.chatTitle,
                     nodeId: att.messageNodeId,
                     role: att.role.isEmpty ? "ATTACHMENT" : att.role,
-                    speakerLabel: att.role.uppercased().contains("USER") ? "You (Attached File)" : "Attached File",
+                    speakerLabel: att.role.uppercased().contains("USER") ? "You (Attached File)" : (sess?.sourceKind == .zcode ? "ZCode Artifact" : "Attached File"),
                     timestampMs: att.timestampMs,
                     sourceQuery: nil,
                     matchSource: "Manual pick",
@@ -947,7 +1255,9 @@ enum ClipBuilder {
                     attachmentCategoryRaw: att.category.rawValue,
                     attachmentSha256: preserved?.sha256 ?? att.sha256,
                     localFilePath: preserved?.preservedURL?.path ?? url?.path,
-                    isIncluded: item.isIncluded
+                    isIncluded: item.isIncluded,
+                    sourceKind: sess?.sourceKind,
+                    projectName: projName
                 )
             case .localMacFile(let url):
                 let preserved = vault.preserveAndTranscribeFile(sourceURL: url, existingAttachment: nil, highAccuracyOCR: true)
@@ -1094,10 +1404,21 @@ enum ClipBuilder {
         }
     }
 
-    /// Re-runs a saved clip's search recipe across the latest Vault contents and returns only matches not already in the clip.
-    static func findNewMatches(for clip: SavedClip, in vault: VaultStore) -> [SearchHit] {
+    /// Re-runs a saved clip's search recipe across the latest Vault contents (including incrementally
+    /// syncing local `~/.zcode` when ZCode is in the clip's search domain) and returns only matches not already in the clip.
+    static func findNewMatches(
+        for clip: SavedClip,
+        in vault: VaultStore,
+        zcodeDataRoot: URL? = ZCodeVaultManager.defaultDataRootURL()
+    ) -> [SearchHit] {
         guard let recipe = clip.queryRecipe, !recipe.queries.isEmpty else { return [] }
+        let zcodeInDomain = recipe.filter.sourceKinds == nil || recipe.filter.sourceKinds?.contains(.zcode) == true
+        let autoIndexZCode = UserDefaults.standard.object(forKey: "autoIndexLocalZCode") as? Bool ?? true
+        if let zcodeDataRoot, zcodeInDomain && autoIndexZCode {
+            _ = ZCodeVaultManager.syncLocalStoreIfChanged(dataRoot: zcodeDataRoot, into: vault)
+        }
         let existingKeys = Set(clip.items.map(\.dedupKey))
+        let existingChatIds = Set(clip.items.compactMap(\.chatId).filter { !$0.isEmpty })
         var seenHitIds = Set<String>()
         var fresh: [SearchHit] = []
 
@@ -1105,8 +1426,10 @@ enum ClipBuilder {
             let hits = vault.searchHits(query: q, filter: recipe.filter)
             for hit in hits {
                 guard seenHitIds.insert(hit.id).inserted else { continue }
+                if hit.role == "TITLE" && existingChatIds.contains(hit.chatId) { continue }
                 let candidateKey: String = {
                     if let att = hit.matchedAttachment { return "att|\(att.id)" }
+                    if hit.isZCodeMetaHit { return "node|\(hit.chatId)|zcode_meta" }
                     if let nid = hit.nodeId, !nid.isEmpty { return "node|\(hit.chatId)|\(nid)" }
                     return "id|\(hit.id)"
                 }()
@@ -1122,7 +1445,7 @@ enum ClipBuilder {
         var sorted: [ClipItem]
         switch order {
         case .conversationOrder:
-            // Preserve first-seen conversation order, and strict canonical ascending turnIndex inside each chat
+            // Preserve first-seen conversation order, ZCode task context first, and strict canonical ascending turnIndex inside each chat
             var chatOrder: [String: Int] = [:]
             for it in items {
                 let key = it.chatId ?? it.chatTitle
@@ -1134,6 +1457,9 @@ enum ClipBuilder {
                 if ka != kb {
                     return (chatOrder[ka] ?? 0) < (chatOrder[kb] ?? 0)
                 }
+                let aIsMeta = (a.kind == .note && a.role == "ZCODE_META")
+                let bIsMeta = (b.kind == .note && b.role == "ZCODE_META")
+                if aIsMeta != bIsMeta { return aIsMeta }
                 if a.turnIndex >= 0 && b.turnIndex >= 0 && a.turnIndex != b.turnIndex {
                     return a.turnIndex < b.turnIndex
                 }
@@ -1603,7 +1929,7 @@ enum ClipQueryFormatter {
         let activeItems = orderedAll.filter { item in
             guard item.isIncluded else { return false }
             if onlyUserSaid {
-                return item.isUserSaid || item.isAttachment
+                return item.isUserSaid || item.isAttachment || (item.kind == .note && item.role == "ZCODE_META")
             }
             return true
         }
@@ -1623,7 +1949,7 @@ enum ClipQueryFormatter {
             for it in orderedAll {
                 let key = it.chatId ?? it.chatTitle
                 if !chatOrder.contains(key) { chatOrder.append(key) }
-                if !it.isAttachment {
+                if !it.isAttachment && !(it.kind == .note && it.role == "ZCODE_META") {
                     totalTurnsByChat[key, default: 0] += 1
                 }
             }
@@ -1637,13 +1963,18 @@ enum ClipQueryFormatter {
                 guard !chatActive.isEmpty else { continue }
                 convNum += 1
                 let title = maybeScrub(chatActive.first?.chatTitle ?? "Conversation")
-                let totalTurns = totalTurnsByChat[chatKey] ?? chatActive.filter { !$0.isAttachment }.count
-                let keptTurns = chatActive.filter { !$0.isAttachment }.count
+                let totalTurns = totalTurnsByChat[chatKey] ?? chatActive.filter { !$0.isAttachment && !($0.kind == .note && $0.role == "ZCODE_META") }.count
+                let keptTurns = chatActive.filter { !$0.isAttachment && !($0.kind == .note && $0.role == "ZCODE_META") }.count
                 let firstTs = chatActive.compactMap { $0.timestampMs > 0 ? $0.timestampMs : nil }.min()
                 let dateNote = firstTs.map {
                     " (" + Date(timeIntervalSince1970: Double($0) / 1000.0).formatted(date: .abbreviated, time: .omitted) + ")"
                 } ?? ""
-                md += "## Conversation \(convNum): \"\(title)\"\(dateNote) — \(keptTurns) of \(max(totalTurns, keptTurns)) turns kept\n\n"
+                let isZCode = chatActive.contains { $0.sourceKind == .zcode }
+                let zcodeProj = chatActive.compactMap(\.projectName).first { !$0.isEmpty }
+                let headerPrefix = isZCode
+                    ? (zcodeProj.map { "ZCode Task \(convNum) [\($0)]" } ?? "ZCode Task \(convNum)")
+                    : "Conversation \(convNum)"
+                md += "## \(headerPrefix): \"\(title)\"\(dateNote) — \(keptTurns) of \(max(totalTurns, keptTurns)) turns kept\n\n"
 
                 var lastRenderedTurnIdx: Int? = nil
                 let allChatTurnIndices = Set(orderedAll.filter { ($0.chatId ?? $0.chatTitle) == chatKey && !$0.isAttachment && $0.turnIndex >= 0 }.map(\.turnIndex))
@@ -1721,7 +2052,12 @@ enum ClipQueryFormatter {
                 if cKey != currentChatKey && !item.chatTitle.isEmpty {
                     currentChatKey = cKey
                     lines.append("")
-                    lines.append("=== \(maybeScrub(item.chatTitle)) ===")
+                    if item.sourceKind == .zcode {
+                        let proj = item.projectName.flatMap { $0.isEmpty ? nil : " [\($0)]" } ?? ""
+                        lines.append("=== ZCode\(proj): \(maybeScrub(item.chatTitle)) ===")
+                    } else {
+                        lines.append("=== \(maybeScrub(item.chatTitle)) ===")
+                    }
                 }
                 if item.isAttachment {
                     let name = item.attachmentName ?? "Attached File"
@@ -1758,6 +2094,8 @@ enum ClipQueryFormatter {
                 ]
                 if let q = item.sourceQuery { d["source_query"] = q }
                 if let pr = item.pruneReason { d["prune_reason"] = pr }
+                if let sk = item.sourceKind { d["source_kind"] = sk.rawValue }
+                if let pn = item.projectName, !pn.isEmpty { d["project_name"] = pn }
                 if let name = item.attachmentName { d["attachment_name"] = name }
                 if let mime = item.attachmentMime { d["attachment_mime"] = mime }
                 if let sha = item.attachmentSha256 { d["attachment_sha256"] = sha }
@@ -1780,7 +2118,7 @@ enum ClipQueryFormatter {
                 "items": itemDicts
             ]
             if let recipe = clip.queryRecipe {
-                root["query_recipe"] = [
+                var recDict: [String: Any] = [
                     "queries": recipe.queries,
                     "speaker": recipe.filter.speaker.rawValue,
                     "match_mode": recipe.filter.mode.rawValue,
@@ -1788,6 +2126,13 @@ enum ClipQueryFormatter {
                     "capture_scope": recipe.captureScope.rawValue,
                     "prune_preset": recipe.prunePreset.rawValue
                 ]
+                if let kinds = recipe.filter.sourceKinds {
+                    recDict["source_kinds"] = kinds.map(\.rawValue)
+                }
+                if let pids = recipe.filter.projectIds {
+                    recDict["project_ids"] = pids
+                }
+                root["query_recipe"] = recDict
             }
             if let data = try? SafeJSON.encode(root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
                let str = String(data: data, encoding: .utf8) {
@@ -1883,8 +2228,97 @@ struct SearchHitsColumnView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top Speaker & Match Mode Filter Bar
+            // Top Search Domain, Speaker & Match Mode Filter Bar
             VStack(alignment: .leading, spacing: 6) {
+                // Search Domain Filter Row (All Vault | Z.ai | Gemini | ZCode | Project picker | Sync ZCode)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        domainChip(title: "All Vault", icon: "tray.full", isSelected: state.searchFilter.sourceKinds == nil && state.searchFilter.projectIds == nil) {
+                            state.searchFilter.sourceKinds = nil
+                            state.searchFilter.projectIds = nil
+                            state.performHybridSearch()
+                        }
+                        domainChip(title: "Z.ai", icon: "bubble.left.and.bubble.right", isSelected: state.searchFilter.sourceKinds == [.zai]) {
+                            state.searchFilter.sourceKinds = [.zai]
+                            state.searchFilter.projectIds = nil
+                            state.performHybridSearch()
+                        }
+                        domainChip(title: "Gemini", icon: "sparkles", isSelected: state.searchFilter.sourceKinds == [.gemini]) {
+                            state.searchFilter.sourceKinds = [.gemini]
+                            state.searchFilter.projectIds = nil
+                            state.performHybridSearch()
+                        }
+                        domainChip(title: "ZCode", icon: "hammer", isSelected: state.searchFilter.sourceKinds == [.zcode] && state.searchFilter.projectIds == nil, tint: .teal) {
+                            state.searchFilter.sourceKinds = [.zcode]
+                            state.searchFilter.projectIds = nil
+                            state.performHybridSearch()
+                        }
+
+                        if !state.zcodeProjects.isEmpty && (state.searchFilter.sourceKinds == nil || state.searchFilter.sourceKinds?.contains(.zcode) == true) {
+                            let activeProjName = state.searchFilter.projectIds?.first.flatMap { pid in
+                                state.zcodeProjects.first(where: { $0.projectId == pid })?.name
+                            }
+                            Menu {
+                                Button {
+                                    state.searchFilter.projectIds = nil
+                                    state.performHybridSearch()
+                                } label: {
+                                    HStack {
+                                        Text("All ZCode Projects")
+                                        if state.searchFilter.projectIds == nil { Image(systemName: "checkmark") }
+                                    }
+                                }
+                                Divider()
+                                ForEach(state.zcodeProjects) { proj in
+                                    Button {
+                                        state.searchFilter.sourceKinds = [.zcode]
+                                        state.searchFilter.projectIds = [proj.projectId]
+                                        state.performHybridSearch()
+                                    } label: {
+                                        HStack {
+                                            Text("\(proj.name) (\(proj.taskCount))")
+                                            if state.searchFilter.projectIds == [proj.projectId] { Image(systemName: "checkmark") }
+                                        }
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "folder.badge.gearshape")
+                                    Text(activeProjName ?? "Project")
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8))
+                                }
+                                .font(.caption2.weight(activeProjName != nil ? .semibold : .regular))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(activeProjName != nil ? Color.teal.opacity(0.20) : Color.secondary.opacity(0.1))
+                                .foregroundStyle(activeProjName != nil ? .teal : .primary)
+                                .clipShape(Capsule())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+
+                        if state.zcodeHasUnindexedChanges {
+                            Button {
+                                state.syncLocalZCodeForSearch(force: true)
+                            } label: {
+                                Label("Sync ZCode", systemImage: "arrow.triangle.2.circlepath")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.teal.opacity(0.18))
+                                    .foregroundStyle(.teal)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Local ~/.zcode has newer tasks or files — click to index them into Search now")
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                }
+
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(SearchSpeakerFilter.allCases) { sp in
@@ -2047,6 +2481,20 @@ struct SearchHitsColumnView: View {
     }
 
     @ViewBuilder
+    private func domainChip(title: String, icon: String, isSelected: Bool, tint: Color = .accentColor, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.caption2.weight(isSelected ? .semibold : .regular))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(isSelected ? tint.opacity(0.20) : Color.secondary.opacity(0.08))
+                .foregroundStyle(isSelected ? tint : .secondary)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
     private func searchHitRow(_ hit: SearchHit) -> some View {
         let isChecked = state.selectedSearchHitIds.contains(hit.id)
         let isPeeking = expandedContextHitId == hit.id
@@ -2068,17 +2516,36 @@ struct SearchHitsColumnView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
-                        Text(hit.isAttachmentHit ? "File" : (hit.isUserMessage ? "You" : hit.speakerLabel))
+                        let speakerChipText = hit.isAttachmentHit
+                            ? "File"
+                            : (hit.isZCodeMetaHit ? "Project / Checklist" : (hit.isUserMessage ? "You" : hit.speakerLabel))
+                        let speakerTint: Color = hit.isAttachmentHit
+                            ? .orange
+                            : (hit.isZCodeMetaHit ? .teal : (hit.isUserMessage ? .accentColor : .secondary))
+                        Text(speakerChipText)
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(hit.isAttachmentHit ? Color.orange.opacity(0.18) : (hit.isUserMessage ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.15)))
-                            .foregroundStyle(hit.isAttachmentHit ? .orange : (hit.isUserMessage ? Color.accentColor : .secondary))
+                            .background(speakerTint.opacity(0.18))
+                            .foregroundStyle(speakerTint)
                             .clipShape(Capsule())
+
+                        if let badge = hit.domainBadgeLabel, (hit.sourceKind == .zcode || hit.sourceKind == .gemini || state.searchFilter.sourceKinds == nil) {
+                            let domainTint: Color = hit.sourceKind == .zcode ? .teal : (hit.sourceKind == .gemini ? .blue : .secondary)
+                            Text(badge)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(domainTint.opacity(0.13))
+                                .foregroundStyle(domainTint)
+                                .clipShape(Capsule())
+                                .lineLimit(1)
+                        }
 
                         Text(hit.matchSource.rawValue)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
 
                         Spacer()
 
@@ -2198,11 +2665,19 @@ struct SaveClipSheet: View {
     @ViewState private var captureScope: ClipCaptureScope = .wholeConversationAutoPruned
     @ViewState private var prunePreset: ClipPrunePreset = .topicFocused
     @ViewState private var includeTurnAttachments: Bool = true
+    @ViewState private var includeZCodeChecklistContext: Bool = true
     @ViewState private var onlyKeepUserSaid: Bool = false
     @ViewState private var previewItems: [ClipItem] = []
     @ViewState private var previewFilter: Int = 0 // 0 = All, 1 = Included, 2 = Pruned (Off)
     @ViewState private var isSaving: Bool = false
     @ViewState private var errorMessage: String? = nil
+
+    private var hasZCodeHits: Bool {
+        if case .searchHits(let hits, _, _) = source {
+            return hits.contains { $0.sourceKind == .zcode }
+        }
+        return false
+    }
 
     private var includedCount: Int { previewItems.filter(\.isIncluded).count }
     private var prunedCount: Int { previewItems.filter { !$0.isIncluded }.count }
@@ -2259,12 +2734,16 @@ struct SaveClipSheet: View {
                     }
 
                     Toggle("Save attached photos, PDFs & files (and transcribe text)", isOn: $includeTurnAttachments)
+
+                    if hasZCodeHits {
+                        Toggle("Include ZCode project context, To-Do checklist & Git summary", isOn: $includeZCodeChecklistContext)
+                    }
                 }
 
                 Toggle("Filter to only what I said (+ attached files)", isOn: $onlyKeepUserSaid)
             }
             .formStyle(.grouped)
-            .frame(maxHeight: 270)
+            .frame(maxHeight: 295)
 
             // Live Reviewable List of Kept (Checked) vs Pruned (Unchecked) Turns
             VStack(alignment: .leading, spacing: 6) {
@@ -2325,7 +2804,16 @@ struct SaveClipSheet: View {
                                             }
                                             Text(item.isAttachment ? (item.attachmentName ?? "File") : (item.isUserSaid ? "You" : item.speakerLabel))
                                                 .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(item.isAttachment ? .orange : (item.isUserSaid ? Color.accentColor : .secondary))
+                                                .foregroundStyle(item.isAttachment ? .orange : (item.role == "ZCODE_META" ? .teal : (item.isUserSaid ? Color.accentColor : .secondary)))
+                                            if item.sourceKind == .zcode {
+                                                Text(item.projectName.map { "ZCode · \($0)" } ?? "ZCode")
+                                                    .font(.caption2.weight(.medium))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.teal.opacity(0.16))
+                                                    .foregroundStyle(.teal)
+                                                    .clipShape(Capsule())
+                                            }
                                             if item.isDirectHit {
                                                 Text("★ Match")
                                                     .font(.caption2.weight(.semibold))
@@ -2404,7 +2892,7 @@ struct SaveClipSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 660, height: 640)
+        .frame(width: 660, height: 670)
         .onAppear {
             switch source {
             case .searchHits(_, let query, let filter):
@@ -2428,6 +2916,7 @@ struct SaveClipSheet: View {
         .onChange(of: captureScope) { _, _ in rebuildPreview() }
         .onChange(of: prunePreset) { _, _ in rebuildPreview() }
         .onChange(of: includeTurnAttachments) { _, _ in rebuildPreview() }
+        .onChange(of: includeZCodeChecklistContext) { _, _ in rebuildPreview() }
         .onChange(of: onlyKeepUserSaid) { _, _ in rebuildPreview() }
     }
 
@@ -2443,15 +2932,17 @@ struct SaveClipSheet: View {
                     preset: prunePreset,
                     userSaidOnly: onlyKeepUserSaid,
                     includeTurnAttachments: includeTurnAttachments,
+                    includeZCodeContext: includeZCodeChecklistContext,
                     vault: state.vault
                 )
             } else {
-                let targetHits = onlyKeepUserSaid ? hits.filter { $0.isUserMessage || $0.isAttachmentHit } : hits
+                let targetHits = onlyKeepUserSaid ? hits.filter { $0.isUserMessage || $0.isAttachmentHit || $0.isZCodeMetaHit } : hits
                 previewItems = ClipBuilder.itemsFromSearchHits(
                     targetHits,
                     clipId: previewId,
                     query: query,
                     includeTurnAttachments: includeTurnAttachments,
+                    includeZCodeContext: includeZCodeChecklistContext,
                     vault: state.vault
                 )
             }
@@ -2705,11 +3196,19 @@ struct SavedClipDetailView: View {
 
             if currentClip.queryRecipe != nil {
                 Button {
-                    let fresh = ClipBuilder.findNewMatches(for: currentClip, in: state.vault)
-                    if fresh.isEmpty {
-                        statusBanner = "Up to date — no new matching messages or files since this clip was saved."
-                    } else {
-                        smartRefreshHits = fresh
+                    statusBanner = "Checking Vault & local ZCode projects for new matches…"
+                    let vaultRef = state.vault
+                    Task.detached(priority: .userInitiated) {
+                        let fresh = ClipBuilder.findNewMatches(for: currentClip, in: vaultRef)
+                        await MainActor.run {
+                            state.reloadVaultMetadata()
+                            if fresh.isEmpty {
+                                statusBanner = "Up to date — no new matching messages, ZCode tasks, or files since this clip was saved."
+                            } else {
+                                statusBanner = nil
+                                smartRefreshHits = fresh
+                            }
+                        }
                     }
                 } label: {
                     Label("Check New Matches", systemImage: "arrow.clockwise")
@@ -2893,7 +3392,7 @@ struct SavedClipDetailView: View {
                             .labelsHidden()
 
                             Image(systemName: iconForClipItem(item))
-                                .foregroundStyle(item.isIncluded ? (item.isAttachment ? .orange : Color.accentColor) : .secondary)
+                                .foregroundStyle(item.isIncluded ? (item.isAttachment ? .orange : (item.role == "ZCODE_META" ? .teal : Color.accentColor)) : .secondary)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 4) {
@@ -2901,6 +3400,16 @@ struct SavedClipDetailView: View {
                                         Text("T\(item.turnIndex + 1)")
                                             .font(.caption2.monospaced().weight(.semibold))
                                             .foregroundStyle(.secondary)
+                                    }
+                                    if item.sourceKind == .zcode {
+                                        Text(item.projectName.map { "ZCode · \($0)" } ?? "ZCode")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.teal.opacity(0.15))
+                                            .foregroundStyle(.teal)
+                                            .clipShape(Capsule())
+                                            .lineLimit(1)
                                     }
                                     Text(item.displayTitle)
                                         .font(.caption.weight(.medium))

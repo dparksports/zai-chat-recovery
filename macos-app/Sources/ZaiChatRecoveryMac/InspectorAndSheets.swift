@@ -2387,6 +2387,24 @@ struct MacSettingsView: View {
                             LaunchAgentReminder.setEnabled(enabled)
                         }
                 }
+
+                Section("Search Domain & ZCode Auto-Indexing") {
+                    Toggle("Auto-index local ~/.zcode projects, tasks & attachments in Search", isOn: $state.autoIndexLocalZCode)
+                    Text("Safely snapshots ~/.zcode on app launch and Smart Clip Refresh (even while ZCode is open) so all ZCode projects, To-Do checklists, tool outputs, and attached files appear in keyword & semantic search. Strictly excludes credentials, certs, and .env secrets.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack {
+                        Button("Sync Local ZCode into Search Now") {
+                            state.syncLocalZCodeForSearch(force: true)
+                        }
+                        .controlSize(.small)
+                        if state.zcodeHasUnindexedChanges {
+                            Text("Unindexed local ZCode changes detected")
+                                .font(.caption2)
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                }
             }
             .formStyle(.grouped)
             .tabItem { Label("General", systemImage: "gearshape") }

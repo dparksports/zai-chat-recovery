@@ -163,6 +163,10 @@ final class WorkspaceAppState {
     var conciergeDriveEnabled: Bool = UserDefaults.standard.bool(forKey: "conciergeDriveEnabled") {
         didSet { UserDefaults.standard.set(conciergeDriveEnabled, forKey: "conciergeDriveEnabled") }
     }
+    var autoIndexLocalZCode: Bool = (UserDefaults.standard.object(forKey: "autoIndexLocalZCode") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(autoIndexLocalZCode, forKey: "autoIndexLocalZCode") }
+    }
+    var zcodeHasUnindexedChanges: Bool = false
     var conciergeTurns: [ConciergeTurn] = []
     var conciergeUndoStack: [ConciergeUndoSnapshot] = []
     var lastConciergeBanner: String? = nil
@@ -201,18 +205,31 @@ final class WorkspaceAppState {
     }
 
     func startupImportAndCheck(resumeSafariScan: Bool) {
+        let shouldAutoIndexZCode = autoIndexLocalZCode
         Task.detached(priority: .userInitiated) { [vault] in
             let imported = vault.importExistingBackupsIfNeeded { statusLine in
                 Task { @MainActor in
                     self.syncStatusText = statusLine
                 }
             }
+            let zcodeTasksIndexed: Int = {
+                if shouldAutoIndexZCode {
+                    return ZCodeVaultManager.syncLocalStoreIfChanged(into: vault)?.importedTasks ?? 0
+                } else {
+                    _ = vault.reindexZCodeSessionsIfNeeded()
+                    return 0
+                }
+            }()
             await MainActor.run {
                 if imported > 0 {
                     self.syncStatusText = "Imported \(imported) saved conversation\(imported == 1 ? "" : "s") from your Mac backups."
+                } else if zcodeTasksIndexed > 0 {
+                    self.syncStatusText = "Indexed \(zcodeTasksIndexed) ZCode task\(zcodeTasksIndexed == 1 ? "" : "s") & attachments for Search and Clips."
                 }
-                if imported > 0 || self.allSessions.isEmpty {
+                if imported > 0 || zcodeTasksIndexed > 0 || self.allSessions.isEmpty {
                     self.reloadVaultMetadata()
+                } else {
+                    self.zcodeHasUnindexedChanges = ZCodeVaultManager.hasUnindexedLocalChanges(for: self.vault)
                 }
                 if resumeSafariScan {
                     self.startCheckAndSync()
@@ -221,9 +238,29 @@ final class WorkspaceAppState {
         }
     }
 
+    func syncLocalZCodeForSearch(force: Bool = false) {
+        let vaultRef = vault
+        syncStatusText = "Indexing local ~/.zcode projects, tasks & attachments…"
+        Task.detached(priority: .userInitiated) {
+            let res = ZCodeVaultManager.syncLocalStoreIfChanged(into: vaultRef, force: force)
+            await MainActor.run {
+                self.reloadVaultMetadata()
+                if let res {
+                    self.syncStatusText = "Indexed \(res.importedProjects) ZCode project\(res.importedProjects == 1 ? "" : "s"), \(res.importedTasks) task\(res.importedTasks == 1 ? "" : "s") & \(res.importedAttachments) attachment\(res.importedAttachments == 1 ? "" : "s")."
+                } else {
+                    self.syncStatusText = "Local ZCode projects & attachments are already up to date in Search."
+                }
+                if !self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.performHybridSearch()
+                }
+            }
+        }
+    }
+
     func reloadVaultMetadata() {
         allSessions = vault.fetchAllSessions()
         zcodeProjects = vault.fetchZCodeProjects()
+        zcodeHasUnindexedChanges = ZCodeVaultManager.hasUnindexedLocalChanges(for: vault)
         savedClips = vault.fetchAllClips()
         activeDaySet = vault.activeDays()
         accounts = vault.fetchAccounts()
