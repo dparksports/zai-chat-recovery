@@ -1,6 +1,6 @@
 # Z.ai Chat Vault & Recovery
 
-![Z.ai Chat Vault & Recovery Overview](assets/hero-vault-overview.svg)
+![Z.ai Chat Vault & Recovery Overview](assets/hero-vault-overview.png)
 
 **Did your `chat.z.ai` sidebar suddenly look empty? Did an old photo or PDF link stop working? Or do you wish all your AI conversations lived safely on your own computer — searchable, visual, and ready to answer follow-up questions anytime?**
 
@@ -14,7 +14,7 @@ Take a breath: when `chat.z.ai` hides your conversation list, your chats are alm
 
 ## Everyday Pain Points — And How This App Eases Every One
 
-![Eight Everyday AI Pain Points and How the Vault Eases Them](assets/pain-points-relief.svg)
+![Eight Everyday AI Pain Points and How the Vault Eases Them](assets/pain-points-relief.png)
 
 Jump straight to what you need right now:
 
@@ -37,7 +37,7 @@ Jump straight to what you need right now:
 
 ## 1. If Your Chat List Looks Empty Right Now: Save First!
 
-![What to Do and Not Do When the Chat List Goes Empty](assets/do-dont-tips.svg)
+![What to Do and Not Do When the Chat List Goes Empty](assets/do-dont-tips.png)
 
 When a website glitch hides your chat list, the biggest danger is **panicking and clearing your browser or logging out** — which throws away the saved sign-in that proves who you are.
 
@@ -64,7 +64,7 @@ Grab the file for your computer from [**Releases**](../../releases):
 
 ## 3. Smooth Setup & Sign-In With Any Browser (Including Safari)
 
-![Smooth Setup on Mac and Three Frictionless Sign-In Choices](assets/safari-and-gatekeeper-guide.svg)
+![Smooth Setup on Mac and Three Frictionless Sign-In Choices](assets/safari-and-gatekeeper-guide.png)
 
 Because this free community project does not use a paid $99/year corporate Apple Developer certificate, macOS asks you to confirm opening it **just once**:
 
@@ -105,7 +105,7 @@ Links to uploaded photos, PDFs, spreadsheets, and audio inside web chats **expir
 
 ## 5. Version History, Calendar Time Travel & Search by Meaning
 
-![Version History, Calendar Time Travel, Meaning Search, and Compression](assets/time-travel-search-compact.svg)
+![Version History, Calendar Time Travel, Meaning Search, and Compression](assets/time-travel-search-compact.png)
 
 When you have dozens or hundreds of conversations, a flat list isn't enough:
 
@@ -136,7 +136,7 @@ Unanswered questions at the end of a thread are automatically surfaced under **S
 
 ## 7. Cherry-Pick Any Pieces, Ask Any AI & Get a Second Opinion (With Provenance)
 
-![Cherry-Pick Pieces Across Conversations, Ask Any AI, Second Opinion, and Provenance](assets/cherry-pick-provenance-flow.svg)
+![Cherry-Pick Pieces Across Conversations, Ask Any AI, Second Opinion, and Provenance](assets/cherry-pick-provenance-flow.png)
 
 Real projects rarely live in just one chat. Maybe your budget numbers are in one conversation, a contract PDF is in another, and a photo of an invoice is on your desk:
 
@@ -160,7 +160,7 @@ Real projects rarely live in just one chat. Maybe your budget numbers are in one
 
 ## 8. Point, Snap, or Speak: Any Display, Any Camera & Mac/Phone Voice
 
-![Capture Any Display Portion, Snap From Any Camera, or Speak on Mac and Phone](assets/screen-camera-voice-flow.svg)
+![Capture Any Display Portion, Snap From Any Camera, or Speak on Mac and Phone](assets/screen-camera-voice-flow.png)
 
 ### Screenshot Any Portion of Your Mac Displays (`⇧⌘2`)
 
