@@ -1512,6 +1512,152 @@ enum MacVaultSelfTest {
                     }
                     report.append("17. Full ZCode search domain (projects, checklists, tools, turn-bound files, semantic, project filter) & Clip Smart Refresh: OK")
                 }
+
+                // 18. Search Bar Delay Repair: Embedding Cache Invalidation, Single-Pass Summary, Targeted Node Hydration & Latency Budget
+                do {
+                    // 1. Verify single-pass `summarizeSearchResults(from:)` matches `vault.search(query:filter:)`
+                    let perfFilter = SearchFilter(speaker: .all, mode: .hybrid)
+                    let perfHits = vault.searchHits(query: "webhook", filter: perfFilter)
+                    let summarized = VaultStore.summarizeSearchResults(from: perfHits)
+                    let direct = vault.search(query: "webhook", filter: perfFilter)
+                    check(summarized.map(\.chatId) == direct.map(\.chatId) && !summarized.isEmpty,
+                          "VaultStore.summarizeSearchResults diverged from vault.search: \(summarized.map(\.chatId)) vs \(direct.map(\.chatId))")
+
+                    // 2. Verify 1-2 char Latin prefix search works cleanly via FTS5 without errors
+                    let prefixHits = vault.searchHits(query: "we", filter: perfFilter)
+                    check(prefixHits.contains(where: { $0.chatId == "zcode:sess_t1" }),
+                          "2-char prefix query 'we' missed webhook chat")
+
+                    // 3. Verify embedding cache invalidates immediately when a brand-new session is upserted
+                    let cacheNode = MessageNode(
+                        chatId: "chat-cache-invalidation", nodeId: "ci1", parentId: nil, childrenIds: [],
+                        role: "USER", timestampMs: dec25Ms + 40_000,
+                        text: "Comparing sourdough fermentation hydration ratios for crusty artisan bread baking.",
+                        thinking: "", toolsSummary: "", toolCalls: [], modelOrProvider: "You",
+                        origin: .zaiSync, contentHash: VaultStore.sha256Hex("ci1"), attachments: []
+                    )
+                    try vault.upsertSessionGraph(
+                        chatId: "chat-cache-invalidation", accountEmail: "alice@example.invalid",
+                        title: "Artisan Bread Hydration",
+                        createdAtMs: dec25Ms + 40_000, updatedAtMs: dec25Ms + 40_000, capturedAtMs: dec25Ms + 40_000,
+                        activeLeafId: "ci1", nodes: [cacheNode], snapshotFolder: nil, sourceKind: .zai
+                    )
+                    let postInsertSem = vault.searchHits(
+                        query: "baking homemade loaf dough with yeast",
+                        filter: SearchFilter(speaker: .all, mode: .semanticOnly)
+                    )
+                    check(postInsertSem.contains(where: { $0.chatId == "chat-cache-invalidation" }),
+                          "Semantic embedding cache failed to invalidate after upsertSessionGraph")
+
+                    // 4. Verify 20 consecutive cached hybrid searches complete fast (< 2.5s even in Debug)
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    for q in ["w", "we", "web", "webh", "webho", "webhoo", "webhook", "solar", "battery", "baking",
+                              "w", "we", "web", "webh", "webho", "webhoo", "webhook", "solar", "battery", "baking"] {
+                        let h = vault.searchHits(query: q, filter: perfFilter)
+                        _ = VaultStore.summarizeSearchResults(from: h)
+                    }
+                    let elapsedSec = CFAbsoluteTimeGetCurrent() - t0
+                    check(elapsedSec < 2.5, "20 consecutive hybrid searches exceeded budget: \(String(format: "%.3f", elapsedSec))s")
+
+                    // 5. Verify WorkspaceAppState caches activeSession & currentAttachments without main-thread SQLite stalls
+                    MainActor.assumeIsolated {
+                        let stFast = WorkspaceAppState(vault: vault)
+                        stFast.selectSession("zcode:sess_t1")
+                        check(stFast.activeSession?.id == "zcode:sess_t1" && !stFast.currentAttachments.isEmpty,
+                              "WorkspaceAppState failed to cache activeSession & currentAttachments for zero-lock UI reads")
+                        let hostFast = NSHostingView(rootView: RootWorkspaceView(state: stFast))
+                        hostFast.frame = NSRect(x: 0, y: 0, width: 1220, height: 780)
+                        hostFast.layoutSubtreeIfNeeded()
+                        check(hostFast.bounds.width == 1220, "RootWorkspaceView failed layout after removing main-thread vault locks")
+                    }
+                    report.append("18. Search bar delay repair (debounced/cancelled tasks, embedding cache, single-pass summary, zero-lock UI): OK (\(String(format: "%.0f", elapsedSec * 1000))ms / 20 searches)")
+                }
+
+                // 19. Expandable Search List, Unwrapped Full Titles & O(1) Clipped-Title Display (Saved Clip Pills)
+                do {
+                    // Add a second Saved Clip sharing `zcode:sess_t1` so multi-clip title display is verified
+                    let shopHits2 = vault.searchHits(
+                        query: "webhook",
+                        filter: SearchFilter(speaker: .all, mode: .keywordOnly, sourceKinds: [.zcode], projectIds: ["p-shop"])
+                    )
+                    let secondClipItems = ClipBuilder.itemsFromSearchHits(
+                        shopHits2,
+                        clipId: "clip-zcode-secondary",
+                        query: "webhook",
+                        includeTurnAttachments: true,
+                        includeZCodeContext: true,
+                        vault: vault
+                    )
+                    let secondClip = SavedClip(
+                        id: "clip-zcode-secondary",
+                        title: "Q4 Architecture & Webhook Idempotency Review",
+                        notes: "Second clip containing the same ZCode webhook task",
+                        mode: .staticSnapshot,
+                        queryRecipe: nil,
+                        defaultPrompt: "",
+                        tags: [],
+                        isPinned: false,
+                        createdAtMs: dec25Ms + 45_000,
+                        updatedAtMs: dec25Ms + 45_000,
+                        items: secondClipItems,
+                        runCount: 0
+                    )
+                    try vault.saveClip(secondClip)
+
+                    MainActor.assumeIsolated {
+                        let stExp = WorkspaceAppState(vault: vault)
+                        stExp.searchQuery = "webhook"
+                        stExp.searchFilter = SearchFilter(speaker: .all, mode: .keywordOnly, sourceKinds: [.zcode], projectIds: ["p-shop"])
+                        stExp.searchHits = shopHits2
+                        stExp.searchResults = VaultStore.summarizeSearchResults(from: shopHits2)
+                        stExp.isSearchListExpanded = true
+                        stExp.showFullTitlesInSearchList = true
+
+                        // Verify O(1) clipped-title lookup finds BOTH Saved Clips (newest first) for zcode:sess_t1 hits & chat
+                        let sess1ChatClips = stExp.clipsContaining(chatId: "zcode:sess_t1").map(\.title)
+                        check(sess1ChatClips.contains("Q4 Architecture & Webhook Idempotency Review")
+                              && sess1ChatClips.contains("Shop API Webhook Context")
+                              && sess1ChatClips.first == "Q4 Architecture & Webhook Idempotency Review",
+                              "clipsContaining(chatId:) failed to return both Saved Clip titles newest-first: \(sess1ChatClips)")
+
+                        if let metaHit = shopHits2.first(where: { $0.chatId == "zcode:sess_t1" && $0.isZCodeMetaHit }) {
+                            let metaClipTitles = stExp.clipsContaining(hit: metaHit).map(\.title)
+                            check(metaClipTitles.count >= 2,
+                                  "clipsContaining(hit:) for zcode_meta expected >= 2 clips, got \(metaClipTitles)")
+                        } else {
+                            problems.append("Suite 19 missing zcode_meta hit on zcode:sess_t1")
+                        }
+
+                        if let msgHit = shopHits2.first(where: { $0.chatId == "zcode:sess_t1" && $0.nodeId == "m_a" }) {
+                            let msgClipTitles = stExp.clipsContaining(hit: msgHit).map(\.title)
+                            check(msgClipTitles.contains("Q4 Architecture & Webhook Idempotency Review")
+                                  && msgClipTitles.contains("Shop API Webhook Context"),
+                                  "clipsContaining(hit:) for message node m_a missed expected Saved Clips: \(msgClipTitles)")
+                        }
+
+                        // Verify expanded middle column, SearchHitsColumnView, Chats view, and ExpandedSearchResultsSheet all layout cleanly
+                        let expColumnHost = NSHostingView(rootView: SearchHitsColumnView(state: stExp))
+                        expColumnHost.frame = NSRect(x: 0, y: 0, width: 580, height: 720)
+                        expColumnHost.layoutSubtreeIfNeeded()
+                        check(expColumnHost.bounds.width == 580, "Expanded SearchHitsColumnView failed layout")
+
+                        let expSheetHost = NSHostingView(rootView: ExpandedSearchResultsSheet(state: stExp))
+                        expSheetHost.frame = NSRect(x: 0, y: 0, width: 920, height: 680)
+                        expSheetHost.layoutSubtreeIfNeeded()
+                        check(expSheetHost.bounds.width == 920, "ExpandedSearchResultsSheet failed layout")
+
+                        stExp.searchResultsShowFoundItems = false
+                        let expWorkspaceHost = NSHostingView(rootView: RootWorkspaceView(state: stExp))
+                        expWorkspaceHost.frame = NSRect(x: 0, y: 0, width: 1360, height: 820)
+                        expWorkspaceHost.layoutSubtreeIfNeeded()
+                        check(expWorkspaceHost.bounds.width == 1360, "Expanded RootWorkspaceView (Chats tab + Clip pills) failed layout")
+
+                        // Restore default preference so test does not mutate user's UserDefaults permanently
+                        stExp.isSearchListExpanded = false
+                        stExp.showFullTitlesInSearchList = false
+                    }
+                    report.append("19. Expandable search list, unwrapped full titles & Saved Clip title pills (O(1) lookup + sheet): OK")
+                }
             }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")

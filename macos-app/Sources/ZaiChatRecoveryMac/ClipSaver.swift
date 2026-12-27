@@ -2216,6 +2216,7 @@ enum ClipQueryFormatter {
 struct SearchHitsColumnView: View {
     @Bindable var state: WorkspaceAppState
     @ViewState private var expandedContextHitId: String? = nil
+    @ViewState private var expandedRowIds: Set<String> = []
     @ViewState private var statusToast: String? = nil
 
     private var selectedHits: [SearchHit] {
@@ -2236,22 +2237,22 @@ struct SearchHitsColumnView: View {
                         domainChip(title: "All Vault", icon: "tray.full", isSelected: state.searchFilter.sourceKinds == nil && state.searchFilter.projectIds == nil) {
                             state.searchFilter.sourceKinds = nil
                             state.searchFilter.projectIds = nil
-                            state.performHybridSearch()
+                            state.performHybridSearch(immediate: true)
                         }
                         domainChip(title: "Z.ai", icon: "bubble.left.and.bubble.right", isSelected: state.searchFilter.sourceKinds == [.zai]) {
                             state.searchFilter.sourceKinds = [.zai]
                             state.searchFilter.projectIds = nil
-                            state.performHybridSearch()
+                            state.performHybridSearch(immediate: true)
                         }
                         domainChip(title: "Gemini", icon: "sparkles", isSelected: state.searchFilter.sourceKinds == [.gemini]) {
                             state.searchFilter.sourceKinds = [.gemini]
                             state.searchFilter.projectIds = nil
-                            state.performHybridSearch()
+                            state.performHybridSearch(immediate: true)
                         }
                         domainChip(title: "ZCode", icon: "hammer", isSelected: state.searchFilter.sourceKinds == [.zcode] && state.searchFilter.projectIds == nil, tint: .teal) {
                             state.searchFilter.sourceKinds = [.zcode]
                             state.searchFilter.projectIds = nil
-                            state.performHybridSearch()
+                            state.performHybridSearch(immediate: true)
                         }
 
                         if !state.zcodeProjects.isEmpty && (state.searchFilter.sourceKinds == nil || state.searchFilter.sourceKinds?.contains(.zcode) == true) {
@@ -2261,7 +2262,7 @@ struct SearchHitsColumnView: View {
                             Menu {
                                 Button {
                                     state.searchFilter.projectIds = nil
-                                    state.performHybridSearch()
+                                    state.performHybridSearch(immediate: true)
                                 } label: {
                                     HStack {
                                         Text("All ZCode Projects")
@@ -2273,7 +2274,7 @@ struct SearchHitsColumnView: View {
                                     Button {
                                         state.searchFilter.sourceKinds = [.zcode]
                                         state.searchFilter.projectIds = [proj.projectId]
-                                        state.performHybridSearch()
+                                        state.performHybridSearch(immediate: true)
                                     } label: {
                                         HStack {
                                             Text("\(proj.name) (\(proj.taskCount))")
@@ -2325,7 +2326,7 @@ struct SearchHitsColumnView: View {
                             let isSelected = state.searchFilter.speaker == sp
                             Button {
                                 state.searchFilter.speaker = sp
-                                state.performHybridSearch()
+                                state.performHybridSearch(immediate: true)
                             } label: {
                                 Label(sp.rawValue, systemImage: sp.systemImage)
                                     .font(.caption2.weight(isSelected ? .semibold : .regular))
@@ -2350,16 +2351,62 @@ struct SearchHitsColumnView: View {
                     .labelsHidden()
                     .controlSize(.small)
 
+                    Button {
+                        state.isSearchListExpanded.toggle()
+                    } label: {
+                        Image(systemName: state.isSearchListExpanded ? "arrow.right.and.left.square.fill" : "arrow.left.and.right.square")
+                            .font(.caption)
+                            .foregroundStyle(state.isSearchListExpanded ? Color.accentColor : .secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(state.isSearchListExpanded ? "Collapse search list width" : "Expand search list to show full titles & Saved Clip names")
+
+                    Button {
+                        state.activeSheet = .expandedSearchResults
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Open full-width search list sheet")
+
                     Menu {
-                        ForEach(SearchMatchMode.allCases) { mode in
+                        Section("Display") {
                             Button {
-                                state.searchFilter.mode = mode
-                                state.performHybridSearch()
+                                state.isSearchListExpanded.toggle()
                             } label: {
                                 HStack {
-                                    Text(mode.rawValue)
-                                    if state.searchFilter.mode == mode {
-                                        Image(systemName: "checkmark")
+                                    Text("Expand Search List Column")
+                                    if state.isSearchListExpanded { Image(systemName: "checkmark") }
+                                }
+                            }
+                            Button {
+                                state.showFullTitlesInSearchList.toggle()
+                            } label: {
+                                HStack {
+                                    Text("Wrap Full Titles (No Clipping)")
+                                    if state.showFullTitlesInSearchList { Image(systemName: "checkmark") }
+                                }
+                            }
+                            Button {
+                                state.activeSheet = .expandedSearchResults
+                            } label: {
+                                Label("Open Full-Width Search Sheet…", systemImage: "arrow.up.left.and.arrow.down.right")
+                            }
+                        }
+                        Divider()
+                        Section("Match Mode") {
+                            ForEach(SearchMatchMode.allCases) { mode in
+                                Button {
+                                    state.searchFilter.mode = mode
+                                    state.performHybridSearch(immediate: true)
+                                } label: {
+                                    HStack {
+                                        Text(mode.rawValue)
+                                        if state.searchFilter.mode == mode {
+                                            Image(systemName: "checkmark")
+                                        }
                                     }
                                 }
                             }
@@ -2370,7 +2417,7 @@ struct SearchHitsColumnView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help("Search match mode: \(state.searchFilter.mode.rawValue)")
+                    .help("Search display & match mode: \(state.searchFilter.mode.rawValue)")
                 }
                 .padding(.horizontal, 10)
             }
@@ -2498,6 +2545,9 @@ struct SearchHitsColumnView: View {
     private func searchHitRow(_ hit: SearchHit) -> some View {
         let isChecked = state.selectedSearchHitIds.contains(hit.id)
         let isPeeking = expandedContextHitId == hit.id
+        let isIndividuallyExpanded = expandedRowIds.contains(hit.id)
+        let showFull = state.isSearchListExpanded || state.showFullTitlesInSearchList || isIndividuallyExpanded
+        let matchedClips = state.clipsContaining(hit: hit)
 
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 7) {
@@ -2539,7 +2589,7 @@ struct SearchHitsColumnView: View {
                                 .background(domainTint.opacity(0.13))
                                 .foregroundStyle(domainTint)
                                 .clipShape(Capsule())
-                                .lineLimit(1)
+                                .lineLimit(showFull ? nil : 1)
                         }
 
                         Text(hit.matchSource.rawValue)
@@ -2557,34 +2607,116 @@ struct SearchHitsColumnView: View {
                     }
 
                     Text(hit.chatTitle)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(showFull ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: showFull)
+                        .help(hit.chatTitle)
+
+                    // Saved Clip membership pills ("Clipped in: <Clip Title>")
+                    if !matchedClips.isEmpty {
+                        if showFull {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(matchedClips) { clip in
+                                    Button {
+                                        state.selectSavedClip(clip.id)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "bookmark.fill")
+                                                .font(.system(size: 9))
+                                            Text("Clipped in: \(clip.title)")
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.purple.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.purple)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Open Saved Clip \"\(clip.title)\"")
+                                }
+                            }
+                        } else if let firstClip = matchedClips.first {
+                            HStack(spacing: 4) {
+                                Button {
+                                    state.selectSavedClip(firstClip.id)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "bookmark.fill")
+                                            .font(.system(size: 9))
+                                        Text(firstClip.title)
+                                            .lineLimit(1)
+                                    }
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(.purple)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Open Saved Clip \"\(firstClip.title)\"")
+
+                                if matchedClips.count > 1 {
+                                    Button("+\(matchedClips.count - 1) clip\(matchedClips.count - 1 == 1 ? "" : "s")") {
+                                        expandedRowIds.insert(hit.id)
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .buttonStyle(.borderless)
+                                    .foregroundStyle(.purple)
+                                }
+                            }
+                        }
+                    }
 
                     Text(hit.snippet)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .lineLimit(3)
+                        .lineLimit(showFull ? 6 : 3)
+                        .fixedSize(horizontal: false, vertical: showFull)
 
                     // Show attached files (photos / PDFs / docs) & whether text is transcribed
                     if !hit.turnAttachments.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) {
+                        if showFull {
+                            VStack(alignment: .leading, spacing: 3) {
                                 ForEach(hit.turnAttachments) { att in
                                     let hasText = !(att.extractedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                                    HStack(spacing: 3) {
+                                    HStack(spacing: 4) {
                                         Image(systemName: att.category == .image ? "photo" : "doc.richtext")
                                         Text(att.name)
-                                            .lineLimit(1)
+                                            .fixedSize(horizontal: false, vertical: true)
                                         if hasText {
                                             Image(systemName: "text.viewfinder")
                                                 .foregroundStyle(.green)
                                         }
                                     }
                                     .font(.caption2)
-                                    .padding(.horizontal, 5)
+                                    .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(Color.secondary.opacity(0.1))
                                     .clipShape(RoundedRectangle(cornerRadius: 4))
+                                }
+                            }
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 4) {
+                                    ForEach(hit.turnAttachments) { att in
+                                        let hasText = !(att.extractedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                                        HStack(spacing: 3) {
+                                            Image(systemName: att.category == .image ? "photo" : "doc.richtext")
+                                            Text(att.name)
+                                                .lineLimit(1)
+                                            if hasText {
+                                                Image(systemName: "text.viewfinder")
+                                                    .foregroundStyle(.green)
+                                            }
+                                        }
+                                        .font(.caption2)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.1))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    }
                                 }
                             }
                         }
@@ -2603,6 +2735,19 @@ struct SearchHitsColumnView: View {
                         }
                         .font(.caption2)
                         .buttonStyle(.borderless)
+
+                        if !(state.isSearchListExpanded || state.showFullTitlesInSearchList) {
+                            Button(isIndividuallyExpanded ? "Less" : "Full Title") {
+                                if isIndividuallyExpanded {
+                                    expandedRowIds.remove(hit.id)
+                                } else {
+                                    expandedRowIds.insert(hit.id)
+                                }
+                            }
+                            .font(.caption2)
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.secondary)
+                        }
 
                         if hit.isUserMessage, let nid = hit.nodeId {
                             Button(isPeeking ? "Hide Context" : "Peek Context") {
@@ -2643,6 +2788,375 @@ struct SearchHitsColumnView: View {
                 .stroke(isChecked ? Color.accentColor.opacity(0.5) : Color.secondary.opacity(0.15), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+// MARK: - Full-Width Expanded Search Results Sheet (Full Unclipped Titles + Saved Clip Badges)
+
+struct ExpandedSearchResultsSheet: View {
+    @Bindable var state: WorkspaceAppState
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var statusToast: String? = nil
+
+    private var selectedHits: [SearchHit] {
+        state.searchHits.filter { state.selectedSearchHitIds.contains($0.id) }
+    }
+
+    private var effectiveTargetHits: [SearchHit] {
+        selectedHits.isEmpty ? state.searchHits : selectedHits
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header with live search bar & domain/speaker filters
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Label("Expanded Search Results", systemImage: "magnifyingglass.circle.fill")
+                        .font(.title3.bold())
+                    Text("\(state.searchHits.count) item\(state.searchHits.count == 1 ? "" : "s") across \(state.displayedSessions.count) chat\(state.displayedSessions.count == 1 ? "" : "s")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Search keywords, meaning, ZCode projects, or text inside photos/PDFs…", text: $state.searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: state.searchQuery) { _, _ in
+                            state.performHybridSearch()
+                        }
+
+                    Picker("Match", selection: $state.searchFilter.mode) {
+                        ForEach(SearchMatchMode.allCases) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 150)
+                    .onChange(of: state.searchFilter.mode) { _, _ in
+                        state.performHybridSearch(immediate: true)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        let isAll = state.searchFilter.sourceKinds == nil && state.searchFilter.projectIds == nil
+                        Button {
+                            state.searchFilter.sourceKinds = nil
+                            state.searchFilter.projectIds = nil
+                            state.performHybridSearch(immediate: true)
+                        } label: {
+                            Label("All Vault", systemImage: "tray.full")
+                                .font(.caption2.weight(isAll ? .semibold : .regular))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(isAll ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08), in: Capsule())
+                                .foregroundStyle(isAll ? Color.accentColor : .secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        ForEach([(SessionSourceKind.zai, "Z.ai", "bubble.left.and.bubble.right", Color.accentColor),
+                                 (SessionSourceKind.gemini, "Gemini", "sparkles", Color.blue),
+                                 (SessionSourceKind.zcode, "ZCode", "hammer", Color.teal)], id: \.1) { kind, label, icon, tint in
+                            let sel = state.searchFilter.sourceKinds == [kind] && state.searchFilter.projectIds == nil
+                            Button {
+                                state.searchFilter.sourceKinds = [kind]
+                                state.searchFilter.projectIds = nil
+                                state.performHybridSearch(immediate: true)
+                            } label: {
+                                Label(label, systemImage: icon)
+                                    .font(.caption2.weight(sel ? .semibold : .regular))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(sel ? tint.opacity(0.18) : Color.secondary.opacity(0.08), in: Capsule())
+                                    .foregroundStyle(sel ? tint : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if !state.zcodeProjects.isEmpty {
+                            let activeProjName = state.searchFilter.projectIds?.first.flatMap { pid in
+                                state.zcodeProjects.first(where: { $0.projectId == pid })?.name
+                            }
+                            Menu {
+                                Button("All ZCode Projects") {
+                                    state.searchFilter.projectIds = nil
+                                    state.performHybridSearch(immediate: true)
+                                }
+                                Divider()
+                                ForEach(state.zcodeProjects) { proj in
+                                    Button("\(proj.name) (\(proj.taskCount))") {
+                                        state.searchFilter.sourceKinds = [.zcode]
+                                        state.searchFilter.projectIds = [proj.projectId]
+                                        state.performHybridSearch(immediate: true)
+                                    }
+                                }
+                            } label: {
+                                Label(activeProjName ?? "ZCode Project", systemImage: "folder.badge.gearshape")
+                                    .font(.caption2.weight(activeProjName != nil ? .semibold : .regular))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(activeProjName != nil ? Color.teal.opacity(0.18) : Color.secondary.opacity(0.08), in: Capsule())
+                                    .foregroundStyle(activeProjName != nil ? .teal : .secondary)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(SearchSpeakerFilter.allCases) { sp in
+                        let sel = state.searchFilter.speaker == sp
+                        Button {
+                            state.searchFilter.speaker = sp
+                            state.performHybridSearch(immediate: true)
+                        } label: {
+                            Label(sp.rawValue, systemImage: sp.systemImage)
+                                .font(.caption2.weight(sel ? .semibold : .regular))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(sel ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1))
+                                .foregroundStyle(sel ? Color.accentColor : .primary)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer()
+
+                    Toggle("Include attached files", isOn: $state.includeTurnAttachmentsOnClip)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                }
+            }
+            .padding(14)
+
+            Divider()
+
+            if state.searchHits.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Items",
+                    systemImage: "magnifyingglass",
+                    description: Text("Try a broader keyword, semantic phrase, or switch domain/speaker filters.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(state.searchHits) { hit in
+                            expandedHitCard(hit)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button(state.selectedSearchHitIds.count == state.searchHits.count && !state.searchHits.isEmpty ? "Clear Selection" : "Select All (\(state.searchHits.count))") {
+                    if state.selectedSearchHitIds.count == state.searchHits.count {
+                        state.selectedSearchHitIds.removeAll()
+                    } else {
+                        state.selectedSearchHitIds = Set(state.searchHits.map(\.id))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(state.searchHits.isEmpty)
+
+                if let toast = statusToast {
+                    Text(toast)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+
+                Spacer()
+
+                let targetCount = selectedHits.isEmpty ? "All \(state.searchHits.count)" : "\(selectedHits.count) Selected"
+                if !state.savedClips.isEmpty {
+                    Menu {
+                        ForEach(state.savedClips) { clip in
+                            Button("Add to \"\(clip.title)\"") {
+                                let added = state.appendSearchHitsToClip(
+                                    effectiveTargetHits,
+                                    clipId: clip.id,
+                                    includeTurnAttachments: state.includeTurnAttachmentsOnClip
+                                )
+                                statusToast = added > 0
+                                    ? "Added \(added) new item(s) to \"\(clip.title)\"."
+                                    : "All selected items are already in \"\(clip.title)\"."
+                            }
+                        }
+                    } label: {
+                        Label("Add to Clip", systemImage: "plus.circle")
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                    .disabled(state.searchHits.isEmpty)
+                }
+
+                Button {
+                    let targets = effectiveTargetHits
+                    let q = state.searchQuery
+                    let f = state.searchFilter
+                    dismiss()
+                    Task { @MainActor in
+                        state.activeSheet = .saveClipFromHits(targets, q, f)
+                    }
+                } label: {
+                    Label("Save \(targetCount) as Clip…", systemImage: "bookmark.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(state.searchHits.isEmpty)
+            }
+            .padding(12)
+            .background(.regularMaterial)
+        }
+        .frame(width: 920, height: 680)
+    }
+
+    @ViewBuilder
+    private func expandedHitCard(_ hit: SearchHit) -> some View {
+        let isChecked = state.selectedSearchHitIds.contains(hit.id)
+        let matchedClips = state.clipsContaining(hit: hit)
+
+        HStack(alignment: .top, spacing: 10) {
+            Button {
+                if isChecked { state.selectedSearchHitIds.remove(hit.id) }
+                else { state.selectedSearchHitIds.insert(hit.id) }
+            } label: {
+                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                    .font(.body)
+                    .foregroundStyle(isChecked ? Color.accentColor : .secondary)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    let speakerChip = hit.isAttachmentHit
+                        ? "File"
+                        : (hit.isZCodeMetaHit ? "Project / Checklist" : (hit.isUserMessage ? "You" : hit.speakerLabel))
+                    let speakerTint: Color = hit.isAttachmentHit ? .orange : (hit.isZCodeMetaHit ? .teal : (hit.isUserMessage ? .accentColor : .secondary))
+                    Text(speakerChip)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(speakerTint.opacity(0.18), in: Capsule())
+                        .foregroundStyle(speakerTint)
+
+                    if let badge = hit.domainBadgeLabel {
+                        let domainTint: Color = hit.sourceKind == .zcode ? .teal : (hit.sourceKind == .gemini ? .blue : .secondary)
+                        Text(badge)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(domainTint.opacity(0.14), in: Capsule())
+                            .foregroundStyle(domainTint)
+                    }
+
+                    Text(hit.matchSource.rawValue)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    Spacer()
+
+                    if let dt = hit.date {
+                        Text(dt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    Button("Open in Chat") {
+                        dismiss()
+                        Task { @MainActor in
+                            state.jumpToChat(
+                                chatId: hit.chatId,
+                                nodeId: hit.nodeId,
+                                autoSearchPhrase: state.searchQuery,
+                                matchMode: state.searchFilter.mode,
+                                highlightAttachmentId: hit.matchedAttachment?.id,
+                                originLabel: "Expanded Search"
+                            )
+                        }
+                    }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                Text(hit.chatTitle)
+                    .font(.callout.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !matchedClips.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(matchedClips) { clip in
+                            Button {
+                                dismiss()
+                                Task { @MainActor in
+                                    state.selectSavedClip(clip.id)
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.system(size: 9))
+                                    Text("Clipped in: \(clip.title)")
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(Color.purple.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.purple)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Text(hit.snippet)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !hit.turnAttachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(hit.turnAttachments) { att in
+                                let hasText = !(att.extractedText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                                HStack(spacing: 4) {
+                                    Image(systemName: att.category == .image ? "photo" : "doc.richtext")
+                                    Text(att.name)
+                                    if hasText {
+                                        Image(systemName: "text.viewfinder")
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(isChecked ? Color.accentColor.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(isChecked ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.16), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 }
 

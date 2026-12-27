@@ -18,7 +18,7 @@ struct RightInspectorView: View {
     @ViewState private var tagInput: String = ""
 
     private var activeSession: ChatSessionSummary? {
-        state.activeSessionId.flatMap { state.vault.fetchSession(id: $0) }
+        state.activeSession
     }
 
     var body: some View {
@@ -53,7 +53,7 @@ struct RightInspectorView: View {
     // MARK: Tab 1 — Per-Chat Attachments Manager (Online & Offline Tracking)
 
     private func filesPane(for session: ChatSessionSummary) -> some View {
-        let allAtts = state.vault.fetchAttachments(chatId: session.id)
+        let allAtts = state.currentAttachments
         let filtered = fileFilter == .all ? allAtts : allAtts.filter { $0.category == fileFilter }
         let missing = allAtts.filter { !$0.isAvailableOffline }
 

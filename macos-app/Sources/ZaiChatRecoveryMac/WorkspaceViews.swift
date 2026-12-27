@@ -46,6 +46,7 @@ enum ActiveModalSheet: Identifiable {
     case cherryPickWorkbench
     case saveClipFromHits([SearchHit], String, SearchFilter)
     case saveClipFromBasket
+    case expandedSearchResults
     case peerReview(PeerReviewTarget)
     case screenStudio(CaptureDestination)
     case cameraStudio(CaptureDestination)
@@ -64,6 +65,7 @@ enum ActiveModalSheet: Identifiable {
         case .cherryPickWorkbench: return "cherryPickWorkbench"
         case .saveClipFromHits(_, let q, _): return "saveClipFromHits-\(q)"
         case .saveClipFromBasket: return "saveClipFromBasket"
+        case .expandedSearchResults: return "expandedSearchResults"
         case .peerReview(let t): return "peerReview-\(t.id)"
         case .screenStudio(let d): return "screenStudio-\(d == .activeQueryComposer ? "q" : "b")"
         case .cameraStudio(let d): return "cameraStudio-\(d == .activeQueryComposer ? "q" : "b")"
@@ -122,9 +124,17 @@ final class WorkspaceAppState {
     var selectedSearchHitIds: Set<String> = []
     var searchResultsShowFoundItems: Bool = true
     var includeTurnAttachmentsOnClip: Bool = true
+    var isSearchListExpanded: Bool = UserDefaults.standard.bool(forKey: "isSearchListExpanded") {
+        didSet { UserDefaults.standard.set(isSearchListExpanded, forKey: "isSearchListExpanded") }
+    }
+    var showFullTitlesInSearchList: Bool = UserDefaults.standard.bool(forKey: "showFullTitlesInSearchList") {
+        didSet { UserDefaults.standard.set(showFullTitlesInSearchList, forKey: "showFullTitlesInSearchList") }
+    }
 
-    // Saved Clips
+    // Saved Clips & O(1) Clipped-Title Lookup Maps (zero SQLite work during search scrolling)
     var savedClips: [SavedClip] = []
+    var savedClipsByDedupKey: [String: [SavedClip]] = [:]
+    var savedClipsByChatId: [String: [SavedClip]] = [:]
     var activeWorkbenchClipId: String? = nil
 
     // Calendar Time Travel
@@ -134,6 +144,7 @@ final class WorkspaceAppState {
 
     // Active Conversation & Versioning State
     var allSessions: [ChatSessionSummary] = []
+    var sessionById: [String: ChatSessionSummary] = [:]
     var zcodeProjects: [ZCodeProjectSummary] = []
     var activeDaySet: Set<DateComponents> = []
     var accounts: [String] = []
@@ -141,10 +152,16 @@ final class WorkspaceAppState {
     var currentMessages: [MessageNode] = []
     var currentNodeDAG: [String: MessageNode] = [:]
     var currentRevisions: [ChatRevision] = []
+    var currentAttachments: [AttachmentRecord] = []
     var inspectedRevision: ChatRevision? = nil
     var showChangeDiffs: Bool = true
     var scrollToNodeId: String? = nil
     var branchFromNode: MessageNode? = nil
+    var isSearchingInFlight: Bool = false
+
+    var activeSession: ChatSessionSummary? {
+        activeSessionId.flatMap { sessionById[$0] }
+    }
 
     // In-Chat Keyword & Semantic Search + Auto-Search Jump Target (from Clips / Search / Provenance)
     var pendingJumpTarget: ChatJumpTarget? = nil
@@ -186,6 +203,7 @@ final class WorkspaceAppState {
     var syncStatusText: String = ""
     var syncProgressFraction: Double = 0
     private var syncTask: Task<Void, Never>? = nil
+    private var searchTask: Task<Void, Never>? = nil
     private var pendingPostSignInAction: (() async -> Void)? = nil
 
     // Follow-Up Composer & Cherry-Pick Basket
@@ -251,7 +269,7 @@ final class WorkspaceAppState {
                     self.syncStatusText = "Local ZCode projects & attachments are already up to date in Search."
                 }
                 if !self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    self.performHybridSearch()
+                    self.performHybridSearch(immediate: true)
                 }
             }
         }
@@ -259,9 +277,11 @@ final class WorkspaceAppState {
 
     func reloadVaultMetadata() {
         allSessions = vault.fetchAllSessions()
+        sessionById = Dictionary(uniqueKeysWithValues: allSessions.map { ($0.id, $0) })
         zcodeProjects = vault.fetchZCodeProjects()
         zcodeHasUnindexedChanges = ZCodeVaultManager.hasUnindexedLocalChanges(for: vault)
         savedClips = vault.fetchAllClips()
+        rebuildSavedClipLookupIndex()
         activeDaySet = vault.activeDays()
         accounts = vault.fetchAccounts()
         folders = vault.fetchFolders()
@@ -274,6 +294,72 @@ final class WorkspaceAppState {
 
     func reloadSavedClips() {
         savedClips = vault.fetchAllClips()
+        rebuildSavedClipLookupIndex()
+    }
+
+    /// Precomputes O(1) maps from item `dedupKey` and `chatId` to all `SavedClip`s containing them,
+    /// so every search result row can show its Saved Clip titles with zero SQLite queries while scrolling.
+    func rebuildSavedClipLookupIndex() {
+        var byKey: [String: [SavedClip]] = [:]
+        var byChat: [String: [SavedClip]] = [:]
+        var seenKeyClip = Set<String>()
+        var seenChatClip = Set<String>()
+
+        let sortedClips = savedClips.sorted { $0.updatedAtMs > $1.updatedAtMs }
+        for clip in sortedClips {
+            for item in clip.items {
+                let dKey = item.dedupKey
+                if seenKeyClip.insert("\(dKey)|\(clip.id)").inserted {
+                    byKey[dKey, default: []].append(clip)
+                }
+                if let sha = item.attachmentSha256, !sha.isEmpty {
+                    let sKey = "sha|\(sha)"
+                    if seenKeyClip.insert("\(sKey)|\(clip.id)").inserted {
+                        byKey[sKey, default: []].append(clip)
+                    }
+                }
+                if let cid = item.chatId, !cid.isEmpty {
+                    if seenChatClip.insert("\(cid)|\(clip.id)").inserted {
+                        byChat[cid, default: []].append(clip)
+                    }
+                }
+            }
+        }
+        savedClipsByDedupKey = byKey
+        savedClipsByChatId = byChat
+    }
+
+    /// Returns all Saved Clips that already contain this exact search hit (or chat for title hits), newest first.
+    func clipsContaining(hit: SearchHit) -> [SavedClip] {
+        var keys: [String] = []
+        if let att = hit.matchedAttachment {
+            keys.append("att|\(att.id)")
+            if let sha = att.sha256, !sha.isEmpty {
+                keys.append("sha|\(sha)")
+            }
+        } else if hit.isZCodeMetaHit {
+            keys.append("node|\(hit.chatId)|zcode_meta")
+        } else if let nid = hit.nodeId, !nid.isEmpty {
+            keys.append("node|\(hit.chatId)|\(nid)")
+        } else {
+            return savedClipsByChatId[hit.chatId] ?? []
+        }
+
+        var out: [SavedClip] = []
+        var seen = Set<String>()
+        for k in keys {
+            for clip in (savedClipsByDedupKey[k] ?? []) {
+                if seen.insert(clip.id).inserted {
+                    out.append(clip)
+                }
+            }
+        }
+        return out
+    }
+
+    /// Returns all Saved Clips containing at least one excerpt or attachment from `chatId`.
+    func clipsContaining(chatId: String) -> [SavedClip] {
+        savedClipsByChatId[chatId] ?? []
     }
 
     func selectSession(_ chatId: String?, jumpToNode: String? = nil, revision: ChatRevision? = nil) {
@@ -302,6 +388,7 @@ final class WorkspaceAppState {
             currentMessages = []
             currentNodeDAG = [:]
             currentRevisions = []
+            currentAttachments = []
             inspectedRevision = nil
             inChatMatches = []
             focusedJumpNodeId = nil
@@ -435,11 +522,15 @@ final class WorkspaceAppState {
     }
 
     func reloadActiveConversation(chatId: String, overrideRevision: ChatRevision? = nil) {
+        if sessionById[chatId] == nil, let fetched = vault.fetchSession(id: chatId) {
+            sessionById[chatId] = fetched
+        }
         currentRevisions = vault.fetchRevisions(chatId: chatId)
         let revToLoad = overrideRevision ?? inspectedRevision
         let thread = vault.fetchConversationThread(chatId: chatId, revision: revToLoad)
         currentMessages = thread.messages
         currentNodeDAG = thread.allNodes
+        currentAttachments = vault.fetchAttachments(chatId: chatId)
     }
 
     // MARK: Filtered & Time-Traveled Session List
@@ -491,9 +582,13 @@ final class WorkspaceAppState {
         return base
     }
 
-    func performHybridSearch() {
+    func performHybridSearch(immediate: Bool = false) {
+        searchTask?.cancel()
+        searchTask = nil
+
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
+            isSearchingInFlight = false
             searchResults = []
             searchHits = []
             selectedSearchHitIds.removeAll()
@@ -501,17 +596,25 @@ final class WorkspaceAppState {
         }
         let vaultRef = vault
         let activeFilter = searchFilter
-        Task.detached(priority: .userInitiated) {
-            let hits = vaultRef.searchHits(query: q, filter: activeFilter)
-            let results = vaultRef.search(query: q, filter: activeFilter)
-            await MainActor.run {
-                if self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q,
-                   self.searchFilter == activeFilter {
-                    self.searchHits = hits
-                    self.searchResults = results
-                    let validIds = Set(hits.map(\.id))
-                    self.selectedSearchHitIds = self.selectedSearchHitIds.intersection(validIds)
-                }
+        isSearchingInFlight = true
+        searchTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                if Task.isCancelled { return }
+            }
+            let (hits, results) = await Task.detached(priority: .userInitiated) { () -> ([SearchHit], [SearchResultItem]) in
+                let foundHits = vaultRef.searchHits(query: q, filter: activeFilter)
+                let summarized = VaultStore.summarizeSearchResults(from: foundHits)
+                return (foundHits, summarized)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            if self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == q,
+               self.searchFilter == activeFilter {
+                self.searchHits = hits
+                self.searchResults = results
+                let validIds = Set(hits.map(\.id))
+                self.selectedSearchHitIds = self.selectedSearchHitIds.intersection(validIds)
+                self.isSearchingInFlight = false
             }
         }
     }
@@ -927,7 +1030,7 @@ final class WorkspaceAppState {
         case .searchVault(let query):
             sidebarSelection = .allChats
             searchQuery = query
-            performHybridSearch()
+            performHybridSearch(immediate: true)
             lastConciergeBanner = "Searched Vault for \"\(query)\""
 
         case .travelToDate(let date, let label, let mode):
@@ -980,7 +1083,7 @@ final class WorkspaceAppState {
                 lastConciergeBanner = "Opened \"\(hit.title)\""
             } else {
                 searchQuery = query
-                performHybridSearch()
+                performHybridSearch(immediate: true)
                 lastConciergeBanner = "Searched for \"\(query)\""
             }
 
@@ -1056,7 +1159,7 @@ final class WorkspaceAppState {
         guard let snap = conciergeUndoStack.popLast() else { return }
         sidebarSelection = snap.sidebarSelection
         searchQuery = snap.searchQuery
-        performHybridSearch()
+        performHybridSearch(immediate: true)
         timeTravelMode = snap.timeTravelMode
         timeTravelDate = snap.timeTravelDate
         cherryPickBasket = snap.cherryPickBasket
@@ -1380,7 +1483,11 @@ struct RootWorkspaceView: View {
                 .navigationSplitViewColumnWidth(min: 242, ideal: 266, max: 320)
         } content: {
             middleColumn
-                .navigationSplitViewColumnWidth(min: 280, ideal: 330, max: 440)
+                .navigationSplitViewColumnWidth(
+                    min: state.isSearchListExpanded ? 440 : 280,
+                    ideal: state.isSearchListExpanded ? 580 : 330,
+                    max: state.isSearchListExpanded ? 780 : 440
+                )
         } detail: {
             detailColumn
         }
@@ -1405,6 +1512,8 @@ struct RootWorkspaceView: View {
                 SaveClipSheet(state: state, source: .searchHits(hits: hits, query: q, filter: filter))
             case .saveClipFromBasket:
                 SaveClipSheet(state: state, source: .cherryPickBasket)
+            case .expandedSearchResults:
+                ExpandedSearchResultsSheet(state: state)
             case .peerReview(let target):
                 PeerReviewSheet(state: state, target: target)
             case .screenStudio(let dest):
@@ -1645,7 +1754,7 @@ struct RootWorkspaceView: View {
         } else {
             VStack(spacing: 0) {
                 if isSearching {
-                    // Quick switcher back to Found Items & speaker filter while browsing Chats
+                    // Quick switcher back to Found Items + Expand Search List controls while browsing Chats
                     HStack(spacing: 6) {
                         Picker("View", selection: $state.searchResultsShowFoundItems) {
                             Text("Found Items (\(state.searchHits.count))").tag(true)
@@ -1654,6 +1763,26 @@ struct RootWorkspaceView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .controlSize(.small)
+
+                        Button {
+                            state.isSearchListExpanded.toggle()
+                        } label: {
+                            Image(systemName: state.isSearchListExpanded ? "arrow.right.and.left.square.fill" : "arrow.left.and.right.square")
+                                .font(.caption)
+                                .foregroundStyle(state.isSearchListExpanded ? Color.accentColor : .secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(state.isSearchListExpanded ? "Collapse search list width" : "Expand search list to show full titles & Saved Clip names")
+
+                        Button {
+                            state.activeSheet = .expandedSearchResults
+                        } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Open full-width search list sheet")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -1714,12 +1843,18 @@ struct RootWorkspaceView: View {
                     }
                 } else {
                     let searchLookup = Dictionary(uniqueKeysWithValues: state.searchResults.map { ($0.chatId, $0) })
+                    let unwrapTitles = state.isSearchListExpanded || state.showFullTitlesInSearchList
                     List(selection: $state.selectedSessionIds) {
                         ForEach(state.displayedSessions) { session in
                             SessionRowView(
                                 session: session,
                                 searchHit: searchLookup[session.id],
-                                scale: state.textScaleMultiplier
+                                scale: state.textScaleMultiplier,
+                                expandTitles: unwrapTitles,
+                                clippedIn: (isSearching || unwrapTitles) ? state.clipsContaining(chatId: session.id) : [],
+                                onOpenClip: { clipId in
+                                    state.selectSavedClip(clipId)
+                                }
                             )
                             .tag(session.id)
                             .contextMenu {
@@ -1799,7 +1934,7 @@ struct RootWorkspaceView: View {
             SavedClipDetailView(state: state, clipId: clipId)
         } else if state.allSessions.isEmpty {
             FirstLaunchWelcomeView(state: state)
-        } else if let chatId = state.activeSessionId, let session = state.vault.fetchSession(id: chatId) {
+        } else if let session = state.activeSession {
             ConversationCanvasView(state: state, session: session)
         } else {
             ContentUnavailableView("Select a Conversation", systemImage: "bubble.left.and.text.bubble.right",
@@ -1926,6 +2061,9 @@ private struct SessionRowView: View {
     let session: ChatSessionSummary
     let searchHit: SearchResultItem?
     let scale: Double
+    var expandTitles: Bool = false
+    var clippedIn: [SavedClip] = []
+    var onOpenClip: ((String) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1937,7 +2075,9 @@ private struct SessionRowView: View {
                 }
                 Text(session.title)
                     .font(.system(size: 13.5 * scale, weight: .semibold))
-                    .lineLimit(1)
+                    .lineLimit(expandTitles ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: expandTitles)
+                    .help(session.title)
                 Spacer(minLength: 4)
                 if session.updatedAtMs > 0 {
                     Text(session.updatedDate, style: .date)
@@ -1947,7 +2087,7 @@ private struct SessionRowView: View {
             }
 
             if let hit = searchHit {
-                HStack(spacing: 5) {
+                HStack(alignment: .top, spacing: 5) {
                     Text(hit.matchSource.rawValue)
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 5)
@@ -1957,7 +2097,60 @@ private struct SessionRowView: View {
                     Text(hit.snippet)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(expandTitles ? 3 : 1)
+                }
+            }
+
+            if !clippedIn.isEmpty {
+                if expandTitles {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(clippedIn) { clip in
+                            Button {
+                                onOpenClip?(clip.id)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.system(size: 9))
+                                    Text("Clipped in: \(clip.title)")
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.purple.opacity(0.13), in: Capsule())
+                                .foregroundStyle(.purple)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open Saved Clip \"\(clip.title)\"")
+                        }
+                    }
+                } else if let first = clippedIn.first {
+                    HStack(spacing: 4) {
+                        Button {
+                            onOpenClip?(first.id)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "bookmark.fill")
+                                    .font(.system(size: 9))
+                                Text(first.title)
+                                    .lineLimit(1)
+                            }
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.purple.opacity(0.13), in: Capsule())
+                            .foregroundStyle(.purple)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open Saved Clip \"\(first.title)\"")
+
+                        if clippedIn.count > 1 {
+                            Text("+\(clippedIn.count - 1)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.purple)
+                        }
+                    }
                 }
             }
 
@@ -2216,7 +2409,7 @@ private struct TimeTravelCalendarPopover: View {
                 }
                 .buttonStyle(.borderedProminent)
                 Spacer()
-                let activeCount = state.vault.activeDays().count
+                let activeCount = state.activeDaySet.count
                 Text("\(activeCount) active day\(activeCount == 1 ? "" : "s") indexed")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -2242,7 +2435,7 @@ private struct ConversationCanvasView: View {
 
     private var diffBadges: [String: TurnDiffBadge] {
         guard let rev = activeRevisionForDiff else { return [:] }
-        return state.vault.diffBadges(for: session.id, revision: rev, allNodes: state.currentNodeDAG)
+        return VaultStore.computeDiffBadges(revision: rev, revisions: state.currentRevisions, allNodes: state.currentNodeDAG)
     }
 
     private var providerContributors: [(name: String, count: Int)] {
@@ -3089,7 +3282,7 @@ private struct InlineAttachmentCard: View {
     @ViewState private var isPlayingAudio = false
 
     private var fileURL: URL? {
-        let snap = state.vault.fetchSession(id: attachment.chatId)?.latestSnapshotFolder
+        let snap = state.sessionById[attachment.chatId]?.latestSnapshotFolder
         return attachment.resolvedFileURL(backupRoot: state.vault.backupRootURL, snapshotFolder: snap)
     }
 

@@ -202,10 +202,22 @@ enum LocalSemanticEmbedder {
 // MARK: - VaultStore
 
 final class VaultStore: @unchecked Sendable {
+    private struct CachedEmbeddingRow {
+        let chunkId: String
+        let chatId: String
+        let nodeId: String?
+        let timestampMs: Int64
+        let snippet: String
+        let upperRole: String
+        let dim: Int
+        let vector: [Float]
+    }
+
     let dbURL: URL
     let backupRootURL: URL
     private let queue = DispatchQueue(label: "org.dpark.zai-chat-recovery.vault", qos: .userInitiated)
     private var db: OpaquePointer?
+    private var embeddingCache: [CachedEmbeddingRow]? = nil
 
     static var defaultBackupRootURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -1132,10 +1144,13 @@ final class VaultStore: @unchecked Sendable {
         }
     }
 
-    /// Computes visual diff badges comparing `revision` against the immediately older revision.
-    func diffBadges(for chatId: String, revision: ChatRevision, allNodes: [String: MessageNode]) -> [String: TurnDiffBadge] {
-        let revs = fetchRevisions(chatId: chatId)
-        guard let idx = revs.firstIndex(where: { $0.id == revision.id }) else { return [:] }
+    /// Pure in-memory visual diff badge computation using already-loaded revisions & DAG nodes (zero SQLite lock).
+    static func computeDiffBadges(
+        revision: ChatRevision,
+        revisions: [ChatRevision],
+        allNodes: [String: MessageNode]
+    ) -> [String: TurnDiffBadge] {
+        guard let idx = revisions.firstIndex(where: { $0.id == revision.id }) else { return [:] }
         var out: [String: TurnDiffBadge] = [:]
 
         // Populate sibling `< 2 of 3 >` indicators from the DAG
@@ -1147,8 +1162,8 @@ final class VaultStore: @unchecked Sendable {
         }
 
         // Overlay revision-to-revision additions & edits
-        if idx + 1 < revs.count {
-            let older = revs[idx + 1]
+        if idx + 1 < revisions.count {
+            let older = revisions[idx + 1]
             let olderSet = Set(older.activeNodeIds)
             let editedMap = Dictionary(
                 revision.events.compactMap { e -> (String, String)? in
@@ -1166,6 +1181,11 @@ final class VaultStore: @unchecked Sendable {
             }
         }
         return out
+    }
+
+    /// Computes visual diff badges comparing `revision` against the immediately older revision.
+    func diffBadges(for chatId: String, revision: ChatRevision, allNodes: [String: MessageNode]) -> [String: TurnDiffBadge] {
+        Self.computeDiffBadges(revision: revision, revisions: fetchRevisions(chatId: chatId), allNodes: allNodes)
     }
 
     // MARK: - Calendar Time Travel ("On This Day" + "Vault State As Of Day")
@@ -1348,23 +1368,79 @@ final class VaultStore: @unchecked Sendable {
 
     // MARK: - Unified Hybrid Search (SQLite FTS5 Keyword + NLEmbedding/Accelerate Semantic RRF)
 
+    private func loadEmbeddingCacheLocked() -> [CachedEmbeddingRow] {
+        if let cached = embeddingCache { return cached }
+        var rows: [CachedEmbeddingRow] = []
+        var stmt: OpaquePointer?
+        let sql = "SELECT chunk_id, chat_id, node_id, timestamp_ms, snippet, dim, vector, role FROM message_embeddings;"
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let dim = Int(sqlite3_column_int(stmt, 5))
+                let byteCount = Int(sqlite3_column_bytes(stmt, 6))
+                guard dim > 0, byteCount == dim * MemoryLayout<Float>.size,
+                      let rawPtr = sqlite3_column_blob(stmt, 6) else { continue }
+                let floatPtr = rawPtr.assumingMemoryBound(to: Float.self)
+                let vec = Array(UnsafeBufferPointer(start: floatPtr, count: dim))
+                let chunkId = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+                let cid = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
+                let rawNid = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
+                let nid = (rawNid?.isEmpty == false) ? rawNid : nil
+                let ts = sqlite3_column_int64(stmt, 3)
+                let snip = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
+                let role = sqlite3_column_text(stmt, 7).map { String(cString: $0) } ?? ""
+                rows.append(CachedEmbeddingRow(
+                    chunkId: chunkId, chatId: cid, nodeId: nid, timestampMs: ts,
+                    snippet: snip, upperRole: role.uppercased(), dim: dim, vector: vec
+                ))
+            }
+        }
+        sqlite3_finalize(stmt)
+        embeddingCache = rows
+        return rows
+    }
+
     /// Returns message-level and attachment-level hybrid search hits (without collapsing to 1 per chat),
     /// filtered by speaker (`What I Said`, `My Words + Files`, `AI Replies`, `Files & OCR`), match mode,
     /// date range, and source.
+    ///
+    /// Lock-minimal 4-phase design so typing in the search bar never stalls the Main Thread:
+    ///   A. Run `NLEmbedding` neural inference outside `queue.sync` (skipped for 1–2 Latin chars in hybrid mode).
+    ///   B. Short `queue.sync` for FTS5 `MATCH` + in-memory semantic vector cache snapshot.
+    ///   C. Pure-memory Accelerate `vDSP_dotpr` cosine scan completely outside `queue.sync`.
+    ///   D. Short `queue.sync` hydrating ONLY matched `node_id`s & attachments for matched chats.
     func searchHits(query: String, filter: SearchFilter = SearchFilter()) -> [SearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        return queue.sync { () -> [SearchHit] in
-            struct RawKWHit {
-                let chatId: String
-                let nodeId: String?
-                let kind: String      // "title" | "message" | "attachment"
-                let ftsTitle: String  // attachment name when kind == "attachment"
-                let snippet: String
-            }
-            var keywordHits: [RawKWHit] = []
-            if filter.mode != .semanticOnly, let ftsQuery = Self.makeSafeFTSQuery(trimmed) {
+        struct RawKWHit {
+            let chatId: String
+            let nodeId: String?
+            let kind: String      // "title" | "zcode_meta" | "message" | "attachment"
+            let ftsTitle: String  // attachment name when kind == "attachment"
+            let snippet: String
+        }
+        struct RawSemHit {
+            let chunkId: String
+            let chatId: String
+            let nodeId: String?
+            let kind: String      // "title" | "zcode_meta" | "message" | "attachment"
+            let attachmentIdHint: String?
+            let snippet: String
+            let similarity: Float
+            let ts: Int64
+        }
+
+        // Phase A (NO SQLite lock): compute query embedding only when semantic search is active & query is meaningful
+        let hasCJK = trimmed.unicodeScalars.contains { $0.value >= 0x2E80 }
+        let shouldRunSemantic = (filter.mode == .semanticOnly)
+            || (filter.mode == .hybrid && (trimmed.count >= 3 || hasCJK))
+        let qVec: [Float]? = shouldRunSemantic ? LocalSemanticEmbedder.embed(trimmed) : nil
+        let ftsQuery: String? = (filter.mode != .semanticOnly) ? Self.makeSafeFTSQuery(trimmed) : nil
+
+        // Phase B (Brief SQLite lock #1): FTS5 MATCH + snapshot of cached semantic embeddings
+        let (keywordHits, cachedEmbeddings): ([RawKWHit], [CachedEmbeddingRow]) = queue.sync {
+            var kwHits: [RawKWHit] = []
+            if let ftsQuery {
                 var stmt: OpaquePointer?
                 let sql = """
                     SELECT chat_id, node_id, source_kind, title, snippet(messages_fts, 4, '', '', ' … ', 22), bm25(messages_fts, 5.0, 1.0) AS rank
@@ -1383,146 +1459,66 @@ final class VaultStore: @unchecked Sendable {
                         let titleCol = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? ""
                         let snip = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
                         if !cid.isEmpty {
-                            keywordHits.append(RawKWHit(chatId: cid, nodeId: nid, kind: kind, ftsTitle: titleCol, snippet: snip))
+                            kwHits.append(RawKWHit(chatId: cid, nodeId: nid, kind: kind, ftsTitle: titleCol, snippet: snip))
                         }
                     }
                 }
                 sqlite3_finalize(stmt)
             }
+            let embSnapshot: [CachedEmbeddingRow] = (qVec != nil) ? loadEmbeddingCacheLocked() : []
+            return (kwHits, embSnapshot)
+        }
 
-            // 2. Semantic Search via Apple NaturalLanguage + Accelerate vDSP SIMD
-            struct RawSemHit {
-                let chunkId: String
-                let chatId: String
-                let nodeId: String?
-                let kind: String      // "title" | "message" | "attachment"
-                let attachmentIdHint: String?
-                let snippet: String
-                let similarity: Float
-                let ts: Int64
-                let storedRole: String
-            }
-            var semanticHits: [RawSemHit] = []
-            if filter.mode != .keywordOnly, let qVec = LocalSemanticEmbedder.embed(trimmed) {
-                var stmt: OpaquePointer?
-                let sql = "SELECT chunk_id, chat_id, node_id, timestamp_ms, snippet, dim, vector, role FROM message_embeddings WHERE dim = ?;"
-                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                    sqlite3_bind_int(stmt, 1, Int32(qVec.count))
-                    while sqlite3_step(stmt) == SQLITE_ROW {
-                        let storedRole = sqlite3_column_text(stmt, 7).map { String(cString: $0) } ?? ""
-                        // Fast pre-filter when role is already recorded on the embedding row
-                        if !storedRole.isEmpty {
-                            let upperRole = storedRole.uppercased()
-                            switch filter.speaker {
-                            case .userOnly where !upperRole.contains("USER"):
-                                continue
-                            case .assistantOnly where !upperRole.contains("ASSISTANT"):
-                                continue
-                            case .attachmentsOnly where upperRole != "ATTACHMENT":
-                                continue
-                            case .userAndFiles where !upperRole.contains("USER") && upperRole != "ATTACHMENT" && upperRole != "ZCODE_META":
-                                continue
-                            default:
-                                break
-                            }
-                        }
-
-                        let byteCount = Int(sqlite3_column_bytes(stmt, 6))
-                        guard byteCount == qVec.count * MemoryLayout<Float>.size,
-                              let rawPtr = sqlite3_column_blob(stmt, 6) else { continue }
-                        let floatPtr = rawPtr.assumingMemoryBound(to: Float.self)
-                        let buf = UnsafeBufferPointer(start: floatPtr, count: qVec.count)
-                        let sim = LocalSemanticEmbedder.cosineSimilarity(qVec, buf)
-                        if sim >= 0.34 {
-                            let chunkId = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
-                            let cid = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? ""
-                            let rawNid = sqlite3_column_text(stmt, 2).map { String(cString: $0) }
-                            let nid = (rawNid?.isEmpty == false) ? rawNid : nil
-                            let ts = sqlite3_column_int64(stmt, 3)
-                            let snip = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
-
-                            let kind: String
-                            var attIdHint: String? = nil
-                            if chunkId.hasSuffix("|title") {
-                                kind = "title"
-                            } else if chunkId.hasSuffix("|zcode_meta") {
-                                kind = "zcode_meta"
-                            } else if let range = chunkId.range(of: "|att|") {
-                                kind = "attachment"
-                                attIdHint = String(chunkId[range.upperBound...])
-                            } else {
-                                kind = "message"
-                            }
-                            semanticHits.append(RawSemHit(
-                                chunkId: chunkId, chatId: cid, nodeId: nid, kind: kind,
-                                attachmentIdHint: attIdHint, snippet: snip, similarity: sim, ts: ts, storedRole: storedRole
-                            ))
-                        }
+        // Phase C (NO SQLite lock): Pure-memory SIMD cosine scan via Apple Accelerate vDSP
+        var semanticHits: [RawSemHit] = []
+        if let qVec, !cachedEmbeddings.isEmpty {
+            let qDim = qVec.count
+            for row in cachedEmbeddings {
+                guard row.dim == qDim else { continue }
+                if !row.upperRole.isEmpty {
+                    switch filter.speaker {
+                    case .userOnly where !row.upperRole.contains("USER"):
+                        continue
+                    case .assistantOnly where !row.upperRole.contains("ASSISTANT"):
+                        continue
+                    case .attachmentsOnly where row.upperRole != "ATTACHMENT":
+                        continue
+                    case .userAndFiles where !row.upperRole.contains("USER") && row.upperRole != "ATTACHMENT" && row.upperRole != "ZCODE_META":
+                        continue
+                    default:
+                        break
                     }
                 }
-                sqlite3_finalize(stmt)
-                semanticHits.sort { $0.similarity > $1.similarity }
-                if semanticHits.count > 160 { semanticHits = Array(semanticHits.prefix(160)) }
-            }
-
-            // 3. Reciprocal Rank Fusion (RRF) at hit granularity (chatId + nodeId + kind + optional attachment discriminator)
-            struct HitAgg {
-                let key: String
-                let chatId: String
-                let nodeId: String?
-                let kind: String
-                var ftsTitle: String = ""
-                var attachmentIdHint: String? = nil
-                var rrfScore: Double = 0
-                var snippet: String = ""
-                var hasKeyword = false
-                var hasSemantic = false
-                var matchedDateMs: Int64 = 0
-            }
-            var fused: [String: HitAgg] = [:]
-
-            var kwRank = 0
-            var seenKwKeys = Set<String>()
-            for hit in keywordHits {
-                let disc = hit.kind == "attachment" ? "|\(hit.ftsTitle)" : ""
-                let key = "\(hit.chatId)|\(hit.nodeId ?? "")|\(hit.kind)\(disc)"
-                guard seenKwKeys.insert(key).inserted else { continue }
-                kwRank += 1
-                var agg = fused[key] ?? HitAgg(key: key, chatId: hit.chatId, nodeId: hit.nodeId, kind: hit.kind)
-                agg.rrfScore += 1.0 / Double(50 + kwRank)
-                agg.hasKeyword = true
-                agg.ftsTitle = hit.ftsTitle
-                agg.snippet = hit.snippet.replacingOccurrences(of: "\n", with: " ")
-                fused[key] = agg
-            }
-
-            var semRank = 0
-            var seenSemKeys = Set<String>()
-            for hit in semanticHits {
-                let disc: String = {
-                    if hit.kind == "attachment" {
-                        if let aid = hit.attachmentIdHint, let att = try? fetchAttachmentByIdLocked(aid) {
-                            return "|\(att.name)"
-                        }
-                        return "|\(hit.chunkId)"
+                let sim: Float = row.vector.withUnsafeBufferPointer { buf in
+                    LocalSemanticEmbedder.cosineSimilarity(qVec, buf)
+                }
+                if sim >= 0.34 {
+                    let kind: String
+                    var attIdHint: String? = nil
+                    if row.chunkId.hasSuffix("|title") {
+                        kind = "title"
+                    } else if row.chunkId.hasSuffix("|zcode_meta") {
+                        kind = "zcode_meta"
+                    } else if let range = row.chunkId.range(of: "|att|") {
+                        kind = "attachment"
+                        attIdHint = String(row.chunkId[range.upperBound...])
+                    } else {
+                        kind = "message"
                     }
-                    return ""
-                }()
-                let key = "\(hit.chatId)|\(hit.nodeId ?? "")|\(hit.kind)\(disc)"
-                guard seenSemKeys.insert(key).inserted else { continue }
-                semRank += 1
-                var agg = fused[key] ?? HitAgg(key: key, chatId: hit.chatId, nodeId: hit.nodeId, kind: hit.kind)
-                agg.rrfScore += (1.0 / Double(55 + semRank)) * Double(max(0.5, hit.similarity))
-                agg.hasSemantic = true
-                if agg.attachmentIdHint == nil { agg.attachmentIdHint = hit.attachmentIdHint }
-                if agg.snippet.isEmpty { agg.snippet = hit.snippet }
-                if agg.matchedDateMs == 0 && hit.ts > 0 { agg.matchedDateMs = hit.ts }
-                fused[key] = agg
+                    semanticHits.append(RawSemHit(
+                        chunkId: row.chunkId, chatId: row.chatId, nodeId: row.nodeId, kind: kind,
+                        attachmentIdHint: attIdHint, snippet: row.snippet, similarity: sim, ts: row.timestampMs
+                    ))
+                }
             }
+            semanticHits.sort { $0.similarity > $1.similarity }
+            if semanticHits.count > 160 { semanticHits = Array(semanticHits.prefix(160)) }
+        }
 
-            guard !fused.isEmpty else { return [] }
+        guard !keywordHits.isEmpty || !semanticHits.isEmpty else { return [] }
 
-            // 4. Hydrate sessions, ZCode project names, message nodes, and attachments for matched chats only
+        // Phase D (Brief SQLite lock #2): Filter allowed sessions, hydrate ONLY matched nodes & attachments, fuse RRF
+        return queue.sync { () -> [SearchHit] in
             let sessions = fetchAllSessionsUnlocked(account: filter.account)
             let projectNamesById = fetchZCodeProjectNameMapLocked()
             let allowedSessionsById: [String: ChatSessionSummary] = {
@@ -1543,15 +1539,92 @@ final class VaultStore: @unchecked Sendable {
                 return map
             }()
 
-            let matchedChatIds = Set(fused.values.map(\.chatId)).intersection(allowedSessionsById.keys)
+            var candidateChatIds = Set<String>()
+            var matchedNodeIdsByChat: [String: Set<String>] = [:]
+            for h in keywordHits where allowedSessionsById[h.chatId] != nil {
+                candidateChatIds.insert(h.chatId)
+                if let nid = h.nodeId, !nid.isEmpty {
+                    matchedNodeIdsByChat[h.chatId, default: []].insert(nid)
+                }
+            }
+            for h in semanticHits where allowedSessionsById[h.chatId] != nil {
+                candidateChatIds.insert(h.chatId)
+                if let nid = h.nodeId, !nid.isEmpty {
+                    matchedNodeIdsByChat[h.chatId, default: []].insert(nid)
+                }
+            }
+            guard !candidateChatIds.isEmpty else { return [] }
+
             var nodesByChat: [String: [String: MessageNode]] = [:]
             var attsByChat: [String: [AttachmentRecord]] = [:]
-            for cid in matchedChatIds {
-                nodesByChat[cid] = (try? fetchNodeMapLocked(chatId: cid)) ?? [:]
-                attsByChat[cid] = (try? fetchAttachmentsLocked(chatId: cid)) ?? []
+            var attNameById: [String: String] = [:]
+            for cid in candidateChatIds {
+                if let nids = matchedNodeIdsByChat[cid], !nids.isEmpty {
+                    nodesByChat[cid] = (try? fetchNodesByIdsLocked(chatId: cid, nodeIds: nids)) ?? [:]
+                }
+                let atts = (try? fetchAttachmentsLocked(chatId: cid)) ?? []
+                attsByChat[cid] = atts
+                for a in atts { attNameById[a.id] = a.name }
             }
 
-            // 5. Build rich SearchHit values and apply speaker + date range filters
+            // Reciprocal Rank Fusion (RRF) at hit granularity
+            struct HitAgg {
+                let key: String
+                let chatId: String
+                let nodeId: String?
+                let kind: String
+                var ftsTitle: String = ""
+                var attachmentIdHint: String? = nil
+                var rrfScore: Double = 0
+                var snippet: String = ""
+                var hasKeyword = false
+                var hasSemantic = false
+                var matchedDateMs: Int64 = 0
+            }
+            var fused: [String: HitAgg] = [:]
+
+            var kwRank = 0
+            var seenKwKeys = Set<String>()
+            for hit in keywordHits where allowedSessionsById[hit.chatId] != nil {
+                let disc = hit.kind == "attachment" ? "|\(hit.ftsTitle)" : ""
+                let key = "\(hit.chatId)|\(hit.nodeId ?? "")|\(hit.kind)\(disc)"
+                guard seenKwKeys.insert(key).inserted else { continue }
+                kwRank += 1
+                var agg = fused[key] ?? HitAgg(key: key, chatId: hit.chatId, nodeId: hit.nodeId, kind: hit.kind)
+                agg.rrfScore += 1.0 / Double(50 + kwRank)
+                agg.hasKeyword = true
+                agg.ftsTitle = hit.ftsTitle
+                agg.snippet = hit.snippet.replacingOccurrences(of: "\n", with: " ")
+                fused[key] = agg
+            }
+
+            var semRank = 0
+            var seenSemKeys = Set<String>()
+            for hit in semanticHits where allowedSessionsById[hit.chatId] != nil {
+                let disc: String = {
+                    if hit.kind == "attachment" {
+                        if let aid = hit.attachmentIdHint, let name = attNameById[aid] {
+                            return "|\(name)"
+                        }
+                        return "|\(hit.chunkId)"
+                    }
+                    return ""
+                }()
+                let key = "\(hit.chatId)|\(hit.nodeId ?? "")|\(hit.kind)\(disc)"
+                guard seenSemKeys.insert(key).inserted else { continue }
+                semRank += 1
+                var agg = fused[key] ?? HitAgg(key: key, chatId: hit.chatId, nodeId: hit.nodeId, kind: hit.kind)
+                agg.rrfScore += (1.0 / Double(55 + semRank)) * Double(max(0.5, hit.similarity))
+                agg.hasSemantic = true
+                if agg.attachmentIdHint == nil { agg.attachmentIdHint = hit.attachmentIdHint }
+                if agg.snippet.isEmpty { agg.snippet = hit.snippet }
+                if agg.matchedDateMs == 0 && hit.ts > 0 { agg.matchedDateMs = hit.ts }
+                fused[key] = agg
+            }
+
+            guard !fused.isEmpty else { return [] }
+
+            // Build rich SearchHit values and apply speaker + date range filters
             var out: [SearchHit] = []
             for agg in fused.values {
                 guard let session = allowedSessionsById[agg.chatId] else { continue }
@@ -1713,26 +1786,9 @@ final class VaultStore: @unchecked Sendable {
         }
     }
 
-    /// Fetches the immediate parent and first reply around a matched turn so users can peek context on short "What I said" hits.
-    func fetchTurnContext(chatId: String, nodeId: String) -> (parent: MessageNode?, node: MessageNode?, firstReply: MessageNode?) {
-        queue.sync {
-            let map = (try? fetchNodeMapLocked(chatId: chatId)) ?? [:]
-            guard let node = map[nodeId] else { return (nil, nil, nil) }
-            let parent = node.parentId.flatMap { map[$0] }
-            let reply = node.childrenIds.compactMap { map[$0] }.first
-            return (parent, node, reply)
-        }
-    }
-
-    func search(query: String, account: String? = nil, onlyWithFiles: Bool = false) -> [SearchResultItem] {
-        var filter = SearchFilter()
-        filter.account = account
-        filter.onlyWithFiles = onlyWithFiles
-        return search(query: query, filter: filter)
-    }
-
-    func search(query: String, filter: SearchFilter) -> [SearchResultItem] {
-        let hits = searchHits(query: query, filter: filter)
+    /// Collapses message/attachment-level `SearchHit`s into chat-level `SearchResultItem`s purely in memory
+    /// (zero extra SQLite work — avoids running hybrid search twice per keystroke!).
+    static func summarizeSearchResults(from hits: [SearchHit]) -> [SearchResultItem] {
         var bestByChat: [String: SearchHit] = [:]
         var scoreSumByChat: [String: Double] = [:]
         for hit in hits {
@@ -1757,6 +1813,28 @@ final class VaultStore: @unchecked Sendable {
                 )
             }
             .sorted { $0.score > $1.score }
+    }
+
+    /// Fetches the immediate parent and first reply around a matched turn so users can peek context on short "What I said" hits.
+    func fetchTurnContext(chatId: String, nodeId: String) -> (parent: MessageNode?, node: MessageNode?, firstReply: MessageNode?) {
+        queue.sync {
+            let map = (try? fetchNodeMapLocked(chatId: chatId)) ?? [:]
+            guard let node = map[nodeId] else { return (nil, nil, nil) }
+            let parent = node.parentId.flatMap { map[$0] }
+            let reply = node.childrenIds.compactMap { map[$0] }.first
+            return (parent, node, reply)
+        }
+    }
+
+    func search(query: String, account: String? = nil, onlyWithFiles: Bool = false) -> [SearchResultItem] {
+        var filter = SearchFilter()
+        filter.account = account
+        filter.onlyWithFiles = onlyWithFiles
+        return search(query: query, filter: filter)
+    }
+
+    func search(query: String, filter: SearchFilter) -> [SearchResultItem] {
+        Self.summarizeSearchResults(from: searchHits(query: query, filter: filter))
     }
 
     // MARK: - Persistent Saved Clips & Durable File Preservation + Transcription
@@ -2601,6 +2679,7 @@ final class VaultStore: @unchecked Sendable {
     }
 
     private func rebuildSearchIndexForChatLocked(chatId: String, title: String, nodes: [MessageNode], attachments: [AttachmentRecord]) throws {
+        embeddingCache = nil
         try run("DELETE FROM messages_fts WHERE chat_id = ?;", binds: [chatId])
         try run("DELETE FROM message_embeddings WHERE chat_id = ?;", binds: [chatId])
 
@@ -2695,6 +2774,7 @@ final class VaultStore: @unchecked Sendable {
     }
 
     private func saveEmbeddingLocked(chunkId: String, chatId: String, nodeId: String?, timestampMs: Int64, snippet: String, vector: [Float], role: String = "") throws {
+        embeddingCache = nil
         let data = vector.withUnsafeBufferPointer { Data(buffer: $0) }
         try run("""
             INSERT OR REPLACE INTO message_embeddings(chunk_id, chat_id, node_id, timestamp_ms, snippet, dim, vector, role)
@@ -2971,6 +3051,56 @@ final class VaultStore: @unchecked Sendable {
             ))
         }
         return list
+    }
+
+    private func fetchNodesByIdsLocked(chatId: String, nodeIds: Set<String>) throws -> [String: MessageNode] {
+        guard !nodeIds.isEmpty else { return [:] }
+        var map: [String: MessageNode] = [:]
+        let allIds = Array(nodeIds)
+        var offset = 0
+        while offset < allIds.count {
+            let chunk = Array(allIds[offset..<min(offset + 400, allIds.count)])
+            offset += chunk.count
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ", ")
+            let sql = """
+                SELECT node_id, parent_id, children_json, role, timestamp_ms, text, thinking,
+                       tools_summary, tool_calls_json, model_or_provider, origin, content_hash, provenance_json
+                FROM message_nodes WHERE chat_id = ? AND node_id IN (\(placeholders));
+                """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, chatId, -1, SQLITE_TRANSIENT)
+            for (i, nid) in chunk.enumerated() {
+                sqlite3_bind_text(stmt, Int32(i + 2), nid, -1, SQLITE_TRANSIENT)
+            }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let nid = colString(stmt, 0)
+                let pid = colOptString(stmt, 1)
+                let chJSON = colString(stmt, 2)
+                let role = colString(stmt, 3)
+                let ts = sqlite3_column_int64(stmt, 4)
+                let text = colString(stmt, 5)
+                let think = colString(stmt, 6)
+                let tools = colString(stmt, 7)
+                let tcJSON = colString(stmt, 8)
+                let model = colString(stmt, 9)
+                let originRaw = colString(stmt, 10)
+                let hash = colString(stmt, 11)
+                let provJSON = colOptString(stmt, 12)
+                let children = (try? JSONDecoder().decode([String].self, from: Data(chJSON.utf8))) ?? []
+                let calls = (try? JSONDecoder().decode([ToolCallRecord].self, from: Data(tcJSON.utf8))) ?? []
+                let prov = provJSON.flatMap { try? JSONDecoder().decode(ResponseProvenance.self, from: Data($0.utf8)) }
+                map[nid] = MessageNode(
+                    chatId: chatId, nodeId: nid, parentId: pid, childrenIds: children,
+                    role: role, timestampMs: ts, text: text, thinking: think,
+                    toolsSummary: tools, toolCalls: calls, modelOrProvider: model,
+                    origin: MessageOriginKind(rawValue: originRaw) ?? .zaiSync,
+                    contentHash: hash, attachments: [], provenance: prov
+                )
+            }
+        }
+        return map
     }
 
     private func fetchNodeMapLocked(chatId: String) throws -> [String: MessageNode] {
