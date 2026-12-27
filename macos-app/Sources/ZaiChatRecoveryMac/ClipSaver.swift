@@ -1562,6 +1562,46 @@ enum ClipBuilder {
         return sorted
     }
 
+    /// Returns a clean `SavedClip` containing strictly the items currently checked (`isIncluded == true`),
+    /// NOT inside a hidden Chat Conversation or ZCode Project group, and matching the active `ClipItemFilter`.
+    static func effectiveSelectedClip(
+        from clip: SavedClip,
+        itemFilter: ClipItemFilter = .all
+    ) -> SavedClip {
+        let hiddenChats = Set(clip.hiddenChatKeys)
+        let hiddenProjects = Set(clip.hiddenZCodeProjects)
+
+        let selectedItems: [ClipItem] = clip.items.compactMap { item -> ClipItem? in
+            guard item.isIncluded else { return nil }
+            let chatKey = item.chatId ?? item.chatTitle
+            if hiddenChats.contains(chatKey) { return nil }
+            if item.sourceKind == .zcode {
+                let rawProj = item.projectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let projKey = rawProj.isEmpty ? "Uncategorized ZCode" : rawProj
+                if hiddenProjects.contains(projKey) { return nil }
+            }
+            switch itemFilter {
+            case .userSaidOnly:
+                guard item.isUserSaid else { return nil }
+            case .filesOnly:
+                guard item.isAttachment else { return nil }
+            case .all, .includedOnly, .prunedOnly:
+                break
+            }
+            return item
+        }.enumerated().map { (idx, item) in
+            var copy = item
+            copy.position = idx
+            return copy
+        }
+
+        var clean = clip
+        clean.items = selectedItems
+        clean.hiddenChatKeys = []
+        clean.hiddenZCodeProjects = []
+        return clean
+    }
+
     /// Restores full verbatim `originalText` on all non-attachment items that were edited or previously trimmed.
     static func restoreOriginalTexts(_ items: [ClipItem]) -> (items: [ClipItem], restoredCount: Int) {
         var restored = 0
@@ -2253,7 +2293,8 @@ enum ClipQueryFormatter {
         toDirectory parentDir: URL,
         vault: VaultStore,
         customPrompt: String = "",
-        scrubPrivacy: Bool = false
+        scrubPrivacy: Bool = false,
+        includeTranscribedFileText: Bool = true
     ) throws -> URL {
         let safeTitle = clip.title
             .unicodeScalars
@@ -2286,9 +2327,9 @@ enum ClipQueryFormatter {
             exportedClip.items[idx].localFilePath = "files/\(destName)"
         }
 
-        let md = formatExportText(clip: exportedClip, format: .promptMarkdown, customPrompt: customPrompt, scrubPrivacy: scrubPrivacy)
-        let plain = formatExportText(clip: exportedClip, format: .myWordsAndFileText, customPrompt: customPrompt, scrubPrivacy: scrubPrivacy)
-        let json = formatExportText(clip: exportedClip, format: .structuredJSON, customPrompt: customPrompt, scrubPrivacy: scrubPrivacy)
+        let md = formatExportText(clip: exportedClip, format: .promptMarkdown, customPrompt: customPrompt, scrubPrivacy: scrubPrivacy, includeTranscribedFileText: includeTranscribedFileText)
+        let plain = formatExportText(clip: exportedClip, format: .myWordsAndFileText, customPrompt: customPrompt, scrubPrivacy: scrubPrivacy, includeTranscribedFileText: includeTranscribedFileText)
+        let json = formatExportText(clip: exportedClip, format: .structuredJSON, customPrompt: customPrompt, scrubPrivacy: scrubPrivacy, includeTranscribedFileText: includeTranscribedFileText)
 
         try Data(md.utf8).write(to: bundleDir.appendingPathComponent("clip-query.md"))
         try Data(plain.utf8).write(to: bundleDir.appendingPathComponent("my-words-and-file-text.txt"))
@@ -3761,6 +3802,8 @@ struct SavedClipDetailView: View {
     @ViewState private var showScreenStudioSheet: Bool = false
     @ViewState private var showCustomURLSheet: Bool = false
     @ViewState private var customServiceURL: String = "http://127.0.0.1:3000/"
+    @ViewState private var showSaveSelectedAsNewClipSheet: Bool = false
+    @ViewState private var newSelectedClipTitle: String = ""
     @ViewState private var smartRefreshHits: [SearchHit]? = nil
     @ViewState private var isTranscribingItem: Bool = false
 
@@ -3895,6 +3938,9 @@ struct SavedClipDetailView: View {
         }
         .sheet(isPresented: $showCustomURLSheet) {
             customWebServiceSheet
+        }
+        .sheet(isPresented: $showSaveSelectedAsNewClipSheet) {
+            saveSelectedAsNewClipSheet
         }
         .sheet(isPresented: Binding(
             get: { smartRefreshHits != nil },
@@ -4867,6 +4913,9 @@ struct SavedClipDetailView: View {
                         .textFieldStyle(.roundedBorder)
 
                         HStack(spacing: 8) {
+                            let effectiveClip = ClipBuilder.effectiveSelectedClip(from: currentClip, itemFilter: itemFilter)
+                            let selectedCount = effectiveClip.items.count
+
                             Button {
                                 Task { await runClipQuery(currentClip) }
                             } label: {
@@ -4877,38 +4926,38 @@ struct SavedClipDetailView: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(isRunningQuery || queryPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || currentClip.includedItems.isEmpty)
+                            .disabled(isRunningQuery || queryPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedCount == 0)
 
                             Menu {
-                                Section("Copy Formatted Query to Clipboard") {
+                                Section("Copy Only Selected (\(selectedCount) item\(selectedCount == 1 ? "" : "s")) to Clipboard") {
                                     ForEach(ClipExportFormat.allCases) { fmt in
                                         Button("Copy as \(fmt.rawValue)") {
                                             let txt = ClipQueryFormatter.formatExportText(
-                                                clip: currentClip,
+                                                clip: effectiveClip,
                                                 format: fmt,
                                                 customPrompt: queryPrompt,
                                                 scrubPrivacy: scrubPrivacyBeforeSend,
-                                                onlyUserSaid: itemFilter == .userSaidOnly,
+                                                onlyUserSaid: false,
                                                 includeTranscribedFileText: includeTranscribedFileText
                                             )
                                             NSPasteboard.general.clearContents()
                                             NSPasteboard.general.setString(txt, forType: .string)
-                                            statusBanner = "Copied Clip as \(fmt.rawValue) to clipboard."
+                                            statusBanner = "Copied \(selectedCount) selected item\(selectedCount == 1 ? "" : "s") as \(fmt.rawValue) to clipboard."
                                         }
                                     }
                                 }
-                                Section("Copy & Open Any Online or Local Web Service") {
+                                Section("Copy Selected & Open Any Online or Local Web Service") {
                                     ForEach(ExternalWebDestination.allCases) { dest in
                                         Button(dest.rawValue) {
                                             if dest == .custom {
                                                 showCustomURLSheet = true
                                             } else {
                                                 let payload = ClipQueryFormatter.formatExportText(
-                                                    clip: currentClip,
+                                                    clip: effectiveClip,
                                                     format: .promptMarkdown,
                                                     customPrompt: queryPrompt,
                                                     scrubPrivacy: scrubPrivacyBeforeSend,
-                                                    onlyUserSaid: itemFilter == .userSaidOnly,
+                                                    onlyUserSaid: false,
                                                     includeTranscribedFileText: includeTranscribedFileText
                                                 )
                                                 statusBanner = ClipQueryFormatter.copyAndOpenWebService(destination: dest, payload: payload)
@@ -4917,17 +4966,44 @@ struct SavedClipDetailView: View {
                                     }
                                 }
                                 Divider()
-                                Button("Send Clip to ZCode.app (with .zcodetransfer & files)") {
-                                    selectedProvider = .zcode
-                                    Task { await runClipQuery(currentClip) }
-                                }
-                                Button("Export Portable Folder (Markdown + JSON + Photos/PDFs)…") {
-                                    exportClipBundlePanel(currentClip)
+                                Section("Save or Export Only Selected (\(selectedCount))") {
+                                    Button {
+                                        newSelectedClipTitle = "\(currentClip.title) (Selected)"
+                                        showSaveSelectedAsNewClipSheet = true
+                                    } label: {
+                                        Label("Save Only Selected (\(selectedCount)) as New Clip…", systemImage: "bookmark.badge.plus")
+                                    }
+
+                                    if selectedCount < currentClip.items.count {
+                                        Button(role: .destructive) {
+                                            guard var c = clip else { return }
+                                            c.items = effectiveClip.items
+                                            c.hiddenChatKeys = []
+                                            c.hiddenZCodeProjects = []
+                                            clip = c
+                                            if let sel = selectedItemId, !c.items.contains(where: { $0.id == sel }) {
+                                                selectedItemId = c.items.first?.id
+                                            }
+                                            persistClip()
+                                            statusBanner = "Saved Clip with only the \(c.items.count) selected item\(c.items.count == 1 ? "" : "s")."
+                                        } label: {
+                                            Label("Drop Unselected & Hidden Items from This Clip", systemImage: "trash")
+                                        }
+                                    }
+
+                                    Button("Send Selected to ZCode.app (with .zcodetransfer & files)") {
+                                        selectedProvider = .zcode
+                                        Task { await runClipQuery(currentClip) }
+                                    }
+                                    Button("Export Selected Portable Folder (Markdown + JSON + Files)…") {
+                                        exportClipBundlePanel(currentClip)
+                                    }
                                 }
                             } label: {
-                                Label("Use Elsewhere…", systemImage: "arrow.up.forward.app")
+                                Label("Use Elsewhere (\(selectedCount))…", systemImage: "arrow.up.forward.app")
                             }
                             .menuStyle(.borderedButton)
+                            .disabled(selectedCount == 0)
 
                             Spacer()
 
@@ -5079,12 +5155,13 @@ struct SavedClipDetailView: View {
                 Button("Cancel") { showCustomURLSheet = false }
                 Button("Copy & Open") {
                     if let currentClip = clip {
+                        let effective = ClipBuilder.effectiveSelectedClip(from: currentClip, itemFilter: itemFilter)
                         let payload = ClipQueryFormatter.formatExportText(
-                            clip: currentClip,
+                            clip: effective,
                             format: .promptMarkdown,
                             customPrompt: queryPrompt,
                             scrubPrivacy: scrubPrivacyBeforeSend,
-                            onlyUserSaid: itemFilter == .userSaidOnly,
+                            onlyUserSaid: false,
                             includeTranscribedFileText: includeTranscribedFileText
                         )
                         statusBanner = ClipQueryFormatter.copyAndOpenWebService(
@@ -5096,6 +5173,69 @@ struct SavedClipDetailView: View {
                     showCustomURLSheet = false
                 }
                 .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
+    }
+
+    private var saveSelectedAsNewClipSheet: some View {
+        let effective = clip.map { ClipBuilder.effectiveSelectedClip(from: $0, itemFilter: itemFilter) }
+        let count = effective?.items.count ?? 0
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Save Only Selected Items as New Clip")
+                .font(.headline)
+            Text("Creates a clean Saved Clip containing strictly the \(count) checked & visible item\(count == 1 ? "" : "s") (excluding unchecked items, hidden groups, and filtered-out turns). Your original Clip stays untouched.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("New Clip Title", text: $newSelectedClipTitle)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Spacer()
+                Button("Cancel") { showSaveSelectedAsNewClipSheet = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save New Clip (\(count))") {
+                    guard let currentClip = clip, let effective, !effective.items.isEmpty else { return }
+                    let cleanTitle = newSelectedClipTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let finalTitle = cleanTitle.isEmpty ? "\(currentClip.title) (Selected)" : cleanTitle
+                    let newId = "clip|\(UUID().uuidString.lowercased())"
+                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    let clonedItems = effective.items.enumerated().map { (idx, it) -> ClipItem in
+                        it.clonedForClip(newId, position: idx)
+                    }
+                    let newClip = SavedClip(
+                        id: newId,
+                        title: finalTitle,
+                        notes: currentClip.notes,
+                        mode: .staticSnapshot,
+                        queryRecipe: nil,
+                        defaultPrompt: queryPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? currentClip.defaultPrompt : queryPrompt,
+                        tags: currentClip.tags,
+                        isPinned: false,
+                        createdAtMs: nowMs,
+                        updatedAtMs: nowMs,
+                        items: clonedItems,
+                        runCount: 0,
+                        showChatTitles: currentClip.showChatTitles,
+                        showZCodeProjectNames: currentClip.showZCodeProjectNames
+                    )
+                    do {
+                        try state.vault.saveClip(newClip)
+                        state.reloadSavedClips()
+                        showSaveSelectedAsNewClipSheet = false
+                        statusBanner = "Saved new Clip \"\(finalTitle)\" with only the \(clonedItems.count) selected item\(clonedItems.count == 1 ? "" : "s")."
+                        if isStandaloneWindow {
+                            openWindow(id: SavedClipWindowView.windowID, value: newId)
+                        } else {
+                            state.selectSavedClip(newId)
+                        }
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(count == 0)
             }
         }
         .padding(18)
@@ -5213,14 +5353,9 @@ struct SavedClipDetailView: View {
         reviewProvenance = nil
         defer { isRunningQuery = false }
 
-        let active = currentClip.items.filter { item in
-            guard item.isIncluded else { return false }
-            if itemFilter == .userSaidOnly { return item.isUserSaid }
-            if itemFilter == .filesOnly { return item.isAttachment }
-            return true
-        }
+        let effectiveClip = ClipBuilder.effectiveSelectedClip(from: currentClip, itemFilter: itemFilter)
         let assembled = ClipQueryFormatter.assembleForProvider(
-            items: active,
+            items: effectiveClip.items,
             vault: state.vault,
             scrubPrivacy: scrubPrivacyBeforeSend,
             includeTranscribedFileText: includeTranscribedFileText,
@@ -5285,8 +5420,9 @@ struct SavedClipDetailView: View {
         errorMessage = nil
         defer { isRunningReview = false }
 
+        let effectiveClip = ClipBuilder.effectiveSelectedClip(from: currentClip, itemFilter: itemFilter)
         let assembled = ClipQueryFormatter.assembleForProvider(
-            items: currentClip.includedItems,
+            items: effectiveClip.items,
             vault: state.vault,
             scrubPrivacy: scrubPrivacyBeforeSend,
             includeTranscribedFileText: includeTranscribedFileText,
@@ -5358,8 +5494,9 @@ struct SavedClipDetailView: View {
     }
 
     private func saveClipAnswerToVault(_ currentClip: SavedClip) {
+        let effectiveClip = ClipBuilder.effectiveSelectedClip(from: currentClip, itemFilter: itemFilter)
         let assembled = ClipQueryFormatter.assembleForProvider(
-            items: currentClip.includedItems,
+            items: effectiveClip.items,
             vault: state.vault,
             scrubPrivacy: scrubPrivacyBeforeSend,
             includeTranscribedFileText: includeTranscribedFileText,
@@ -5408,8 +5545,13 @@ struct SavedClipDetailView: View {
     }
 
     private func exportClipBundlePanel(_ currentClip: SavedClip) {
+        let effectiveClip = ClipBuilder.effectiveSelectedClip(from: currentClip, itemFilter: itemFilter)
+        guard !effectiveClip.items.isEmpty else {
+            errorMessage = "No selected items to export — check at least one visible item first."
+            return
+        }
         let panel = NSOpenPanel()
-        panel.title = "Choose Folder to Export Saved Clip Bundle"
+        panel.title = "Choose Folder to Export Saved Clip Bundle (\(effectiveClip.items.count) Selected)"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -5417,13 +5559,14 @@ struct SavedClipDetailView: View {
         if panel.runModal() == .OK, let dir = panel.url {
             do {
                 let bundleDir = try ClipQueryFormatter.exportPortableBundle(
-                    clip: currentClip,
+                    clip: effectiveClip,
                     toDirectory: dir,
                     vault: state.vault,
                     customPrompt: queryPrompt,
-                    scrubPrivacy: scrubPrivacyBeforeSend
+                    scrubPrivacy: scrubPrivacyBeforeSend,
+                    includeTranscribedFileText: includeTranscribedFileText
                 )
-                statusBanner = "Exported Clip + photos/PDFs + transcribed text to \(bundleDir.lastPathComponent)/"
+                statusBanner = "Exported \(effectiveClip.items.count) selected item\(effectiveClip.items.count == 1 ? "" : "s") to \(bundleDir.lastPathComponent)/"
                 NSWorkspace.shared.open(bundleDir)
             } catch {
                 errorMessage = error.localizedDescription

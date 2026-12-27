@@ -2010,6 +2010,59 @@ enum MacVaultSelfTest {
 
                     report.append("25. Agent-harness reminder filter (Only What I Said, pruner, search & ZCode import): OK")
                 }
+
+                // 26. Selected-Only Export / Use Elsewhere & Save Only Selected Items as New Clip
+                do {
+                    if let sourceClip = vault.fetchClip(id: "clip-title-prune-test") {
+                        // `clip-title-prune-test` has `hiddenZCodeProjects = ["mobile-ios"]` and `hiddenChatKeys = ["zcode:sess_t3"]`
+                        let effAll = ClipBuilder.effectiveSelectedClip(from: sourceClip, itemFilter: .all)
+                        check(!effAll.items.isEmpty
+                              && effAll.items.allSatisfy(\.isIncluded)
+                              && !effAll.items.contains(where: { $0.projectName == "mobile-ios" })
+                              && !effAll.items.contains(where: { $0.chatId == "zcode:sess_t3" }),
+                              "effectiveSelectedClip(.all) leaked unchecked items, hidden ZCode project, or hidden chat group")
+
+                        let effUser = ClipBuilder.effectiveSelectedClip(from: sourceClip, itemFilter: .userSaidOnly)
+                        check(effUser.items.allSatisfy { $0.isIncluded && $0.isUserSaid }
+                              && !effUser.items.contains(where: { $0.projectName == "mobile-ios" }),
+                              "effectiveSelectedClip(.userSaidOnly) leaked non-user or hidden items")
+
+                        // Exported Markdown & JSON from effectiveSelectedClip contain zero hidden/unselected content or pruned-gap noise
+                        let selMD = ClipQueryFormatter.formatExportText(clip: effAll, format: .promptMarkdown)
+                        check(!selMD.contains("APNs") && !selMD.contains("dead-letter") && !selMD.contains("pruned turn"),
+                              "formatExportText on effectiveSelectedClip leaked hidden groups or pruned-turn gap markers")
+
+                        // Saving effectiveSelectedClip as a new Clip preserves original clip untouched
+                        let newCleanId = "clip-selected-only-new"
+                        let newClean = SavedClip(
+                            id: newCleanId,
+                            title: "Selected Only Clean Clip",
+                            notes: "",
+                            mode: .staticSnapshot,
+                            queryRecipe: nil,
+                            defaultPrompt: sourceClip.defaultPrompt,
+                            tags: [],
+                            isPinned: false,
+                            createdAtMs: dec25Ms + 70_000,
+                            updatedAtMs: dec25Ms + 70_000,
+                            items: effAll.items.enumerated().map { (i, it) in
+                                it.clonedForClip(newCleanId, position: i)
+                            },
+                            runCount: 0,
+                            showChatTitles: sourceClip.showChatTitles,
+                            showZCodeProjectNames: sourceClip.showZCodeProjectNames
+                        )
+                        try vault.saveClip(newClean)
+                        let fetchedClean = vault.fetchClip(id: newCleanId)
+                        let fetchedOrig = vault.fetchClip(id: "clip-title-prune-test")
+                        check(fetchedClean?.items.count == effAll.items.count
+                              && (fetchedOrig?.items.count ?? 0) > (fetchedClean?.items.count ?? 0),
+                              "Saving selected-only as new Clip failed or mutated original Clip")
+                    } else {
+                        problems.append("Suite 26 expected clip-title-prune-test in Vault")
+                    }
+                    report.append("26. Selected-only Use Elsewhere / Export & Save Only Selected as New Clip: OK")
+                }
             }
         } catch {
             problems.append("vault/search/compact test threw: \(error.localizedDescription)")

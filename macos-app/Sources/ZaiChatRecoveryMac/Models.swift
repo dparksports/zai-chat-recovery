@@ -1107,6 +1107,42 @@ struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     var sourceKind: SessionSourceKind? = nil
     var projectName: String? = nil
 
+    /// Returns a copy bound to `newClipId` with a fresh unique primary-key `id`
+    /// so saving it into a new `SavedClip` never overwrites the original clip's rows in SQLite.
+    func clonedForClip(_ newClipId: String, position newPosition: Int) -> ClipItem {
+        ClipItem(
+            id: "clipitem|\(UUID().uuidString.lowercased())",
+            clipId: newClipId,
+            position: newPosition,
+            kind: kind,
+            chatId: chatId,
+            chatTitle: chatTitle,
+            nodeId: nodeId,
+            role: role,
+            speakerLabel: speakerLabel,
+            timestampMs: timestampMs,
+            sourceQuery: sourceQuery,
+            matchSource: matchSource,
+            language: language,
+            originalText: originalText,
+            editedText: editedText,
+            transcribedText: transcribedText,
+            attachmentId: attachmentId,
+            attachmentName: attachmentName,
+            attachmentMime: attachmentMime,
+            attachmentCategoryRaw: attachmentCategoryRaw,
+            attachmentSha256: attachmentSha256,
+            localFilePath: localFilePath,
+            isIncluded: isIncluded,
+            turnIndex: turnIndex,
+            isDirectHit: isDirectHit,
+            topicSegmentId: topicSegmentId,
+            pruneReason: pruneReason,
+            sourceKind: sourceKind,
+            projectName: projectName
+        )
+    }
+
     var isAttachment: Bool {
         kind == .vaultAttachment || kind == .localFile
     }
